@@ -1,0 +1,19 @@
+# Generated from systemd/ai-tutor.service.template by scripts/install-service.sh (do not edit the installed copy by hand).
+[Unit]
+Description=ai-tutor: local English voice tutor (127.0.0.1:@@PORT@@, token protected)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=@@PYTHON@@ -m ai_tutor --port @@PORT@@
+WorkingDirectory=@@ROOT@@
+Environment=AI_TUTOR_HOME=@@ROOT@@
+Environment=PATH=@@PATH@@
+# More settings (voice, persona, context project ...) come from @@ROOT@@/.env, which the app reads itself.
+Restart=always
+RestartSec=5
+# Logs: journalctl --user -u @@NAME@@ -f   (one numbers-only line per turn; never transcripts, replies or the token)
+
+[Install]
+WantedBy=default.target

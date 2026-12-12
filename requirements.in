@@ -1,0 +1,44 @@
+# Direct + transitive pins of the venv that is known to work (Python 3.10, Linux x86_64). INPUT of the hash-pinned
+# requirements.txt; regenerate that with scripts/compile-requirements.sh, never edit requirements.txt by hand.
+anyio==4.16.0
+attrs==26.1.0
+av==17.1.0
+click==8.5.1
+cloudpickle==3.1.3
+coloredlogs==15.0.1
+ctranslate2==4.9.2
+dlinfo==2.0.0
+espeakng-loader==0.2.4
+exceptiongroup==1.3.2
+faster-whisper==1.2.1
+filelock==4.1.0
+flatbuffers==26.12.11
+fsspec==2026.9.0
+h11==0.16.0
+hf-xet==1.8.2
+httpcore2==2.14.0
+httpx2==2.14.0
+huggingface-hub==2.7.0
+humanfriendly==10.1
+idna==3.22
+imageio-ffmpeg==0.8.2
+joblib==1.6.0
+kokoro-onnx==0.6.1
+mpmath==1.3.0
+numpy==2.2.6
+onnxruntime==1.23.2
+packaging==26.4
+pathvalidate==3.3.1
+phonemizer==3.6.0
+piper-tts==1.8.0
+protobuf==7.37.0
+pyyaml==6.0.4
+sympy==1.14.0
+tokenizers==0.23.3
+tomli==2.5.0
+tqdm==4.70.1
+truststore==0.10.5
+typing-extensions==4.16.0
+# build backend of `pip install -e .` (pyproject: setuptools>=77): pinned + hashed so that no build dependency is fetched
+# unverified (installs use --no-build-isolation)
+setuptools==84.2.1

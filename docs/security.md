@@ -1,0 +1,152 @@
+# Security model
+
+ai-tutor puts an **agent that can read files on your computer** behind a web page you open from a phone. The design assumes
+the network path is hostile and keeps the agent as weak as possible.
+
+## Network exposure
+
+* The server binds **127.0.0.1 only**. There is no option to change that. Nothing is reachable from your LAN or the internet.
+* Remote access goes through **`tailscale serve`**, which publishes the local port as HTTPS **inside your tailnet only**
+  (every device on the tailnet that can reach your machine; nobody else).
+* **Never use `tailscale funnel`** for this app. Funnel publishes a port on the *public internet*. The token would then be the only
+  barrier between the world and an agent on your machine. Check with `tailscale funnel status` / `tailscale serve status`: the
+  output must say **"(tailnet only)"**, never "(Funnel on)".
+* Because proxies and tunnels make every request look like it comes from `127.0.0.1` with an arbitrary `Host` header, the server
+  never treats "local" as trusted.
+* **`AI_TUTOR_PUBLIC_HOST=<machine>.<tailnet>.ts.net`** (recommended): the one name `tailscale serve` publishes. With it set, a request
+  whose `Host` is neither that name nor `localhost` / `127.0.0.1` / `[::1]` is refused with **421 before any authentication**
+  (this also stops a DNS-rebinding page from reaching the login), and the cookie gets `Secure` whenever the host is not localhost.
+  Unset = any `Host` is served and `Secure` is added for every non-localhost `Host` (the previous behaviour). A value that is not a
+  plain DNS name is ignored with a warning at start-up (`--check` shows it).
+
+## Authentication
+
+* A 256-bit random token is generated on the first start into `state/voice-call-token` (chmod 600). It is never logged and
+  never put in a query string.
+* The private link carries it in the URL **fragment**: `https://<machine>.<tailnet>.ts.net/#t=<token>`. Browsers never send
+  fragments to servers. The page exchanges it once (`POST /auth/exchange`) for an **HttpOnly, SameSite=Strict, Secure (on https)**
+  cookie valid for 90 days, and removes the fragment from the address bar. The cookie holds an HMAC of the token, not the token.
+* **Every** route and method needs the cookie (or `Authorization: Bearer`); otherwise 401. The only unauthenticated endpoint is
+  `/auth/exchange`, which itself needs the token.
+* Failed attempts are throttled (then 429) but a valid token always works, so nobody can lock you out. Behind `tailscale serve`
+  every tailnet peer connects from `127.0.0.1`, so the source address says nothing. The limit is therefore bucketed by a **hint**:
+  the `Tailscale-User-Login` header (set by `tailscale serve`), else the first `X-Forwarded-For` address: **10 failures per minute per
+  hint**, and a **global ceiling of 60 per minute over all hints**. The hint is **never authentication** and never logged: a client can send
+  any value, which only buys it more guesses up to the global ceiling (256-bit token: irrelevant in practice); at most 256 buckets are kept.
+  Limitation: without those headers (direct localhost use) all clients share one bucket.
+* POSTs from another origin are refused (403).
+* **Rotating the token:** `scripts/show-link.sh --rotate-token` (or `python -m ai_tutor --rotate-token`) writes a new token. A
+  running server notices immediately: the old link and every old cookie stop working (401); open the new link once on each device.
+  Do this if the link was shared by accident, a phone was lost, or you saw `tailscale funnel` enabled.
+* Treat the private link like a password: it contains the token. Do not paste it into chats or tickets.
+
+## Resource limits
+
+Request body <= 4 MB, utterance <= 60 s, audio segment <= 2 MB (90 per minute, 4 in flight), text turn <= 4000 characters / 32 KB, 20 turns/minute, one turn at a time, 16 connections, agent timeout 150 s, header read
+timeout 30 s. The model comes from an allowlist (`sonnet`, `haiku`); anything else is HTTP 400 before an agent starts. The
+`opencode` command is built as an argument list (no shell); the spoken text is a single argument.
+
+## What the agent can do (read-only by permission policy, not only by prompt)
+
+The voice session runs as its own OpenCode agent, `ai-tutor-voice`, generated from `agents/ai-tutor-voice.md.template`
+by `python -m ai_tutor.agent_policy install` (OpenCode V2 permission rules, "the last matching rule wins"):
+
+1. `* * deny` first: no edit/write/patch, no glob/grep tools (their permission resource is the pattern, not the path, so they cannot
+   be confined), no web, no subagents, no skills, no MCP, no code execution, no `external_directory`.
+2. **Default (no context project): nothing can be read at all**; the only allowed shell commands are `date` and `date +...`.
+3. **With `AI_TUTOR_CONTEXT_DIR`:** `read` of that folder only (relative and absolute path forms), and an exact allowlist of read-only
+   shell commands for it: `git --no-optional-locks -c core.fsmonitor=false -c core.pager=cat -c core.hooksPath=/dev/null -C <dir>
+   status|log|diff|show|ls-files|grep ...` (the prompt tells the model to type that exact prefix) and `ls -lt --time-style=long-iso`
+   of the folder and its first-level sub-folders (plain names, no symlinks, listed explicitly).
+4. After the allows, denies always apply: for **reads** `*.env`, `*.env.*`, `*token*`, `*credentials*`, `*secret*`, `*.pem`, `*.key`,
+   any `..`; for the **shell** see "Shell rules" below.
+5. The server **fails closed**: if the agent file is not installed the call reports it instead of falling back to another agent.
+   `AI_TUTOR_AGENT=<other>` is an explicit operator override; then *you* own the permissions.
+6. `tests/test_agent_policy.py` evaluates the rendered rules with OpenCode's semantics (e.g. 25+ allowed/denied commands and paths) and
+   a real run against OpenCode confirmed the generated rules allow what the tutor needs (ls, git status/log/diff, reading notes).
+
+Limits you should know: the model provider still sees whatever the agent reads (like any OpenCode session); path confinement is
+exactly as strong as OpenCode's path matching; the git config inside the context repo is only partly neutralised (see
+"git hardening" below).
+The context path must not contain spaces or quotes (the shell allowlist matches command text), and a path containing `secret`,
+`token`, `credentials` or `.env` is denied by rule 4 even if it is your context folder.
+
+### Shell rules (with a context project)
+
+Wildcards in OpenCode permission rules: `*` is any text **including spaces and `/`**, `?` is exactly one character, a shell pattern
+ending in ` *` also matches the bare command, the match is on the whole command text, and **the last matching rule wins**
+(https://opencode.ai/docs/permissions/). Allowed git commands are therefore an anchored literal prefix + anything, and the denies that
+follow remove what must not pass. OpenCode's own docs warn that a deny list cannot recognise every dangerous command; this one is a
+second layer on top of a narrow allowlist, not a sandbox. What it blocks, and why (each was tried against git 2.34.1, see
+`tests/test_agent_policy.py`):
+
+* **`git grep -O<cmd>` / `--open-files-in-pager[=<cmd>]` run `<cmd>`.** git accepts abbreviations (`--op`, `--open-f` ... all work) and
+  short-option clusters (`-nOcmd`, `-inOcmd`), so the rules deny ` -O*`, `--op*` and, for `grep`, clusters `-?O*` ... up to 10 flags.
+* `--ext-diff`, `--textconv` (and its abbreviation `--textc`), `--output` / `--ou`, `--no-index` / `--no-in`, `--git-dir`, `--work-tree`,
+  `--exec*`, `--config-env`, `--no-exclude*` (searches ignored files), `--help` (starts `man`), `-c` after the sub-command, a second `-C <path>`.
+* **Any absolute path, `~`, `$VAR` or `..` argument.** `git diff /dev/null /etc/passwd` is an implicit `--no-index` and prints the file;
+  `git diff` of two paths outside the repo does the same. `git grep -f FILE` is refused too (a file as pattern list).
+* Shell syntax: `;`, `&` (also `&&`), `|` (also `||`), `>`, `<`, newline, `$(`, `${`, backticks.
+* File names ending in `.env`, `.env.*`, `.pem`, `.key`. (`*token*`, `*secret*`, `*credentials*` are **not** denied for the shell: a project
+  called `token-service` would lose all git access; use the read tool for files, and keep secrets out of the context repo.)
+* `date`, which is allowed so the tutor knows the time: `date +%F -f /etc/hostname` prints the first line of any file in its error
+  message, so `-f`, `-s`, `-r` (and abbreviations) are denied.
+
+Deliberate false positives (harmless commands that the glob language cannot tell from an attack): a regex containing `|`, `<`, `&`
+or a `$` token; `grep -c`; `grep -n Order` (a flag cluster, a space and a capital `O` looks like `-nO<cmd>`: use `-i` and lower case).
+Not covered: a `grep` flag cluster of **more than 10 letters before `O`**, and anything the shell scanner presents differently from
+the text typed (the tests assume the documented behaviour; the matcher in the tests mirrors the documentation, not OpenCode's source).
+
+### git hardening (repo-controlled config)
+
+A repository's own `.git/config` can name programs that git runs: `core.pager` (when output goes to a terminal), `core.fsmonitor`
+(on `git status`), `diff.external` and `diff.<driver>.textconv` (on `git diff`/`log -p`/`show`), `filter.*`, `alias.*` ... The agent
+has **no write access** to `.git/config` and `git clone` never copies it, so this needs a repo directory that already contains hostile
+config (a copied folder, a shared project). Defence in depth:
+
+1. The allowed prefix itself forces `-c core.fsmonitor=false -c core.pager=cat -c core.hooksPath=/dev/null` (command scope beats the
+   repo config; the model cannot drop it because the allow rule is an anchored literal).
+2. The `opencode run` child gets `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_PAGER=PAGER=MANPAGER=cat`,
+   `GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0` and `GIT_CONFIG_COUNT/KEY_n/VALUE_n` for the same three keys (git >= 2.32 needed; `--check` warns
+   otherwise), and loses `GIT_DIR`, `GIT_WORK_TREE`, `GIT_EXTERNAL_DIFF` ... from the server's environment. **This reaches the agent's shell
+   tool only when OpenCode runs tools inside that child (`AI_TUTOR_OPENCODE_STANDALONE=1`)**; with the shared background service the tool
+   runs in the service process, so set the same variables there (`python -m ai_tutor.agent_policy git-env` prints them). Not tested
+   against a real agent turn; prefix (1) does not depend on it.
+3. `--check` and the server start list the keys in the context repo's `.git/config` that can run a program and are **not** neutralised.
+
+**Residual risk:** `diff.external` cannot be neutralised by environment (an empty value makes `git diff` fail with "cannot run : No such
+file"), and `diff.<driver>.textconv` / `filter.*` / `alias.*` driver names are repo-specific. A hostile `.git/config` plus `.gitattributes`
+can therefore still run a program on `git diff`/`log -p`/`show`/`grep --textconv`. Keep the context repo's config yours, and treat a folder
+you did not create like code you did not review. A real boundary (running the agent in a sandbox/container with the folder mounted
+read-only) is the stronger fix and is not part of this project.
+
+### Supply chain
+
+* `requirements.txt` is **hash-pinned** (`uv pip compile --generate-hashes` from `requirements.in`, every wheel and sdist of each of
+  ~40 packages) and `scripts/setup.sh` installs it with `--require-hashes` (a wrong hash or a requirement without a hash is refused;
+  tried). The project is installed with `--no-deps --no-build-isolation`, so its build backend is the pinned, hashed `setuptools`.
+  To update: edit `requirements.in`, run `scripts/compile-requirements.sh`, review the diff.
+* **Provenance of unusual packages.** `httpx2` and `httpcore2` look like typosquats of `httpx` / `httpcore` but are not: PyPI lists
+  **Tom Christie** (the author of httpx) as author, the project is `github.com/pydantic/httpx2` ("The next generation HTTP client",
+  BSD-3-Clause, 29 releases since 2026-05), `httpx2` requires `httpcore2==<same version>`, and **`huggingface-hub` 2.7.0 declares
+  `httpx2<3,>=2.0.0`** (checked in its PyPI metadata and in the installed `Requires-Dist`); that is how they enter this project (via
+  `faster-whisper` and `tokenizers` -> `huggingface-hub`). Do not remove them while `huggingface-hub` 2.x is used.
+
+## What leaves the machine
+
+* **Never:** audio (neither yours nor the synthesised voice), the token, the models.
+* **To your model provider (via OpenCode):** the text transcript of each utterance, the tutor prompt, the tutor's replies, and any file
+  text the agent reads from the context project.
+* **Not collected:** no analytics, no CDN, no telemetry in this repo. Logs hold timings and model names only.
+
+## Hardening checklist
+
+- [ ] `tailscale serve status` says "(tailnet only)"; `tailscale funnel status` shows nothing public.
+- [ ] Tailscale ACLs: only your own devices can reach this machine on 443 (default for a personal tailnet).
+- [ ] `state/` and `.env` are not world-readable (the app creates the token file with 0600).
+- [ ] Phone has a screen lock; if it is lost, `--rotate-token`.
+- [ ] You did not set `AI_TUTOR_AGENT` to a full-power agent.
+- [ ] `AI_TUTOR_PUBLIC_HOST` is set to your `<machine>.<tailnet>.ts.net` name.
+- [ ] `~/.local/state/opencode/service.json` (OpenCode service URL + password, read by the "hang up" helper) is mode 600: the server
+      warns at start and in `--check` if it is readable by group/others.
+- [ ] The context repo is yours (no foreign `.git/config`); `--check` shows no `warn the context repo's .git/config ...` line.

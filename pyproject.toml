@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-tutor"
+version = "0.1.0"
+description = "A local English-speaking voice tutor you call from a phone browser: faster-whisper STT, Kokoro/Piper TTS, an OpenCode agent as the brain."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Michał Heleniak" }]
+keywords = ["english", "tutor", "voice", "whisper", "kokoro", "piper", "opencode", "tailscale"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Education",
+]
+# Direct dependencies, pinned to the versions that are known to work. The full resolved set (39 packages) is in
+# requirements.txt - `scripts/setup.sh` installs that file, then this package without dependencies.
+dependencies = [
+    "faster-whisper==1.2.1",
+    "kokoro-onnx==0.6.1",
+    "piper-tts==1.8.0",
+    "imageio-ffmpeg==0.8.2",
+    "numpy==2.2.6",
+    "onnxruntime==1.23.2",
+]
+
+[project.scripts]
+ai-tutor = "ai_tutor.server:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]

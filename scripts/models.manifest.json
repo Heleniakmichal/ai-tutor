@@ -1,0 +1,136 @@
+{
+ "manifest_version": 1,
+ "note": "Pinned URLs (Hugging Face revisions / GitHub release) + SHA-256. LFS sha256 of the Whisper and Piper .onnx files were cross-checked against the Hugging Face tree API; Kokoro files against the sizes of the GitHub release (GitHub publishes no digest) and the hashes recorded in the original prototype docs.",
+ "sets": {
+  "whisper-small.en": {
+   "label": "Whisper small.en (faster-whisper / CTranslate2 format)",
+   "license": "MIT",
+   "default": true
+  },
+  "kokoro": {
+   "label": "Kokoro v1.0 fp32 ONNX + voices",
+   "license": "Apache-2.0",
+   "default": true
+  },
+  "piper:en_US-lessac-medium": {
+   "label": "Piper en_US-lessac-medium (fallback voice)",
+   "license": "Blizzard 2013 Lessac dataset licence: RESEARCH USE ONLY (see THIRD_PARTY_NOTICES.md)",
+   "default": true
+  },
+  "piper:en_GB-alba-medium": {
+   "label": "Piper en_GB-alba-medium",
+   "license": "CC BY 4.0 (attribution required)",
+   "default": false
+  },
+  "piper:en_GB-cori-high": {
+   "label": "Piper en_GB-cori-high",
+   "license": "public domain (LibriVox recordings)",
+   "default": false
+  },
+  "piper:en_US-lessac-high": {
+   "label": "Piper en_US-lessac-high",
+   "license": "Blizzard 2013 Lessac dataset licence: RESEARCH USE ONLY (see THIRD_PARTY_NOTICES.md)",
+   "default": false
+  }
+ },
+ "files": [
+  {
+   "set": "whisper-small.en",
+   "dest": "whisper/small.en/config.json",
+   "url": "https://huggingface.co/Systran/faster-whisper-small.en/resolve/d1d751a5f8271d482d14ca55d9e2deeebbae577f/config.json",
+   "sha256": "666a9605530ac1f61fa8177f3702b4dacec9966749e42610839fcc32661d5fae",
+   "size": 2657
+  },
+  {
+   "set": "whisper-small.en",
+   "dest": "whisper/small.en/model.bin",
+   "url": "https://huggingface.co/Systran/faster-whisper-small.en/resolve/d1d751a5f8271d482d14ca55d9e2deeebbae577f/model.bin",
+   "sha256": "62b2a45b05ee59acb4a5341b33ee35e041395d378d418a18acfe4c9e768ee37a",
+   "size": 483545366
+  },
+  {
+   "set": "whisper-small.en",
+   "dest": "whisper/small.en/tokenizer.json",
+   "url": "https://huggingface.co/Systran/faster-whisper-small.en/resolve/d1d751a5f8271d482d14ca55d9e2deeebbae577f/tokenizer.json",
+   "sha256": "929c5252409436dce1b38a75d1abbcb5e132d170d8e324e4e04ed915fa2d22df",
+   "size": 2128466
+  },
+  {
+   "set": "whisper-small.en",
+   "dest": "whisper/small.en/vocabulary.txt",
+   "url": "https://huggingface.co/Systran/faster-whisper-small.en/resolve/d1d751a5f8271d482d14ca55d9e2deeebbae577f/vocabulary.txt",
+   "sha256": "ff77588746d3a2595d32ab5b69ffd7b95ce2441ac57533cb66fc3eb575a115cf",
+   "size": 422309
+  },
+  {
+   "set": "kokoro",
+   "dest": "kokoro/kokoro-v1.0.onnx",
+   "url": "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx",
+   "sha256": "7d5df8ecf7d4b1878015a32686053fd0eebe2bc377234608764cc0ef3636a6c5",
+   "size": 325532387
+  },
+  {
+   "set": "kokoro",
+   "dest": "kokoro/voices-v1.0.bin",
+   "url": "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin",
+   "sha256": "bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d",
+   "size": 28214398
+  },
+  {
+   "set": "piper:en_US-lessac-medium",
+   "dest": "piper/en_US-lessac-medium.onnx",
+   "url": "https://huggingface.co/rhasspy/piper-voices/resolve/5e5cbfd83ff2692b1220d72e3effc4a4a62c6dd7/en/en_US/lessac/medium/en_US-lessac-medium.onnx",
+   "sha256": "5efe09e69902187827af646e1a6e9d269dee769f9877d17b16b1b46eeaaf019f",
+   "size": 63201294
+  },
+  {
+   "set": "piper:en_US-lessac-medium",
+   "dest": "piper/en_US-lessac-medium.onnx.json",
+   "url": "https://huggingface.co/rhasspy/piper-voices/resolve/5e5cbfd83ff2692b1220d72e3effc4a4a62c6dd7/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json",
+   "sha256": "efe19c417bed055f2d69908248c6ba650fa135bc868b0e6abb3da181dab690a0",
+   "size": 4885
+  },
+  {
+   "set": "piper:en_GB-alba-medium",
+   "dest": "piper/en_GB-alba-medium.onnx",
+   "url": "https://huggingface.co/rhasspy/piper-voices/resolve/5e5cbfd83ff2692b1220d72e3effc4a4a62c6dd7/en/en_GB/alba/medium/en_GB-alba-medium.onnx",
+   "sha256": "1f9da809b6da1ef4190bb5dd6cce4f4af803274539e9cf9e0693085150bac3d7",
+   "size": 63221984
+  },
+  {
+   "set": "piper:en_GB-alba-medium",
+   "dest": "piper/en_GB-alba-medium.onnx.json",
+   "url": "https://huggingface.co/rhasspy/piper-voices/resolve/5e5cbfd83ff2692b1220d72e3effc4a4a62c6dd7/en/en_GB/alba/medium/en_GB-alba-medium.onnx.json",
+   "sha256": "ed4b1f015a8aae5eb26d4bdeed7b712c660f5698a0dd954aa6df9c8be60b900b",
+   "size": 6295
+  },
+  {
+   "set": "piper:en_GB-cori-high",
+   "dest": "piper/en_GB-cori-high.onnx",
+   "url": "https://huggingface.co/rhasspy/piper-voices/resolve/5e5cbfd83ff2692b1220d72e3effc4a4a62c6dd7/en/en_GB/cori/high/en_GB-cori-high.onnx",
+   "sha256": "470b4dd634c98f8a4850d7626ffc3dfc90774628eeef6605a6dd8f88f30a5903",
+   "size": 114219352
+  },
+  {
+   "set": "piper:en_GB-cori-high",
+   "dest": "piper/en_GB-cori-high.onnx.json",
+   "url": "https://huggingface.co/rhasspy/piper-voices/resolve/5e5cbfd83ff2692b1220d72e3effc4a4a62c6dd7/en/en_GB/cori/high/en_GB-cori-high.onnx.json",
+   "sha256": "9e7fb5b5671612c22f3c81cbe46c1ae87b031a4632bcb509e499dad6f1e2adec",
+   "size": 4963
+  },
+  {
+   "set": "piper:en_US-lessac-high",
+   "dest": "piper/en_US-lessac-high.onnx",
+   "url": "https://huggingface.co/rhasspy/piper-voices/resolve/5e5cbfd83ff2692b1220d72e3effc4a4a62c6dd7/en/en_US/lessac/high/en_US-lessac-high.onnx",
+   "sha256": "4cabf7c3a638017137f34a1516522032d4fe3f38228a843cc9b764ddcbcd9e09",
+   "size": 113895201
+  },
+  {
+   "set": "piper:en_US-lessac-high",
+   "dest": "piper/en_US-lessac-high.onnx.json",
+   "url": "https://huggingface.co/rhasspy/piper-voices/resolve/5e5cbfd83ff2692b1220d72e3effc4a4a62c6dd7/en/en_US/lessac/high/en_US-lessac-high.onnx.json",
+   "sha256": "db42b97d9859f257bc1561b8ed980e7fb2398402050a74ddd6cbec931a92412f",
+   "size": 4883
+  }
+ ]
+}

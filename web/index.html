@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>__TUTOR__ - AI tutor</title>
+<meta name="tutor-name" content="__TUTOR__">
+<meta name="tutor-context" content="__CONTEXT__">
+<meta name="theme-color" content="#10141a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="__TUTOR__">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
+<link rel="apple-touch-icon" href="data:image/png;base64,__ICON__">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<main>
+  <header>
+    <h1>__TUTOR__</h1>
+    <span id="timer" class="timer">00:00</span>
+  </header>
+
+  <section id="orb" class="orb idle" aria-live="polite">
+    <div class="ring"></div>
+    <div id="stateText" class="state-text">Ready</div>
+  </section>
+
+  <section id="log" class="log" aria-label="Conversation"></section>
+
+  <div id="notice" class="notice" hidden></div>
+
+  <section id="accBar" class="accbar" hidden>
+    <div id="accHint" class="acchint" aria-live="polite"></div>
+    <button id="sendBtn" class="btn send">Send</button>
+    <button id="clearBtn" class="btn clear">Clear</button>
+  </section>
+
+  <section class="controls">
+    <button id="callBtn" class="btn call">Call</button>
+    <button id="muteBtn" class="btn mute" disabled>Mute</button>
+  </section>
+
+  <section class="options">
+    <label class="sel">Mode
+      <select id="mode">
+        <option value="chat">Chat - no corrections</option>
+        <option value="tutor" selected>Tutor - gentle tips</option>
+        <option value="strict">Strict - correct everything</option>
+        <option value="interview">Interview - job interview practice</option>
+      </select>
+    </label>
+    <label class="sel">Model
+      <select id="model">
+        <option value="sonnet" selected>Sonnet (default)</option>
+        <option value="haiku">Haiku (faster, lighter)</option>
+      </select>
+    </label>
+    <label class="sel">Voice
+      <select id="voice"><option value="">Default</option></select>
+    </label>
+    <label class="sel">End phrase <small>(say it to send your turn)</small>
+      <input type="text" id="phrase" maxlength="80" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="that's over for now">
+    </label>
+    <label><input type="checkbox" id="barge"> Let me interrupt the tutor <small>(use headphones)</small></label>
+    <button id="newsBtn" class="link" disabled hidden title="Start a call first">What's new in my project?</button>
+    <button id="resetBtn" class="link">New conversation</button>
+  </section>
+</main>
+<script src="/vad.js"></script>
+<script src="/turn.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

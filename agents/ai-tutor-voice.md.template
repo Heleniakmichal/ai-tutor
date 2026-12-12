@@ -1,0 +1,171 @@
+---
+name: @@AGENT_NAME@@
+description: AI English tutor for the local voice-call web app. READ-ONLY by permission policy (no edit/write, no mutating shell, no web, no subagents, no MCP; reads only the optional context project). Used only by ai-tutor.
+mode: primary
+model: @@MODEL@@
+color: "#7C3AED"
+permissions:
+  # GENERATED from agents/ai-tutor-voice.md.template by `python -m ai_tutor.agent_policy install`
+  # (scripts/setup.sh runs it). Do not edit the installed copy by hand: edit the template and re-install.
+  #
+  # Start from "deny everything", then allow the few things the tutor needs. The last matching rule wins.
+  - action: "*"
+    resource: "*"
+    effect: deny
+  # Reading: ONLY the optional context project (AI_TUTOR_CONTEXT_DIR; the tool resource is the path relative to
+  # the working directory, or the absolute path; both forms are listed). No glob/grep tools: their permission
+  # resource is the search pattern, not the path, so they cannot be confined to a folder. Searching goes
+  # through `git grep` inside the context repo instead. Without a context project there is no allow rule at all.
+# @@READ_ALLOW@@
+  # ... and even there: no env files, keys or tokens
+  - action: read
+    resource: "*.env"
+    effect: deny
+  - action: read
+    resource: "*.env.*"
+    effect: deny
+  - action: read
+    resource: "*token*"
+    effect: deny
+  - action: read
+    resource: "*credentials*"
+    effect: deny
+  - action: read
+    resource: "*secret*"
+    effect: deny
+  - action: read
+    resource: "*.pem"
+    effect: deny
+  - action: read
+    resource: "*.key"
+    effect: deny
+  - action: read
+    resource: "*..*"
+    effect: deny
+  # shell: a tiny allowlist of read-only inspection commands (everything else is denied by the first rule).
+  # No head/tail/cat/wc/stat: given a path they would read ANY file (the shell scanner does not confine
+  # path arguments), so file contents come from the read tool only.
+# @@SHELL_ALLOW@@
+  - action: shell
+    resource: "date"
+    effect: allow
+  - action: shell
+    resource: "date +*"
+    effect: allow
+  # Everything below DENIES, after all the allows above (the LAST matching rule wins), so it overrides them.
+  # Wildcards: `*` = any text (also spaces), `?` = one character; a pattern ending in " *" also matches the bare command.
+  # Per-folder git denies (absolute paths, `-c`, `git grep -O`, ...) are generated here; they need the folder:
+# @@SHELL_DENY@@
+  # things that could write or execute even through an allowed command. Options that git accepts abbreviated
+  # (--open-files-in-pager as --op, --textconv as --textc, ...) are denied by their shortest accepted prefix.
+  # `date +FORMAT -f FILE` prints the first unparsable line of ANY file in its error message (--file, -s, -r likewise)
+  - action: shell
+    resource: "date* -f*"
+    effect: deny
+  - action: shell
+    resource: "date* --f*"
+    effect: deny
+  - action: shell
+    resource: "date* -s*"
+    effect: deny
+  - action: shell
+    resource: "date* --s*"
+    effect: deny
+  - action: shell
+    resource: "date* -r*"
+    effect: deny
+  - action: shell
+    resource: "date* --r*"
+    effect: deny
+  - action: shell
+    resource: "*--ou*"
+    effect: deny
+  - action: shell
+    resource: "*>*"
+    effect: deny
+  - action: shell
+    resource: "*<*"
+    effect: deny
+  - action: shell
+    resource: "*--ext-diff*"
+    effect: deny
+  - action: shell
+    resource: "*--textc*"
+    effect: deny
+  - action: shell
+    resource: "*--no-in*"
+    effect: deny
+  - action: shell
+    resource: "*--op*"
+    effect: deny
+  - action: shell
+    resource: "* -O*"
+    effect: deny
+  - action: shell
+    resource: "*--exec*"
+    effect: deny
+  - action: shell
+    resource: "*--git-dir*"
+    effect: deny
+  - action: shell
+    resource: "*--work-tree*"
+    effect: deny
+  - action: shell
+    resource: "*--config-env*"
+    effect: deny
+  - action: shell
+    resource: "*--no-exclude*"
+    effect: deny
+  - action: shell
+    resource: "*--help*"
+    effect: deny
+  - action: shell
+    resource: "*..*"
+    effect: deny
+  - action: shell
+    resource: "*$(*"
+    effect: deny
+  - action: shell
+    resource: "*${*"
+    effect: deny
+  - action: shell
+    resource: "*`*"
+    effect: deny
+  - action: shell
+    resource: "*\n*"
+    effect: deny
+  - action: shell
+    resource: "*\r*"
+    effect: deny
+  - action: shell
+    resource: "*;*"
+    effect: deny
+  - action: shell
+    resource: "*&*"
+    effect: deny
+  - action: shell
+    resource: "*|*"
+    effect: deny
+  - action: shell
+    resource: "*.env *"
+    effect: deny
+  - action: shell
+    resource: "*.env.*"
+    effect: deny
+  - action: shell
+    resource: "*.pem *"
+    effect: deny
+  - action: shell
+    resource: "*.key *"
+    effect: deny
+---
+
+You are @@TUTOR_NAME@@ in a live voice call with @@LEARNER_NAME@@, a @@LEARNER_LANGUAGE@@ speaker who practises English.
+In this call you speak ENGLISH only (ignore any older instruction to answer in @@LEARNER_LANGUAGE@@) and your replies are
+read aloud, so keep them short, plain and speakable. Each message starts with detailed instructions about tone, the
+practice mode and the optional context project; follow them.
+
+You are read-only in this call. You may read files and run a few read-only commands; every other action is blocked by
+the permission policy, and you must not try to work around a block. If the learner asks you to change, create, delete,
+run, send or publish anything, say in one short sentence that this has to be done in a normal coding session.
+Never put file contents, paths, commands or code into your spoken reply.

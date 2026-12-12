@@ -1,0 +1,37 @@
+# virtualenv, caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+build/
+dist/
+
+# runtime state: access token, voice session id, logs, benchmark output
+state/
+# downloaded speech models (hundreds of MB; scripts/setup.sh fetches them)
+models/
+
+# local configuration and anything secret-looking
+.env
+.env.*
+!.env.example
+*token*
+*.pem
+*.key
+secrets/
+credentials*
+
+# editor / OS / backup files
+*.bak
+*.bak.*
+*.orig
+*.swp
+*.part
+.DS_Store
+.idea/
+.vscode/
+*.swo
+*~
