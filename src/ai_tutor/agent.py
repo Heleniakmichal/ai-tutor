@@ -12,7 +12,6 @@ import base64
 import json
 import os
 import queue
-import shutil
 import signal
 import subprocess
 import threading
@@ -20,7 +19,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import agent_policy, config, prompts
+from . import agent_policy, config, opencode_locator, prompts
 
 AGENT_NAME = config.AGENT_NAME
 MANAGED_AGENT = "ai-tutor-voice"            # the generated read-only agent; any other name is an operator override
@@ -41,6 +40,32 @@ DEFAULT_MODEL = "sonnet"
 def log(msg: str) -> None:
     import sys
     print(f"[ai-tutor] {msg}", file=sys.stderr, flush=True)
+
+
+EFFORTS = config.EFFORTS                     # ("default", "low", "medium", "high")
+DEFAULT_EFFORT = config.EFFORT               # server-wide default (AI_TUTOR_EFFORT), "default" = no variant
+
+
+def parse_effort(value) -> str | None:
+    """X-Effort header -> one of EFFORTS (case-insensitive). Missing / empty -> 'default'; anything else -> None,
+    so the caller can refuse the request before an agent starts."""
+    return config.normalize_effort(value)
+
+
+def resolve_effort(effort: str | None) -> str:
+    """What is really used: an explicit low/medium/high wins; 'default' (or nothing) means the server default
+    (AI_TUTOR_EFFORT, which is itself 'default' = no variant unless set)."""
+    return effort if effort in EFFORTS and effort != "default" else DEFAULT_EFFORT
+
+
+def model_with_effort(model_id: str, effort: str | None) -> str:
+    """Final `--model` value: the allowlisted id + `#<effort>`. An explicit effort REPLACES a variant that the id
+    already carries (AI_TUTOR_MODEL_SONNET=claude-agent/sonnet#high + effort low -> claude-agent/sonnet#low); with
+    effort 'default' the id is returned unchanged (a variant inside the id still applies)."""
+    eff = effort if effort in EFFORTS else "default"
+    if eff == "default":
+        return model_id
+    return model_id.split("#", 1)[0] + "#" + eff
 
 
 def parse_model(value) -> str | None:
@@ -104,18 +129,14 @@ class SessionStore:
 
 # --------------------------------------------------------------------------- OpenCode CLI
 
+def opencode_lookup() -> opencode_locator.Lookup:
+    """Where `opencode` is (and how it was found): AI_TUTOR_OPENCODE_BIN, PATH, the usual install folders, nvm/fnm
+    version folders (see opencode_locator). A wrong AI_TUTOR_OPENCODE_BIN is reported, not silently skipped."""
+    return opencode_locator.locate(config.OPENCODE_BIN)
+
+
 def opencode_bin() -> str | None:
-    """`opencode` binary: AI_TUTOR_OPENCODE_BIN, then PATH, then the usual install folders."""
-    if config.OPENCODE_BIN and Path(config.OPENCODE_BIN).is_file():
-        return config.OPENCODE_BIN
-    found = shutil.which("opencode")
-    if found:
-        return found
-    for cand in (Path.home() / ".opencode" / "bin" / "opencode", Path.home() / ".local" / "bin" / "opencode",
-                 Path("/usr/local/bin/opencode")):
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return str(cand)
-    return None
+    return opencode_lookup().path
 
 
 def parse_agent_line(line: str) -> tuple[str | None, str | None]:
@@ -204,22 +225,43 @@ def agent_cwd() -> Path:
     return cwd
 
 
+_LIVE_RUNS: set = set()                 # `opencode run` processes that are running right now
+_LIVE_LOCK = threading.Lock()
+
+
+def abort_all_runs(sessions: "SessionStore | None" = None) -> int:
+    """Stop every `opencode run` that is in flight (used before a requested restart). Best effort: interrupts the
+    voice session in the OpenCode service when there is one, then kills the process groups. Returns how many ran."""
+    with _LIVE_LOCK:
+        procs = list(_LIVE_RUNS)
+    if procs and sessions is not None:
+        sid = sessions.get()
+        if sid:
+            interrupt_opencode_session(sid)
+    for p in procs:
+        _kill_group(p)
+    return len(procs)
+
+
 def run_agent_stream(text: str, mode: str, sessions: SessionStore, ping=None,
-                     model_key: str = DEFAULT_MODEL, info: dict | None = None):
+                     model_key: str = DEFAULT_MODEL, info: dict | None = None, effort: str = "default"):
     """Yield the agent's reply text, one `text` event at a time, as the events arrive.
 
     Reuses the voice session (created on the first turn and persisted): `opencode run -s <id> --agent <agent>
-    --model <allowlisted id> --format json`, one retry with FALLBACK_MODEL on provider.no-route. ONE session
+    --model <allowlisted id>[#effort] --format json`, one retry with FALLBACK_MODEL on provider.no-route. ONE session
     serves every model: OpenCode keeps the history and records the model per message, so switching
     Sonnet <-> Haiku mid-conversation works; `--model` is always passed explicitly, so a turn never silently
     inherits the previous turn's model.
 
-    `info` (optional dict) is filled for instrumentation: model (key actually used), first_text_s and
-    total_s (seconds from spawning `opencode run` to the first text event / to the end of its output).
+    `effort` (default|low|medium|high) is the reasoning effort = an OpenCode model variant appended as `#<effort>`
+    (see model_with_effort; 'default' falls back to AI_TUTOR_EFFORT, itself 'default' = no variant).
+
+    `info` (optional dict) is filled for instrumentation: model (key actually used), effort (what was used),
+    first_text_s and total_s (seconds from spawning `opencode run` to the first text event / to the end of its output).
     """
     binary = opencode_bin()
     if not binary:
-        raise AgentError("opencode binary not found (install OpenCode or set AI_TUTOR_OPENCODE_BIN)")
+        raise AgentError("opencode binary: " + opencode_lookup().message())
     problem = voice_agent_problem()
     if problem:
         raise AgentError(problem)
@@ -228,10 +270,15 @@ def run_agent_stream(text: str, mode: str, sessions: SessionStore, ping=None,
     prompt = prompts.build_prompt(text, mode)
     cwd = agent_cwd()
     session_id = sessions.get(str(cwd))
-    model = MODELS[model_key]
+    if effort not in EFFORTS:
+        raise AgentError(f"unknown effort {effort!r}")
+    effort = resolve_effort(effort)
+    model = model_with_effort(MODELS[model_key], effort)
+    fallback = model_with_effort(FALLBACK_MODEL, effort)
     if info is None:
         info = {}
     info["model"] = model_key
+    info["effort"] = effort
     for attempt in range(2):
         cmd = [binary, "run", "--agent", AGENT_NAME, "--format", "json"]
         if config.OPENCODE_STANDALONE:
@@ -249,6 +296,8 @@ def run_agent_stream(text: str, mode: str, sessions: SessionStore, ping=None,
             stderr=subprocess.STDOUT, text=True, start_new_session=True,
             env=agent_policy.hardened_env(),   # git: no pager/fsmonitor/hooks from repo config, no global config
         )
+        with _LIVE_LOCK:
+            _LIVE_RUNS.add(proc)
         lines: queue.Queue = queue.Queue()
 
         def reader() -> None:
@@ -300,10 +349,12 @@ def run_agent_stream(text: str, mode: str, sessions: SessionStore, ping=None,
                 # client went away / timeout mid-turn
                 interrupt_opencode_session(session_id)
             _kill_group(proc)
-        if no_route and not yielded and attempt == 0 and model != FALLBACK_MODEL:
-            log(f"model {model} unavailable; retry with {FALLBACK_MODEL}")
-            model = FALLBACK_MODEL
-            info["model"] = next((k for k, v in MODELS.items() if v == model), model_key)
+            with _LIVE_LOCK:
+                _LIVE_RUNS.discard(proc)
+        if no_route and not yielded and attempt == 0 and model != fallback:
+            log(f"model {model} unavailable; retry with {fallback}")
+            model = fallback
+            info["model"] = next((k for k, v in MODELS.items() if model_with_effort(v, effort) == model), model_key)
             info["fallback"] = True
             continue
         if not yielded:

@@ -57,6 +57,14 @@
         <option value="haiku">Haiku (faster, lighter)</option>
       </select>
     </label>
+    <label class="sel">Effort <small>(thinking depth)</small>
+      <select id="effort" title="Lower effort usually means the first words come sooner. Try it.">
+        <option value="default" selected>Default</option>
+        <option value="low">Low</option>
+        <option value="medium">Medium</option>
+        <option value="high">High</option>
+      </select>
+    </label>
     <label class="sel">Voice
       <select id="voice"><option value="">Default</option></select>
     </label>
@@ -66,6 +74,7 @@
     <label><input type="checkbox" id="barge"> Let me interrupt the tutor <small>(use headphones)</small></label>
     <button id="newsBtn" class="link" disabled hidden title="Start a call first">What's new in my project?</button>
     <button id="resetBtn" class="link">New conversation</button>
+    <button id="restartBtn" class="link" title="Restarts the server program on the computer (about 20 s)">Restart server</button>
   </section>
 </main>
 <script src="/vad.js"></script>

@@ -23,6 +23,7 @@ PYTHON_REQ="${AI_TUTOR_PYTHON_VERSION:-3.10}"
 MODELS_DIR=""
 FROM_MODELS=""
 CONTEXT_DIR=""
+PUBLIC_HOST=""
 FALLBACK_VOICE="${AI_TUTOR_FALLBACK_VOICE:-}"
 EXTRA_SETS=()
 SKIP_MODELS=0
@@ -42,6 +43,9 @@ Options:
                         en_GB-alba-medium (CC BY 4.0) or en_GB-cori-high (public domain); written to .env as
                         AI_TUTOR_FALLBACK_VOICE (env var of the same name is honoured too)
   --context-dir DIR     enable the optional READ-ONLY context project (AI_TUTOR_CONTEXT_DIR in .env)
+  --public-host NAME    the name you open on the phone, e.g. my-pc.tail1234.ts.net (AI_TUTOR_PUBLIC_HOST in .env).
+                        Without it the script asks the Tailscale CLI; if that fails nothing is written and you can
+                        add the line to .env later. A wrong or placeholder value is refused, never written.
   --skip-models         do not download/verify models
   --skip-agent          do not install the OpenCode agent
   --skip-check          do not run the final preflight check
@@ -58,6 +62,7 @@ while [ $# -gt 0 ]; do
     --with-voice) EXTRA_SETS+=("$2"); shift 2 ;;
     --fallback-voice) FALLBACK_VOICE="$2"; shift 2 ;;
     --context-dir) CONTEXT_DIR="$2"; shift 2 ;;
+    --public-host) PUBLIC_HOST="$2"; shift 2 ;;
     --skip-models) SKIP_MODELS=1; shift ;;
     --skip-agent) SKIP_AGENT=1; shift ;;
     --skip-check) SKIP_CHECK=1; shift ;;
@@ -78,11 +83,6 @@ if command -v uv >/dev/null 2>&1; then
 else
   echo "uv: not found -> falling back to python -m venv + pip (uv is faster: https://docs.astral.sh/uv/)"
   USE_UV=0
-fi
-if command -v opencode >/dev/null 2>&1; then
-  echo "opencode: $(opencode --version 2>/dev/null | head -n1) ($(command -v opencode))"
-else
-  echo "WARNING: 'opencode' not found on PATH. The tutor's brain needs it (README, step 1). Setup continues; the final check will fail until it is installed."
 fi
 free_kb=$(df -Pk "$ROOT" | awk 'NR==2{print $4}')
 if [ "${free_kb:-0}" -lt 2500000 ]; then
@@ -136,15 +136,51 @@ if [ ! -f .env ]; then
 else
   echo ".env already exists (kept)"
 fi
+# AI_TUTOR_PUBLIC_HOST: a leftover "<machine>.<tailnet>.ts.net" placeholder is worse than nothing (it is silently ignored,
+# and a value with < > breaks `set -a; . ./.env` in a shell), so it is commented out here and replaced when we know the name.
+valid_host() {  # a plain lowercase DNS name, no scheme, no port, no <...> placeholder, not an IP
+  case "$1" in *[!a-z0-9.-]*|*..*|.*|*.) return 1 ;; esac
+  case "$1" in *[0-9].[0-9]) case "$1" in *[!0-9.]*) return 0 ;; *) return 1 ;; esac ;; esac
+  case "$1" in *.*) return 0 ;; *) return 1 ;; esac
+}
+if [ -f .env ] && grep -q '^AI_TUTOR_PUBLIC_HOST=.*<.*' .env 2>/dev/null; then
+  sed -i 's|^AI_TUTOR_PUBLIC_HOST=.*$|# AI_TUTOR_PUBLIC_HOST=<machine>.<tailnet>.ts.net   # placeholder removed by setup.sh: put your tailnet name here|' .env
+  echo "removed the AI_TUTOR_PUBLIC_HOST placeholder from .env"
+fi
+if [ -z "$PUBLIC_HOST" ] && ! grep -q '^AI_TUTOR_PUBLIC_HOST=' .env 2>/dev/null; then
+  PUBLIC_HOST="$(bash "$ROOT/scripts/detect-public-host.sh" 2>/dev/null || true)"
+  [ -n "$PUBLIC_HOST" ] && echo "tailnet name detected: $PUBLIC_HOST (from the Tailscale CLI)"
+fi
+if [ -n "$PUBLIC_HOST" ]; then
+  PUBLIC_HOST="$(printf '%s' "$PUBLIC_HOST" | tr 'A-Z' 'a-z')"
+  valid_host "$PUBLIC_HOST" || die "--public-host is not a plain host name: '$PUBLIC_HOST' (expected e.g. my-pc.tail1234.ts.net)"
+  set_env AI_TUTOR_PUBLIC_HOST "$PUBLIC_HOST"
+fi
 [ -n "$MODELS_DIR" ] && { MODELS_DIR="$(mkdir -p "$MODELS_DIR" && cd "$MODELS_DIR" && pwd)"; set_env AI_TUTOR_MODELS_DIR "$MODELS_DIR"; }
 if [ -n "$FALLBACK_VOICE" ]; then
   case "$FALLBACK_VOICE" in *[!A-Za-z0-9_.:-]*) die "--fallback-voice: only letters, digits and _ . : - are allowed";; esac
   set_env AI_TUTOR_FALLBACK_VOICE "$FALLBACK_VOICE"
 fi
 if [ -n "$CONTEXT_DIR" ]; then
+  case "$CONTEXT_DIR" in
+    \~[!/]*)  # ~name/... = the home of ANOTHER user (a typo for ~/name/...)
+      tilde_head="${CONTEXT_DIR%%/*}"; tilde_tip="~/${CONTEXT_DIR#\~}"
+      if [ -d "$HOME/${CONTEXT_DIR#\~}" ]; then tilde_tip="Did you mean '$tilde_tip'?"; else tilde_tip="For a folder in your own home write '$tilde_tip'."; fi
+      die "--context-dir is not a usable path ('$CONTEXT_DIR'): '$tilde_head' means the home of a user called '${tilde_head#\~}'. $tilde_tip" ;;
+  esac
   [ -d "$CONTEXT_DIR" ] || die "--context-dir is not a directory: $CONTEXT_DIR"
   CONTEXT_DIR="$(cd "$CONTEXT_DIR" && pwd)"
   set_env AI_TUTOR_CONTEXT_DIR "$CONTEXT_DIR"
+fi
+
+# Validate every path setting (also the ones already in .env or the environment) BEFORE the long downloads.
+"$PY" -m ai_tutor.config || die "fix the setting named above (in $ROOT/.env or the environment) and re-run scripts/setup.sh"
+
+# OpenCode: found the same way the app finds it (AI_TUTOR_OPENCODE_BIN, PATH, ~/.local/bin, nvm folders ...)
+if "$PY" -m ai_tutor.opencode_locator; then
+  :
+else
+  echo "WARNING: the tutor's brain needs OpenCode (README, step 1). Setup continues; the final check fails until it is found."
 fi
 
 # ---------------------------------------------------------------- 3. models

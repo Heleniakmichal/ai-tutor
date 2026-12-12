@@ -45,9 +45,10 @@ def _rule(action: str, resource: str, effect: str = "allow") -> str:
 
 
 def check_context_dir(ctx: Path) -> Path:
-    ctx = ctx.expanduser().resolve()
-    if not ctx.is_dir():
-        raise PolicyError(f"AI_TUTOR_CONTEXT_DIR is not a directory: {ctx}")
+    try:
+        ctx = config.parse_path("AI_TUTOR_CONTEXT_DIR", str(ctx), is_dir=True, must_exist=True, resolve=True)
+    except config.ConfigError as e:
+        raise PolicyError(str(e)) from None
     if ctx == Path(ctx.anchor) or len(ctx.parts) < 3:
         raise PolicyError(f"refusing a context dir this close to the filesystem root: {ctx}")
     if not _SAFE_PATH.fullmatch(ctx.as_posix()):
@@ -283,8 +284,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--context-dir", default=None, help="override AI_TUTOR_CONTEXT_DIR")
     ap.add_argument("--no-context", action="store_true", help="ignore AI_TUTOR_CONTEXT_DIR (no context project)")
     args = ap.parse_args(argv)
-    ctx = None if args.no_context else (Path(args.context_dir) if args.context_dir else config.CONTEXT_DIR)
     try:
+        # a bad AI_TUTOR_CONTEXT_DIR must stop us (installing "no context project" instead would silently change the
+        # permission rules); it is only irrelevant when --context-dir / --no-context replace it
+        overridden = args.no_context or bool(args.context_dir)
+        config.ensure_valid(("AI_TUTOR_CONTEXT_DIR",) if overridden else ())
+        if args.no_context:
+            ctx = None
+        elif args.context_dir:
+            ctx = config.parse_path("--context-dir", args.context_dir, is_dir=True, must_exist=True, resolve=True)
+        else:
+            ctx = config.CONTEXT_DIR
         if args.cmd == "render":
             sys.stdout.write(render(ctx))
         elif args.cmd == "git-env":
@@ -297,7 +307,7 @@ def main(argv: list[str] | None = None) -> int:
             ok, msg = status(ctx)
             print(msg)
             return 0 if ok else 1
-    except (PolicyError, OSError) as e:
+    except (PolicyError, config.ConfigError, OSError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
     return 0

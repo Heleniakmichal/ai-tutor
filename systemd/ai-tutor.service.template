@@ -11,6 +11,8 @@ WorkingDirectory=@@ROOT@@
 Environment=AI_TUTOR_HOME=@@ROOT@@
 Environment=PATH=@@PATH@@
 # More settings (voice, persona, context project ...) come from @@ROOT@@/.env, which the app reads itself.
+# Restart=always (not on-failure): the page's "Restart server" button makes the process exit cleanly (code 0) and relies on
+# systemd starting it again. `systemctl --user stop` is never undone by this.
 Restart=always
 RestartSec=5
 # Logs: journalctl --user -u @@NAME@@ -f   (one numbers-only line per turn; never transcripts, replies or the token)

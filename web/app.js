@@ -24,7 +24,7 @@
   var $ = function (id) { return document.getElementById(id); };
   var el = {
     orb: $('orb'), stateText: $('stateText'), log: $('log'), notice: $('notice'), timer: $('timer'),
-    call: $('callBtn'), mute: $('muteBtn'), mode: $('mode'), model: $('model'), voice: $('voice'), barge: $('barge'), reset: $('resetBtn'), news: $('newsBtn'),
+    call: $('callBtn'), mute: $('muteBtn'), mode: $('mode'), model: $('model'), effort: $('effort'), restart: $('restartBtn'), voice: $('voice'), barge: $('barge'), reset: $('resetBtn'), news: $('newsBtn'),
     accBar: $('accBar'), accHint: $('accHint'), send: $('sendBtn'), clear: $('clearBtn'), phrase: $('phrase')
   };
 
@@ -35,7 +35,7 @@
     vadTimer: null, lastTick: 0, clockTimer: null, callStart: 0,
     rec: null, recChunks: [], recStart: 0, recMime: Vad.pickRecorderMime(window.MediaRecorder), hearStart: 0,
     turnId: 0, abort: null, streamDone: true, pending: 0, playChain: Promise.resolve(), nextTime: 0,
-    sources: new Set(), alBubble: null, wake: null, turnModel: '',
+    sources: new Set(), alBubble: null, wake: null, turnModel: '', turnEffort: '', restarting: false,
     // phrase mode: one accumulator per turn; accGen invalidates replies of cleared / sent turns
     acc: Turn.createAccumulator({}), accGen: 0, segCtl: new Set(), segVoiced: 0, swapping: false,
     liveBubble: null, lastAccTick: 0, serverPhrase: Turn.DEFAULT_PHRASE, textTurn: false,
@@ -63,6 +63,16 @@
     saveStr('model', el.model.value);
     if (st.state !== 'idle') addMsg('sys', 'Model: ' + MODELS[el.model.value] + ' (from the next turn)');
   };
+  // effort: reasoning depth = an OpenCode model variant (#low / #medium / #high). "default" adds nothing (the server's
+  // AI_TUTOR_EFFORT, normally no variant). Remembered per browser, sent with every turn as X-Effort (server allowlist).
+  var EFFORTS = { 'default': 'default', low: 'low', medium: 'medium', high: 'high' };
+  var savedEffort = loadStr('effort', 'default');
+  el.effort.value = EFFORTS[savedEffort] ? savedEffort : 'default';
+  el.effort.onchange = function () {
+    saveStr('effort', el.effort.value);
+    if (st.state !== 'idle') addMsg('sys', 'Effort: ' + el.effort.value + ' (from the next turn)');
+  };
+  function effortTag(e) { return e && e !== 'default' && EFFORTS[e] ? ' · ' + e : ''; }   // " · low" (nothing for default)
   el.barge.checked = loadSetting('barge');
   el.barge.onchange = function () { saveSetting('barge', el.barge.checked); };
   el.voice.onchange = function () { saveStr('voice', el.voice.value); };
@@ -93,7 +103,10 @@
     var shown = (st.muted && (s === 'listening' || s === 'hearing')) ? 'muted' : s;
     el.orb.className = 'orb ' + shown;
     var label = shown === 'muted' ? 'Muted' : LABELS[s];
-    if (s === 'thinking') label += ' (' + MODELS[st.turnModel || el.model.value] + ')';   // which model is answering
+    if (s === 'thinking') {                                  // which model (and effort) is answering
+      var mdl = MODELS[st.turnModel || el.model.value] + effortTag(st.turnEffort || el.effort.value);
+      label += ' (' + mdl + ')';
+    }
     el.stateText.textContent = label;
   }
   function addMsg(kind, text, who) {
@@ -106,7 +119,7 @@
     return d;
   }
   function appendAl(text) {
-    if (!st.alBubble) st.alBubble = addMsg('al', text, TUTOR + (MODELS[st.turnModel] ? ' · ' + MODELS[st.turnModel] : ''));
+    if (!st.alBubble) st.alBubble = addMsg('al', text, TUTOR + (MODELS[st.turnModel] ? ' · ' + MODELS[st.turnModel] + effortTag(st.turnEffort) : ''));
     else { var t = st.alBubble.querySelector('.txt'); t.textContent += ' ' + text; el.log.scrollTop = el.log.scrollHeight; }
   }
   function notice(msg) { el.notice.textContent = msg; el.notice.hidden = !msg; }
@@ -326,7 +339,7 @@
         headers: { 'Content-Type': blob.type || 'audio/webm', 'X-Seg': String(idx), 'X-Seg-Voiced-Ms': String(Math.round(voiced)) }
       });
       if (gen !== st.accGen) return;
-      if (r.status === 401) { notice('Signed out. Open your private link again.'); hangUp(); return; }
+      if (r.status === 401) { notice('Signed out. Reload this page and sign in again (password or private link).'); hangUp(); return; }
       if (!r.ok) {
         var msg = 'Server said ' + r.status;
         try { msg = (await r.json()).error || msg; } catch (e) { /* not json */ }
@@ -386,15 +399,16 @@
     st.abort = new AbortController();
     st.streamDone = false; st.alBubble = null; st.textTurn = !!isText;
     st.turnModel = el.model.value;
-    setState('thinking');                            // refresh the state line so it names the model
+    st.turnEffort = el.effort.value;
+    setState('thinking');                            // refresh the state line so it names the model + effort
     var parser = Vad.createLineParser();
     try {
       var r = await fetch(url, {
         method: 'POST', body: body, credentials: 'same-origin', signal: st.abort.signal,
-        headers: { 'Content-Type': ctype, 'X-Mode': el.mode.value, 'X-Model': el.model.value, 'X-Voice': el.voice.value || '',
+        headers: { 'Content-Type': ctype, 'X-Mode': el.mode.value, 'X-Model': el.model.value, 'X-Effort': el.effort.value, 'X-Voice': el.voice.value || '',
                    'X-Practice': el.mode.value === 'chat' ? '0' : '1' }   // legacy header: an old server still honours corrections on/off
       });
-      if (r.status === 401) { notice('Signed out. Open your private link again.'); hangUp(); return; }
+      if (r.status === 401) { notice('Signed out. Reload this page and sign in again (password or private link).'); hangUp(); return; }
       if (!r.ok) {
         var msg = 'Server said ' + r.status;
         try { msg = (await r.json()).error || msg; } catch (e) { /* not json */ }
@@ -426,6 +440,8 @@
     switch (ev.type) {
       case 'transcript':
         if (MODELS[ev.model]) st.turnModel = ev.model;
+        if (ev.effort && EFFORTS[ev.effort]) st.turnEffort = ev.effort;   // what the server will really use
+        if (st.state === 'thinking') setState('thinking');
         if (!st.textTurn) addMsg('me', ev.text, 'You');   // a phrase-mode turn already shows the live bubble
         break;
       case 'reply': appendAl(ev.text); break;
@@ -447,7 +463,7 @@
           var tm = ev.timings;                       // label the answer with the model that really produced it
           if (st.alBubble && tm.model) {
             var who = st.alBubble.querySelector('small');
-            if (who) who.textContent = TUTOR + ' · ' + (MODELS[tm.model] || tm.model) +
+            if (who) who.textContent = TUTOR + ' · ' + (MODELS[tm.model] || tm.model) + effortTag(tm.effort) +
               (tm.first_audio_s != null ? ' · first audio ' + tm.first_audio_s + ' s' : '');
           }
         }
@@ -496,7 +512,7 @@
     el.call.textContent = 'Hang up'; el.call.classList.add('active');
     el.mute.disabled = false; el.mute.textContent = 'Mute'; el.mute.classList.remove('on');
     el.news.disabled = false; el.news.title = '';
-    addMsg('sys', 'Connected. Just start talking. Model: ' + MODELS[el.model.value] + ' · mode: ' + el.mode.value);
+    addMsg('sys', 'Connected. Just start talking. Model: ' + MODELS[el.model.value] + effortTag(el.effort.value) + ' · mode: ' + el.mode.value);
     try { if (navigator.wakeLock) st.wake = await navigator.wakeLock.request('screen'); } catch (e) { /* optional */ }
     resumeListening();
   }
@@ -539,9 +555,44 @@
     accDiscard();                                   // a new conversation never inherits half a sentence
     try {
       var r = await fetch('/api/reset', { method: 'POST', credentials: 'same-origin', body: '{}', headers: { 'Content-Type': 'application/json' } });
-      if (r.status === 401) { notice('Signed out. Open your private link again.'); return; }
+      if (r.status === 401) { notice('Signed out. Reload this page and sign in again (password or private link).'); return; }
       addMsg('sys', 'New conversation: ' + TUTOR + ' starts with a fresh session.');
     } catch (e) { notice('Could not reset: ' + e.message); }
+  };
+  // Restart server: POST /api/admin/restart (works only when the server runs as a systemd service; there is no stop
+  // button on purpose: a stopped server cannot be started again from this page). Afterwards wait until /api/status
+  // answers again and reload.
+  var RESTART_POLL_MS = 1500, RESTART_GIVE_UP_MS = 120000, RESTART_MIN_WAIT_MS = 12000;
+  el.restart.onclick = async function () {
+    if (st.restarting) return;
+    if (!window.confirm('Restart the server on the computer?\n\nIt is unavailable for about 20 seconds; a call in progress is ended.')) return;
+    if (st.state !== 'idle') hangUp();              // hang up first: the call cannot survive the restart
+    accDiscard();
+    var r;
+    try {
+      r = await fetch('/api/admin/restart', { method: 'POST', credentials: 'same-origin', body: '', headers: { 'Content-Type': 'application/json' } });
+    } catch (e) { notice('Could not reach the server: ' + e.message); return; }
+    if (r.status === 401) { notice('Signed out. Reload this page and sign in again (password or private link).'); return; }
+    if (r.status !== 202) {
+      var msg = 'Server said ' + r.status;
+      try { msg = (await r.json()).error || msg; } catch (e) { /* not json */ }
+      notice(msg); return;
+    }
+    st.restarting = true; el.restart.disabled = true; el.call.disabled = true;
+    notice('Restarting… (about 20 s)');
+    var t0 = Date.now(), sawDown = false;
+    (function poll() {
+      var elapsed = Date.now() - t0;
+      if (elapsed > RESTART_GIVE_UP_MS) {
+        st.restarting = false; el.restart.disabled = false; el.call.disabled = false;
+        notice('The server did not come back within 2 minutes. Check it on the computer (README: Operations).'); return;
+      }
+      fetch('/api/status', { credentials: 'same-origin', cache: 'no-store' }).then(function (s) {
+        if (s.ok && (sawDown || elapsed > RESTART_MIN_WAIT_MS)) { location.reload(); return; }   // (the old process answers for the first moments)
+        if (!s.ok) sawDown = true;                                      // 502 from the proxy while it is down, etc.
+        setTimeout(poll, RESTART_POLL_MS);
+      }, function () { sawDown = true; setTimeout(poll, RESTART_POLL_MS); });
+    })();
   };
   document.addEventListener('visibilitychange', function () {
     if (document.visibilityState !== 'visible' || !st.ctx) return;

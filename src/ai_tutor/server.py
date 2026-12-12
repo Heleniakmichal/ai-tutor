@@ -19,14 +19,24 @@ Run:  python -m ai_tutor            (with the project venv; see README.md)
 SECURITY MODEL (this controls an agent that can read files on this machine):
   * binds 127.0.0.1 ONLY (there is no option to change that);
   * EVERY route needs the access token (cookie or `Authorization: Bearer`); otherwise 401.
-    The only unauthenticated endpoint is POST /auth/exchange, which itself needs the token;
+    The only unauthenticated endpoints are POST /auth/exchange (alias POST /api/login), which itself needs the token OR
+    the owner's password, and GET /api/auth-info, which says only {"password_enabled": bool};
   * the token is 256-bit random, generated once into <state>/voice-call-token (chmod 600),
     never logged, never in a query string. It travels in the URL *fragment* (not sent to
     any server) and is exchanged once for an HttpOnly / SameSite=Strict cookie;
+  * optional PASSWORD (python -m ai_tutor --set-password; see auth.py): only a salted scrypt hash is stored
+    (<state>/voice-call-password, chmod 600), never plaintext and never from .env/the environment. Password attempts
+    have their own, stricter throttle (exponential lockout per client hint + a global ceiling, at most 2 KDFs at a
+    time, 429 when busy); a valid TOKEN still signs in during a password lockout (it is 256-bit random);
+    changing/clearing the password or rotating the token signs every browser out;
   * a request through a tunnel or proxy looks like loopback with a visitor-chosen Host, so
     "is it local?" is never used as a trust signal; with AI_TUTOR_PUBLIC_HOST set, any other Host gets 421;
   * body size cap, utterance length cap, one turn at a time, turn + auth-failure rate limits;
-  * the model (header X-Model) is picked from an allowlist (agent.MODELS); anything else is a 400;
+  * the model (header X-Model) is picked from an allowlist (agent.MODELS); anything else is a 400; so is the reasoning
+    effort (header X-Effort: default|low|medium|high, appended to the model id as an OpenCode variant `#low` ...);
+  * POST /api/admin/restart (same auth + same-origin rules as every POST, rate limited, no body) makes the process exit
+    cleanly so systemd restarts it; outside systemd (no INVOCATION_ID) it is refused with 409. There is NO stop endpoint:
+    a stopped server cannot be started again from the phone page;
   * /api/text-turn takes TEXT that becomes the user message and nothing else: it cannot choose the agent, model, mode,
     voice or any permission (the agent's permissions live in its generated file, never in a request).
 """
@@ -34,6 +44,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import getpass
 import hashlib
 import hmac
 import html
@@ -55,9 +66,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import agent as agentmod
-from . import config, prompts, speech_text, stt, tts
-from .agent import (AgentError, DEFAULT_MODEL, MODEL_LABELS, MODELS, SessionStore, log, parse_model,  # noqa: F401
-                    run_agent_stream, voice_agent_problem)
+from . import auth, config, prompts, speech_text, stt, tts
+from .agent import (AgentError, DEFAULT_EFFORT, DEFAULT_MODEL, EFFORTS, MODEL_LABELS, MODELS, SessionStore,  # noqa: F401
+                    log, parse_effort, parse_model, resolve_effort, run_agent_stream, voice_agent_problem)
 from .prompts import MODES, DEFAULT_MODE, build_prompt, normalize_mode  # noqa: F401
 from .stt import VoiceError
 
@@ -71,6 +82,9 @@ MAX_LOGIN_BODY = 2048
 MAX_SPOKEN_CHARS = 800                  # per reply; the rest stays text-only
 MAX_CONNECTIONS = 16
 TURNS_PER_MINUTE = 20
+RESTARTS_PER_MINUTE = 3                 # POST /api/admin/restart
+RESTART_DELAY_S = 0.5                   # the 202 reply is flushed before the process exits
+RESTART_FAILSAFE_S = 10.0               # hard exit if a clean shutdown hangs (systemd then restarts us anyway)
 AUTH_FAIL_LIMIT = 10                    # failures per minute per client HINT (see Handler._client_hint)
 AUTH_FAIL_GLOBAL_LIMIT = 60             # failures per minute over all hints: the real ceiling (hints are spoofable)
 AUTH_HINT_BUCKETS = 256                 # at most this many hint buckets are tracked
@@ -140,6 +154,12 @@ def segment_junk_reason(text: str, voiced_ms: float | None = None, rms: float | 
     return "hallucination" if weak else None
 
 
+def running_under_systemd() -> bool:
+    """True when systemd started this process as a service (it sets INVOCATION_ID); only then does a clean exit
+    lead to an automatic restart (`Restart=always` in the unit that scripts/install-service.sh writes)."""
+    return bool((os.environ.get("INVOCATION_ID") or "").strip())
+
+
 class TextTurnError(Exception):
     def __init__(self, code: int, message: str):
         super().__init__(message)
@@ -202,10 +222,12 @@ def load_or_create_token(path: Path, rotate: bool = False) -> str:
     return token
 
 
-def cookie_value_for(token: str) -> str:
-    """Cookie = HMAC(token, label): the raw token never sits in a cookie and a rotated
-    token invalidates every old cookie."""
-    return hmac.new(token.encode(), b"ai-tutor-cookie-v1", hashlib.sha256).hexdigest()
+def cookie_value_for(token: str, epoch: str = "") -> str:
+    """Cookie = HMAC(token, label [+ epoch]): the raw token never sits in a cookie, a rotated token invalidates every
+    old cookie, and so does a new `epoch` (rewritten by --set-password / --clear-password, see auth.py). Without an
+    epoch file (no password was ever set) the value is exactly what earlier versions issued."""
+    msg = b"ai-tutor-cookie-v2|" + epoch.encode() if epoch else b"ai-tutor-cookie-v1"
+    return hmac.new(token.encode(), msg, hashlib.sha256).hexdigest()
 
 
 # --------------------------------------------------------------------------- text helpers
@@ -325,11 +347,23 @@ def warm_models() -> None:
 class App:
     """Holds config, auth state and the (injectable) speech/agent engines."""
 
-    def __init__(self, token: str, state_dir: Path, stt=stt_file, tts=tts_wav, agent=None, token_path: Path | None = None):
+    def __init__(self, token: str, state_dir: Path, stt=stt_file, tts=tts_wav, agent=None, token_path: Path | None = None,
+                 password_path: Path | None = None, epoch_path: Path | None = None):
         self.token = token
-        self.cookie = cookie_value_for(token)
         self.token_path = token_path          # when given, a rotated token file is picked up without a restart
-        self._token_mtime = self._token_file_mtime()
+        # Password files live next to the token file; without a token_path (unit tests) there is no password support,
+        # so a stray file in a shared temp dir can never switch it on.
+        base = token_path.parent if token_path else None
+        self.password_path = password_path or (base / auth.PASSWORD_FILE if base else None)
+        self.epoch_path = epoch_path or (base / auth.EPOCH_FILE if base else None)
+        self.pw_record: auth.Record | None = None
+        self.pw_problem: str | None = None    # the password file exists but is unusable -> password sign-in is OFF
+        self.epoch = ""
+        self.cookie = cookie_value_for(token)
+        self._auth_stamp: tuple | None = None
+        self.pw_throttle = auth.AttemptThrottle()
+        self.kdf_slots = threading.BoundedSemaphore(auth.MAX_CONCURRENT_KDF)
+        self._reload_auth_files(initial=True)
         self.state_dir = state_dir
         self.sessions = SessionStore(state_dir / "voice-call-session.json")
         self.stt = stt
@@ -338,9 +372,14 @@ class App:
             self._tts_takes_voice = "voice" in inspect.signature(tts).parameters
         except (TypeError, ValueError):
             self._tts_takes_voice = False
-        self.agent = agent or (lambda text, mode, ping=None, model=DEFAULT_MODEL, info=None:
-                               run_agent_stream(text, mode, self.sessions, ping, model, info))
+        self.agent = agent or (lambda text, mode, ping=None, model=DEFAULT_MODEL, info=None, effort="default":
+                               run_agent_stream(text, mode, self.sessions, ping, model, info, effort))
         self.turn_lock = threading.Lock()
+        self._restarts: deque[float] = deque()
+        self.restarting = False
+        self._restart_timer: threading.Timer | None = None
+        self.restart_delay = RESTART_DELAY_S
+        self.on_restart = None                # set by main(): stops the HTTP server so the process exits (tests: a recorder)
         self._rl_lock = threading.Lock()
         self._auth_fails: deque[float] = deque()                 # all failures (global ceiling)
         self._auth_fails_by_hint: dict[str, deque[float]] = {}   # failures per client hint
@@ -350,9 +389,9 @@ class App:
         self.end_phrase = END_PHRASE
         self.end_timeout_ms = END_TIMEOUT_MS
 
-    def run_agent(self, text: str, mode: str, ping, model: str, info: dict):
+    def run_agent(self, text: str, mode: str, ping, model: str, info: dict, effort: str = "default"):
         """Call the (injectable) agent. Test doubles and old engines may take just (text, mode, ping):
-        `model` / `info` are passed only to agents that declare them."""
+        `model` / `info` / `effort` are passed only to agents that declare them."""
         try:
             params = inspect.signature(self.agent).parameters
         except (TypeError, ValueError):
@@ -362,32 +401,101 @@ class App:
             kw["model"] = model
         if "info" in params:
             kw["info"] = info
+        if "effort" in params:
+            kw["effort"] = effort
         return self.agent(text, mode, ping, **kw)
+
+    # -- restart (POST /api/admin/restart)
+    def restart_allowed(self) -> bool:
+        now = time.time()
+        with self._rl_lock:
+            while self._restarts and now - self._restarts[0] > 60:
+                self._restarts.popleft()
+            if len(self._restarts) >= RESTARTS_PER_MINUTE:
+                return False
+            self._restarts.append(now)
+            return True
+
+    def schedule_restart(self) -> None:
+        """After `restart_delay` (the 202 reply has been flushed by then): refuse new turns, abort agent runs that are in
+        flight and ask the HTTP server to stop; main() then returns 0 and systemd (Restart=always) starts us again."""
+        self.restarting = True
+        timer = self._restart_timer = threading.Timer(self.restart_delay, self._do_restart)
+        timer.daemon = True
+        timer.start()
+
+    def _do_restart(self) -> None:
+        log("restart requested from the page: stopping agent runs and exiting cleanly (systemd restarts the service)")
+        try:
+            n = agentmod.abort_all_runs(self.sessions)
+            if n:
+                log(f"aborted {n} agent run(s)")
+        except Exception as e:  # noqa: BLE001 - never block the exit
+            log(f"abort of agent runs failed: {type(e).__name__}")
+        if self.on_restart:
+            self.on_restart()
 
     def speak(self, text: str, voice: str | None):
         return self.tts(text, voice=voice) if self._tts_takes_voice else self.tts(text)
 
-    # -- token rotation (`--rotate-token` rewrites the file; the running server must stop accepting the old token)
-    def _token_file_mtime(self) -> int | None:
+    # -- credential files (`--rotate-token`, `--set-password`, `--clear-password` rewrite them atomically; a running
+    #    server notices by (inode, mtime, size) on the next request, no restart needed)
+    def _file_stamp(self, path: Path | None):
         try:
-            return self.token_path.stat().st_mtime_ns if self.token_path else None
+            st = path.stat() if path else None
         except OSError:
             return None
+        return (st.st_ino, st.st_mtime_ns, st.st_size) if st else None
 
-    def refresh_token(self) -> None:
-        m = self._token_file_mtime()
-        if m is None or m == self._token_mtime:
-            return
-        with self._rl_lock:
+    def _all_stamps(self) -> tuple:
+        return tuple(self._file_stamp(p) for p in (self.token_path, self.password_path, self.epoch_path))
+
+    def _reload_auth_files(self, initial: bool = False) -> None:
+        """Re-read token, password verifier and cookie epoch. Caller holds no lock (initial) or _rl_lock."""
+        self._auth_stamp = self._all_stamps()
+        if self.token_path is not None and not initial:      # at start the caller's token is the truth
             try:
-                tok = self.token_path.read_text(encoding="utf-8").strip()  # type: ignore[union-attr]
+                tok = self.token_path.read_text(encoding="utf-8").strip()
             except OSError:
-                return
-            self._token_mtime = m
+                tok = ""
             if len(tok) >= 32 and tok != self.token:
                 self.token = tok
-                self.cookie = cookie_value_for(tok)
                 log("access token was rotated: old links and cookies no longer work")
+        if self.password_path is not None:
+            had = self.pw_record
+            try:
+                self.pw_record, self.pw_problem = auth.read_record(self.password_path), None
+            except ValueError as e:
+                self.pw_record, self.pw_problem = None, str(e)
+                log(f"password file unusable ({e}): password sign-in is OFF, the token still works")
+            if self.pw_record is not None and auth.file_mode_warning(self.password_path):
+                try:
+                    os.chmod(self.password_path, 0o600)       # same courtesy as load_or_create_token gives the token file
+                    log("password file permissions were too open: tightened to 0600")
+                except OSError:
+                    log("warn: password file is readable by other users and could not be chmod'ed")
+            if not initial and (had is None) != (self.pw_record is None):
+                log("password sign-in " + ("enabled" if self.pw_record else "disabled"))
+            elif not initial and had != self.pw_record:
+                log("password was changed")
+        if self.epoch_path is not None:
+            self.epoch = auth.read_epoch(self.epoch_path)
+        self.cookie = cookie_value_for(self.token, self.epoch)
+
+    def refresh_token(self) -> None:
+        """Pick up a rotated token / changed or cleared password (name kept: it has always been called on every request)."""
+        if self.token_path is None or self._all_stamps() == self._auth_stamp:
+            return
+        with self._rl_lock:
+            if self._all_stamps() != self._auth_stamp:
+                self._reload_auth_files()
+
+    @property
+    def password_enabled(self) -> bool:
+        return self.pw_record is not None
+
+    def token_ok(self, candidate: str) -> bool:
+        return bool(candidate) and hmac.compare_digest(candidate.encode(), self.token.encode())
 
     # -- rate limits
     def auth_locked(self, hint: str = "") -> float:
@@ -479,25 +587,51 @@ STATIC_ROUTES = {
 LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>AI tutor</title>
 <style nonce="%(n)s">body{font-family:system-ui,sans-serif;background:#10141a;color:#e8eaed;display:flex;
-min-height:100vh;align-items:center;justify-content:center;margin:0}main{max-width:22rem;padding:1.5rem}
+min-height:100vh;align-items:center;justify-content:center;margin:0}main{width:100%%;max-width:22rem;padding:1.5rem}
 input,button{font:inherit;width:100%%;box-sizing:border-box;padding:.7rem;border-radius:.5rem;border:1px solid #445;
-background:#1a212b;color:inherit;margin-top:.6rem}button{background:#2d7ff9;border:0}p{color:#9aa4b2}</style></head>
-<body><main><h1>AI tutor</h1><p id="m">Not signed in. Open the private link again, or paste it here.</p>
-<input id="t" type="password" autocomplete="off" placeholder="paste link or access token">
-<button id="b">Sign in</button></main>
+background:#1a212b;color:inherit;margin-top:.6rem}button{background:#2d7ff9;border:0}button:disabled{opacity:.5}
+p{color:#9aa4b2}#m{min-height:2.8em}#m.err{color:#ff8a8f}.row{display:flex;gap:.5rem}.row input{flex:1;min-width:0}
+.row button{width:auto;background:#2b3441;padding:.7rem .9rem}details{margin-top:1.4rem;color:#9aa4b2}
+summary{cursor:pointer;padding:.4rem 0}[hidden]{display:none!important}</style></head>
+<body data-pw="%(pw)s"><main><h1>AI tutor</h1><p id="m"></p>
+<form id="pf" hidden><div class="row">
+<input id="p" type="password" name="password" autocomplete="current-password" inputmode="text" autocapitalize="off"
+autocorrect="off" spellcheck="false" enterkeyhint="go" maxlength="256" placeholder="password" aria-label="Password">
+<button type="button" id="show" aria-pressed="false">Show</button></div>
+<button id="pb" type="submit">Sign in</button></form>
+<details id="alt"><summary id="sum">Use access token / link instead</summary>
+<form id="tf"><input id="t" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
+placeholder="paste link or access token" aria-label="Access token or link">
+<button id="b" type="submit">Sign in with token</button></form></details></main>
 <script nonce="%(n)s">
-(function(){var m=document.getElementById('m');
+(function(){var d=document,m=d.getElementById('m'),pw=d.body.getAttribute('data-pw')==='1',p=d.getElementById('p'),
+t=d.getElementById('t'),pb=d.getElementById('pb'),tb=d.getElementById('b'),alt=d.getElementById('alt'),timer=null;
+function say(s,err){m.textContent=s;m.className=err?'err':''}
 function tokenFrom(s){s=(s||'').trim();var i=s.indexOf('#t=');if(i>=0)s=s.slice(i+3);
  else if(s.slice(0,3)==='t=')s=s.slice(2);return s}
-async function go(tok){if(!tok)return;m.textContent='Signing in...';
+function fmt(n){return Math.floor(n/60)+':'+('0'+(n%%60)).slice(-2)}
+function lock(secs,viaPw){clearInterval(timer);var end=Date.now()+secs*1000;
+ function tick(){var left=Math.ceil((end-Date.now())/1000);
+  if(left<=0){clearInterval(timer);pb.disabled=tb.disabled=false;say('You can try again now.');return}
+  pb.disabled=tb.disabled=true;
+  say('Too many attempts. Try again in '+fmt(left)+'.'+(viaPw?' The access token link still works.':''),true)}
+ tick();timer=setInterval(tick,500)}
+async function go(body,viaPw){if(!viaPw)alt.open=true;say('Signing in...');
  try{var r=await fetch('/auth/exchange',{method:'POST',headers:{'Content-Type':'application/json'},
- body:JSON.stringify({token:tok}),credentials:'same-origin'});
- if(r.ok){history.replaceState(null,'',location.pathname);location.reload()}
- else if(r.status===429)m.textContent='Too many attempts. Wait a minute.';
- else m.textContent='Wrong or expired link.'}catch(e){m.textContent='Network error.'}}
-document.getElementById('b').onclick=function(){go(tokenFrom(document.getElementById('t').value))};
-function fromHash(){var h=location.hash;if(h.indexOf('#t=')===0){var t=tokenFrom(h);history.replaceState(null,'',location.pathname);go(t)}}
-window.addEventListener('hashchange',fromHash);fromHash();
+  body:JSON.stringify(body),credentials:'same-origin'});
+  if(r.ok){history.replaceState(null,'',location.pathname);location.reload();return}
+  if(r.status===429){var j={};try{j=await r.json()}catch(e){}
+   if(j.error==='busy')say('The server is busy. Try again in a moment.',true);
+   else{var s=parseInt(r.headers.get('Retry-After')||'60',10);lock(isNaN(s)?60:s,viaPw)}}
+  else say(viaPw?'Wrong password.':'Wrong or expired link.',true)}catch(e){say('Network error.',true)}}
+if(pw){d.getElementById('pf').hidden=false;say('Sign in with your password.')}
+else{alt.open=true;d.getElementById('sum').hidden=true;say('Not signed in. Open the private link again, or paste it here.')}
+d.getElementById('pf').onsubmit=function(e){e.preventDefault();if(p.value)go({password:p.value},true)};
+d.getElementById('tf').onsubmit=function(e){e.preventDefault();var v=tokenFrom(t.value);if(v)go({token:v},false)};
+d.getElementById('show').onclick=function(){var h=p.type==='password';p.type=h?'text':'password';
+ this.textContent=h?'Hide':'Show';this.setAttribute('aria-pressed',h?'true':'false')};
+function fromHash(){var h=location.hash;if(h.indexOf('#t=')===0){var v=tokenFrom(h);history.replaceState(null,'',location.pathname);go({token:v},false)}}
+window.addEventListener('hashchange',fromHash);fromHash();if(pw&&!location.hash)p.focus();
 })();
 </script></body></html>"""
 
@@ -623,8 +757,11 @@ class Handler(BaseHTTPRequestHandler):
         if not self._host_allowed():   # before anything else, auth included: a rebinding page must not even reach the login
             return self._reject_and_close(421, "misdirected request: unknown host")
 
-        if self.command == "POST" and path == "/auth/exchange":
+        if self.command == "POST" and path in ("/auth/exchange", "/api/login"):
             return self._exchange()
+        if self.command in ("GET", "HEAD") and path == "/api/auth-info":
+            app.refresh_token()           # unauthenticated on purpose (the login page needs it): ONE boolean, nothing else
+            return self._json(200, {"password_enabled": app.password_enabled})
 
         state = app.check_credentials(self.headers.get("Authorization"), self.headers.get("Cookie"))
         if state != "ok":
@@ -641,7 +778,8 @@ class Handler(BaseHTTPRequestHandler):
                 nonce = secrets.token_urlsafe(12)
                 csp = (f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
                        "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
-                return self._send(401, (LOGIN_HTML % {"n": nonce}).encode(), "text/html; charset=utf-8", csp=csp)
+                page = LOGIN_HTML % {"n": nonce, "pw": "1" if app.password_enabled else "0"}
+                return self._send(401, page.encode(), "text/html; charset=utf-8", csp=csp)
             return self._json(401, {"error": "unauthorized"})
 
         if self.command in ("GET", "HEAD"):
@@ -656,6 +794,7 @@ class Handler(BaseHTTPRequestHandler):
                     "agent": AGENT_NAME, "agent_problem": voice_agent_problem(),
                     "context": CONTEXT_DIR is not None, "tutor": TUTOR_NAME,
                     "models": list(MODELS), "default_model": DEFAULT_MODEL,
+                    "efforts": list(EFFORTS), "default_effort": DEFAULT_EFFORT,
                     "max_utterance_s": MAX_UTTERANCE_SECONDS,
                     "end_phrase": app.end_phrase, "end_timeout_ms": app.end_timeout_ms,
                 })
@@ -665,6 +804,7 @@ class Handler(BaseHTTPRequestHandler):
                     "voices": [{"id": v.id, "label": v.label} for v in tts.available_voices()],
                     "modes": list(MODES), "default_mode": DEFAULT_MODE,
                     "models": [{"id": k, "label": MODEL_LABELS[k]} for k in MODELS], "default_model": DEFAULT_MODEL,
+                    "efforts": list(EFFORTS), "default_effort": DEFAULT_EFFORT,
                     "end_phrase": app.end_phrase, "end_timeout_ms": app.end_timeout_ms,
                 })
             return self._json(404, {"error": "not found"})
@@ -685,6 +825,8 @@ class Handler(BaseHTTPRequestHandler):
                 app.sessions.clear()
                 self._drain_small_body()
                 return self._json(200, {"ok": True})
+            if path == "/api/admin/restart":
+                return self._restart()
             return self._reject_and_close(404, "not found")
         return self._reject_and_close(405, "method not allowed")
 
@@ -701,6 +843,28 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     # -- routes
+    def _restart(self) -> None:
+        """POST /api/admin/restart (no body): 202 {"ok": true}, then the process exits cleanly ~0.5 s later so systemd
+        restarts it. 409 when not running as a systemd service (a plain foreground process would just disappear).
+        Auth + same-origin were checked by _dispatch. There is deliberately no stop endpoint."""
+        app = self.app
+        self._drain_small_body()
+        if not running_under_systemd():
+            return self._reject_and_close(409, "restart works only when the server runs as a systemd service "
+                                               "(see README: Operations). Running in a terminal? Stop it with Ctrl+C and start it again.")
+        if app.restarting:
+            return self._json(202, {"ok": True, "restarting": True})
+        if not app.restart_allowed():
+            return self._reject_and_close(429, "too many restart requests, wait a minute")
+        log("POST /api/admin/restart accepted")
+        self.close_connection = True
+        self._json(202, {"ok": True}, {"Connection": "close"})   # _send writes + the handler flushes before the timer fires
+        try:
+            self.wfile.flush()
+        except OSError:
+            pass
+        app.schedule_restart()
+
     def _static(self, name: str) -> None:
         f = STATIC_DIR / name
         try:
@@ -742,20 +906,62 @@ class Handler(BaseHTTPRequestHandler):
             return self._reject_and_close(413, "bad body size")
         raw = self.rfile.read(n)
         try:
-            token = str(json.loads(raw).get("token", ""))
-        except (json.JSONDecodeError, AttributeError):
-            token = ""
-        if not token or not hmac.compare_digest(token.encode(), app.token.encode()):
-            hint = self._client_hint()
-            locked = app.auth_locked(hint)
-            if locked:
-                return self._json(429, {"error": "too many failed attempts"}, {"Retry-After": str(int(locked) + 1)})
-            app.note_auth_failure(hint)
-            return self._json(401, {"error": "unauthorized"})
-        cookie = f"{COOKIE_NAME}={app.cookie}; Path=/; Max-Age={COOKIE_MAX_AGE}; HttpOnly; SameSite=Strict"
+            obj = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+            obj = None
+        obj = obj if isinstance(obj, dict) else {}
+        token = obj.get("token") if isinstance(obj.get("token"), str) else ""
+        password = obj.get("password") if isinstance(obj.get("password"), str) else ""
+        hint = self._client_hint()
+
+        # 1. the token (either one is enough). It is 256-bit random, so it is checked first and never throttled away:
+        #    a valid token signs in even during a PASSWORD lockout, and this cannot unlock password guessing because the
+        #    password is only looked at below, after its own throttle.
+        if app.token_ok(token):
+            return self._login_ok("token")
+        # 2. the password: its own, stricter throttle; the KDF runs only for admitted attempts.
+        if password and app.password_enabled:
+            return self._login_password(password, hint)
+        # 3. a wrong/missing token (or a password when none is set): the established token throttle
+        locked = app.auth_locked(hint)
+        if locked:
+            return self._json(429, {"error": "too many failed attempts"}, {"Retry-After": str(int(locked) + 1)})
+        app.note_auth_failure(hint)
+        self._json(401, {"error": "unauthorized"})
+
+    def _login_ok(self, how: str) -> None:
+        cookie = f"{COOKIE_NAME}={self.app.cookie}; Path=/; Max-Age={COOKIE_MAX_AGE}; HttpOnly; SameSite=Strict"
         if not self._is_local_host():
             cookie += "; Secure"
+        log(f"sign-in ok via {how}")
         self._json(200, {"ok": True}, {"Set-Cookie": cookie})
+
+    def _login_password(self, password: str, hint: str) -> None:
+        """Password attempt. Decisions (see docs/security.md):
+        * a KDF slot first (max auth.MAX_CONCURRENT_KDF at a time, else 429 {"error": "busy"}, nothing charged): the
+          expensive hash can never be used to exhaust the machine;
+        * then the throttle: a locked client/global bucket gets 429 + Retry-After WITHOUT any KDF (so a locked
+          response is independent of whether the password was right: no oracle, no work for the server);
+        * an admitted attempt is charged up front and ALWAYS runs the complete KDF (constant work, right or wrong);
+        * every failure is the same 401 {"error": "unauthorized"}: nothing says how close the attempt was."""
+        app = self.app
+        if not app.kdf_slots.acquire(blocking=False):
+            return self._json(429, {"error": "busy"}, {"Retry-After": "1"})
+        try:
+            wait = app.pw_throttle.begin(hint)
+            if wait > 0:
+                return self._json(429, {"error": "too many failed attempts"}, {"Retry-After": auth.retry_after(wait)})
+            record = app.pw_record
+            ok = record is not None and auth.verify(record, password)
+        finally:
+            app.kdf_slots.release()
+        if ok:
+            app.pw_throttle.success(hint)
+            return self._login_ok("password")
+        n = app.pw_throttle.failures(hint)
+        log(f"password sign-in failed (client {auth.hint_tag(hint)}, {n} in a row"
+            + (", locked out now)" if n >= auth.BUCKET_FREE_FAILS else ")"))
+        self._json(401, {"error": "unauthorized"})
 
     def _emit(self, obj: dict) -> None:
         data = (json.dumps(obj, separators=(",", ":")) + "\n").encode()
@@ -787,6 +993,11 @@ class Handler(BaseHTTPRequestHandler):
         model = parse_model(self.headers.get("X-Model"))
         if model is None:   # the allowlist is the only way a model name reaches the command line
             return self._reject_and_close(400, "unknown model (allowed: " + ", ".join(MODELS) + ")")
+        effort = parse_effort(self.headers.get("X-Effort"))
+        if effort is None:  # same rule for the effort: only allowlisted words ever become part of the --model value
+            return self._reject_and_close(400, "unknown effort (allowed: " + ", ".join(EFFORTS) + ")")
+        if app.restarting:
+            return self._reject_and_close(503, "the server is restarting, try again in a moment")
         if not app.turn_allowed():
             return self._reject_and_close(429, "too many turns, slow down")
         if not app.turn_lock.acquire(blocking=False):
@@ -817,7 +1028,7 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             try:
                 self._run_turn(body, mode, t_in, voice_id, fixed_text=CONTEXT_NEWS_TEXT if news else user_text, model=model,
-                               meta=meta)
+                               meta=meta, effort=effort)
                 self.wfile.write(b"0\r\n\r\n")
             except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
                 log("client went away mid-turn")
@@ -899,7 +1110,8 @@ class Handler(BaseHTTPRequestHandler):
         return bytes(buf)
 
     def _run_turn(self, body: bytes, mode: str, t_in: float, voice_id: str | None = None,
-                  fixed_text: str | None = None, model: str = DEFAULT_MODEL, meta: dict | None = None) -> None:
+                  fixed_text: str | None = None, model: str = DEFAULT_MODEL, meta: dict | None = None,
+                  effort: str = "default") -> None:
         app = self.app
         try:
             voice = tts.resolve(voice_id)   # unknown / uninstalled ids fall back to the default
@@ -928,7 +1140,7 @@ class Handler(BaseHTTPRequestHandler):
             text = (st.get("text") or "").strip()
             if len(re.sub(r"[^A-Za-z0-9]", "", text)) < 2:
                 return self._emit({"type": "empty"})
-        self._emit({"type": "transcript", "text": text, "model": model})
+        self._emit({"type": "transcript", "text": text, "model": model, "effort": resolve_effort(effort)})
         self._emit({"type": "state", "state": "thinking"})
 
         t_agent = time.time()
@@ -950,7 +1162,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._emit({"type": "ping"})
 
         try:
-            chunks = iter(app.run_agent(text, mode, ping, model, info))
+            chunks = iter(app.run_agent(text, mode, ping, model, info, effort))
             while True:
                 t_wait = time.time()
                 try:
@@ -1003,6 +1215,7 @@ class Handler(BaseHTTPRequestHandler):
         used = info.get("model", model)                  # differs from the request only after a provider fallback
         timings["model"] = used
         timings["model_requested"] = model
+        timings["effort"] = info.get("effort", resolve_effort(effort))   # "default" = no variant added
         # instrumentation (milliseconds): agent_first_text_ms = from starting `opencode run` to its first text;
         # agent_total_ms = until its output ended (real agent) or, for engines that do not report it, the time
         # spent waiting for the agent; tts_first_ms = synthesis time of the first spoken sentence.
@@ -1025,9 +1238,9 @@ class Handler(BaseHTTPRequestHandler):
                 "speech_end_to_first_audio_ms") if k in timings)
         self._emit({"type": "done", "timings": timings})
         # one line per turn, numbers and names only: never the transcript, the reply, the token or audio
-        log("turn model={} mode={} stt_ms={} agent_first_text_ms={} agent_total_ms={} tts_first_ms={} "
+        log("turn model={} effort={} mode={} stt_ms={} agent_first_text_ms={} agent_total_ms={} tts_first_ms={} "
             "first_audio_ms={} total_ms={} sentences={} reply_chars={}{}{}".format(
-                used, mode, timings.get("stt_ms", "-"), timings["agent_first_text_ms"], timings["agent_total_ms"],
+                used, timings["effort"], mode, timings.get("stt_ms", "-"), timings["agent_first_text_ms"], timings["agent_total_ms"],
                 timings["tts_first_ms"], timings["first_audio_ms"], round(1000 * timings["total_s"]), seq, reply_chars,
                 " fallback=1" if info.get("fallback") else "", phrase_log))
 
@@ -1052,6 +1265,10 @@ def preflight() -> tuple[bool, list[str]]:
         good = good and ok
         lines.append(("ok   " if ok else "FAIL ") + msg)
 
+    # unusable path settings (e.g. AI_TUTOR_CONTEXT_DIR=~Projects/cv): one FAIL row each, the other checks still run
+    for msg in config.CONFIG_PROBLEMS.values():
+        row(False, msg)
+
     ok, why = stt.stt_available()
     row(ok, f"speech recognition (faster-whisper {stt.STT_MODEL}): {why}")
     ok, why = tts.available()
@@ -1064,8 +1281,14 @@ def preflight() -> tuple[bool, list[str]]:
     else:
         lines.append(f"info fallback voice: {fb} ({'installed' if any(v.id == fb for v in tts.available_voices()) else 'not installed'})")
     lines.append(f"info end phrase: \"{END_PHRASE}\", silence timeout {END_TIMEOUT_MS} ms")
-    binary = agentmod.opencode_bin()
-    row(binary is not None, f"opencode binary: {binary or 'not found (install OpenCode, see README)'}")
+    if config.EFFORT_PROBLEM:
+        lines.append("warn " + config.EFFORT_PROBLEM)
+    lines.append(f"info reasoning effort default: {DEFAULT_EFFORT} (AI_TUTOR_EFFORT; the page can choose "
+                 f"{'/'.join(EFFORTS[1:])} per turn)")
+    lines.append("info restart from the page: " + ("available (running under systemd)" if running_under_systemd()
+                                                     else "only when started as a systemd service (scripts/install-service.sh)"))
+    lookup = agentmod.opencode_lookup()
+    row(lookup.found, "opencode binary: " + lookup.message())
     problem = voice_agent_problem()
     row(problem is None, f"agent '{AGENT_NAME}': {problem or 'installed'}")
     if AGENT_NAME == agentmod.MANAGED_AGENT:
@@ -1077,10 +1300,45 @@ def preflight() -> tuple[bool, list[str]]:
         except Exception as e:  # noqa: BLE001
             lines.append(f"warn could not compare the agent file with the template: {e}")
     if CONTEXT_DIR is None:
-        lines.append("info context project: off (AI_TUTOR_CONTEXT_DIR not set)")
+        if "AI_TUTOR_CONTEXT_DIR" not in config.CONFIG_PROBLEMS:     # (else the FAIL row above says why)
+            lines.append("info context project: off (AI_TUTOR_CONTEXT_DIR not set)")
     else:
         row(CONTEXT_DIR.is_dir(), f"context project (read-only): {CONTEXT_DIR}")
     lines.extend(security_notes())
+    ok_auth, auth_lines = auth_rows(state_dir_default())
+    good = good and ok_auth
+    lines.extend(auth_lines)
+    return good, lines
+
+
+def auth_rows(state_dir: Path) -> tuple[bool, list[str]]:
+    """`--check` rows about sign-in: token present, password configured (+ KDF parameters), file permissions.
+    Read-only: nothing is created or fixed here, and nothing secret is printed."""
+    lines: list[str] = []
+    good = True
+    tok = state_dir / "voice-call-token"
+    if tok.is_file():
+        lines.append(f"ok   access token: present ({tok})")
+        w = auth.file_mode_warning(tok)
+        if w:
+            lines.append("warn " + w)
+    else:
+        lines.append(f"info access token: not created yet (it is generated when the server first starts; {tok})")
+    pwf = state_dir / auth.PASSWORD_FILE
+    try:
+        rec = auth.read_record(pwf)
+    except ValueError as e:
+        good = False
+        lines.append(f"FAIL password file {pwf} is unusable ({e}); password sign-in is OFF until you run "
+                     "`python -m ai_tutor --set-password` again (or --clear-password)")
+    else:
+        if rec is None:
+            lines.append("info password sign-in: not set (token link only); set one with `python -m ai_tutor --set-password`")
+        else:
+            lines.append(f"ok   password sign-in: configured ({rec.describe()}); the token link stays as fallback")
+            w = auth.file_mode_warning(pwf)
+            if w:
+                lines.append("warn " + w)
     return good, lines
 
 
@@ -1113,9 +1371,62 @@ def security_notes() -> list[str]:
     return out
 
 
+def cmd_set_password(state_dir: Path, token_path: Path, from_stdin: bool) -> int:
+    """`--set-password`: ask twice on the terminal (no echo) or, for scripts, read ONE line from stdin
+    (`--password-stdin`). Never prints the password; refuses a non-terminal stdin unless --password-stdin is given."""
+    token = load_or_create_token(token_path)
+    if from_stdin:
+        line = sys.stdin.readline(auth.MAX_LEN * 4 + 2)
+        pw = line.rstrip("\r\n")
+        try:
+            auth.check_policy(pw, token)
+        except auth.PasswordError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+    else:
+        if not sys.stdin.isatty():
+            print("error: stdin is not a terminal, so I cannot ask for the password without echo. Run this in a terminal, "
+                  "or pipe it with --password-stdin (never put the password on the command line).", file=sys.stderr)
+            return 2
+        print(f"Choose a password for signing in on your phone ({auth.MIN_LEN}-{auth.MAX_LEN} characters; a passphrase "
+              "of 3-4 unrelated words works well and is easy to type). Nothing is echoed.")
+        pw = ""
+        for attempt in range(3):
+            first = getpass.getpass("New password: ")
+            try:
+                auth.check_policy(first, token)
+            except auth.PasswordError as e:
+                print(f"  {e}", file=sys.stderr)
+                continue
+            if getpass.getpass("Repeat it: ") != first:
+                print("  The two entries differ; try again.", file=sys.stderr)
+                continue
+            pw = first
+            break
+        if not pw:
+            print("error: no password was set.", file=sys.stderr)
+            return 2
+    try:
+        rec = auth.set_password(state_dir, pw, token)
+    except auth.PasswordError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    print(f"Password set ({rec.describe()}), stored hashed in {state_dir / auth.PASSWORD_FILE} (chmod 600).")
+    print("Every browser is signed out; a running server picks the change up at once (no restart). "
+          "The token link keeps working as a fallback.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="ai-tutor", description="AI English tutor voice call server "
-                                 "(127.0.0.1 only, token protected)")
+                                 "(127.0.0.1 only, token or password protected)")
+    ap.add_argument("--set-password", action="store_true",
+                    help="choose the password you sign in with on the phone (hashed, never stored in plain text) and exit; "
+                         "signs every browser out")
+    ap.add_argument("--password-stdin", action="store_true",
+                    help="with --set-password: read the password from ONE line of stdin instead of asking (for scripts)")
+    ap.add_argument("--clear-password", action="store_true",
+                    help="remove the password (sign in with the token link only again) and exit; signs every browser out")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--show-link", action="store_true",
                     help="print the private access link (contains the token!) and exit")
@@ -1125,23 +1436,43 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-warmup", action="store_true", help="do not preload Whisper/TTS at start")
     ap.add_argument("--check", action="store_true", help="check models, voices, OpenCode and the agent, then exit")
     args = ap.parse_args(argv)
+    if args.password_stdin and not args.set_password:
+        ap.error("--password-stdin only makes sense together with --set-password")
+    if args.set_password and args.clear_password:
+        ap.error("--set-password and --clear-password cannot be combined")
 
     state_dir = state_dir_default()
     token_path = state_dir / "voice-call-token"
 
-    if args.check:
+    if args.check:       # shows an unusable setting as a FAIL row and still runs the other checks
         good, lines = preflight()
         print("\n".join(lines))
         return 0 if good else 1
+    try:                 # everything else (also --rotate-token / --show-link, which write under STATE_DIR) refuses to run
+        config.ensure_valid()
+    except config.ConfigError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    if args.set_password:
+        return cmd_set_password(state_dir, token_path, args.password_stdin)
+    if args.clear_password:
+        if auth.clear_password(state_dir):
+            print("Password removed; every browser is signed out. Sign in with the token link "
+                  "(a running server picks this up at once).")
+        else:
+            print("No password was set; nothing changed.")
+        return 0
     if args.rotate_token:
         load_or_create_token(token_path, rotate=True)
         print(f"New token written to {token_path} (chmod 600). Old links and cookies are now invalid "
-              "(a running server picks the new token up immediately).")
+              "(a running server picks the new token up immediately). The password, if any, is unchanged.")
         return 0
     token = load_or_create_token(token_path)
     if args.show_link:
         base = (args.base_url or f"http://127.0.0.1:{args.port}").rstrip("/")
         print(f"{base}/#t={token}")
+        if (state_dir / auth.PASSWORD_FILE).is_file():      # stderr: stdout stays exactly the link for scripts
+            print("(or sign in with your password: open the address without #t=... and type it)", file=sys.stderr)
         return 0
 
     ok, why = call_engines_available()
@@ -1154,19 +1485,30 @@ def main(argv: list[str] | None = None) -> int:
     for note in security_notes():
         if note.startswith("warn"):
             print(note, file=sys.stderr)
+    if config.EFFORT_PROBLEM:
+        print("warn " + config.EFFORT_PROBLEM, file=sys.stderr)
     app = App(token, state_dir, token_path=token_path)
     try:
         srv = make_server(app, args.port)
     except OSError as e:
         print(f"cannot bind {BIND_HOST}:{args.port}: {e}", file=sys.stderr)
         return 1
-    print(f"AI tutor listening on http://{BIND_HOST}:{args.port} (loopback only, token required)")
+    print(f"AI tutor listening on http://{BIND_HOST}:{args.port} (loopback only, "
+          + ("password or token required)" if app.password_enabled else "token required; set a password with --set-password)"))
     print(f"Private link (the token stays out of this log): scripts/show-link.sh --base-url https://<machine>.<tailnet>.ts.net")
     print("Stop with Ctrl+C. Nothing is exposed to the network until you start `tailscale serve` yourself.")
     sys.stdout.flush()
     if not args.no_warmup:
         threading.Thread(target=warm_models, name="tutor-warm", daemon=True).start()
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=srv.shutdown, daemon=True).start())
+
+    def stop_for_restart() -> None:     # POST /api/admin/restart: leave serve_forever() -> return 0 -> systemd restarts us
+        failsafe = threading.Timer(RESTART_FAILSAFE_S, os._exit, (0,))
+        failsafe.daemon = True
+        failsafe.start()                # a stuck worker thread must not keep the old process alive
+        srv.shutdown()
+
+    app.on_restart = stop_for_restart
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

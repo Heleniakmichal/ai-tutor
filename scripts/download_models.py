@@ -37,23 +37,21 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))      # the shared path parser lives in ai_tutor.config (standard library only)
+from ai_tutor import config  # noqa: E402
 MANIFEST = Path(__file__).resolve().parent / "models.manifest.json"
 UA = "ai-tutor-setup/1 (+model download with checksum verification)"
 CHUNK = 1024 * 1024
 
 
-def default_models_dir() -> Path:
-    env = os.environ.get("AI_TUTOR_MODELS_DIR") or os.environ.get("AL_VOICE_MODELS")
-    if env:
-        return Path(env).expanduser()
-    # honour AI_TUTOR_MODELS_DIR from .env without importing the package
-    envfile = Path(os.environ.get("AI_TUTOR_ENV_FILE") or ROOT / ".env")
-    if envfile.is_file():
-        for line in envfile.read_text(encoding="utf-8").splitlines():
-            k, _, v = line.partition("=")
-            if k.strip() == "AI_TUTOR_MODELS_DIR" and v.strip():
-                return Path(v.strip().strip("\"'")).expanduser()
-    return ROOT / "models"
+def models_dir_from(option: str | None) -> Path:
+    """--models-dir, else AI_TUTOR_MODELS_DIR (environment or .env), else <repo>/models: parsed with the shared,
+    validated helper of the app (a typo like ~name/x gives one clear line, not a traceback)."""
+    if option:
+        return config.parse_path("--models-dir", option, is_dir=True, resolve=True)
+    relevant = ("AI_TUTOR_HOME", "AI_TUTOR_MODELS_DIR", "AL_VOICE_MODELS")     # the other settings are not this script's business
+    config.ensure_valid(tuple(k for k in config.CONFIG_PROBLEMS if k not in relevant))
+    return config.MODELS_DIR.resolve()
 
 
 def _env_setting(name: str) -> str | None:
@@ -190,12 +188,12 @@ def check_url(entry: dict) -> tuple[bool, str]:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--models-dir", type=Path, default=None, help="target folder (default: AI_TUTOR_MODELS_DIR or <repo>/models)")
+    ap.add_argument("--models-dir", default=None, help="target folder (default: AI_TUTOR_MODELS_DIR or <repo>/models)")
     ap.add_argument("--with", dest="extra", action="append", default=[], metavar="SET", help="also fetch this extra set (or 'all')")
     ap.add_argument("--fallback-voice", default=None, metavar="NAME",
                     help="Piper voice to install as the fallback instead of en_US-lessac-medium (e.g. en_GB-alba-medium)")
     ap.add_argument("--only", action="append", default=[], metavar="SET", help="fetch only these sets (repeatable)")
-    ap.add_argument("--from", dest="src", type=Path, default=None, help="reuse matching files from this existing models folder")
+    ap.add_argument("--from", dest="src", default=None, help="reuse matching files from this existing models folder")
     ap.add_argument("--verify", action="store_true", help="only verify what is on disk")
     ap.add_argument("--check-urls", action="store_true", help="HEAD every URL (no download)")
     ap.add_argument("--list", action="store_true", help="list sets and files")
@@ -222,7 +220,12 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     wanted = list(dict.fromkeys(wanted))
     files = [f for f in m["files"] if f["set"] in wanted]
-    models_dir = (args.models_dir or default_models_dir()).expanduser().resolve()
+    try:
+        models_dir = models_dir_from(args.models_dir)
+        src_dir = config.parse_path("--from", args.src, is_dir=True, must_exist=True, resolve=True) if args.src else None
+    except config.ConfigError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
 
     if args.check_urls:
         bad = 0
@@ -245,8 +248,8 @@ def main(argv: list[str] | None = None) -> int:
             say(f"MISSING/BAD {f['dest']}")
             failed += 1
             continue
-        if args.src and reuse_from(f, args.src.expanduser(), dest):
-            say(f"reused   {f['dest']} (copied from {args.src}, checksum ok)")
+        if src_dir and reuse_from(f, src_dir, dest):
+            say(f"reused   {f['dest']} (copied from {src_dir}, checksum ok)")
             continue
         say(f"download {f['dest']} ({human(f['size'])}) <- {f['url']}")
         if download(f, dest):

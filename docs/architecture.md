@@ -35,9 +35,11 @@ The phone <-> computer hop is encrypted by Tailscale/HTTPS and only reachable in
 3. The accumulated text goes to `POST /api/text-turn` (JSON `{"text", "end", ...numbers for the log}`, max 4000 characters, control
    characters and newlines removed). The text becomes the user message and **nothing else**: agent, model, mode and voice come from the
    allowlisted headers / server config, and the generated agent's permissions are untouched. `POST /api/turn` (one audio upload, headers
-   `X-Mode`, `X-Model`, `X-Voice`) still exists for scripts and tests: the server converts to 16 kHz mono, runs **faster-whisper `small.en`**
+   `X-Mode`, `X-Model`, `X-Effort`, `X-Voice`) still exists for scripts and tests: the server converts to 16 kHz mono, runs **faster-whisper `small.en`**
    (about 2-2.5 s per segment on 4 cores) and emits `transcript` / `state` events.
-4. It spawns `opencode run --agent ai-tutor-voice --model <allowlisted> --format json [-s <session>] "<prompt>"`. The prompt is
+4. It spawns `opencode run --agent ai-tutor-voice --model <allowlisted>[#<effort>] --format json [-s <session>] "<prompt>"`. The effort (header
+   `X-Effort`: `default|low|medium|high`, else HTTP 400; empty = `AI_TUTOR_EFFORT`) is an OpenCode model *variant*: `claude-agent/sonnet#low`. An explicit effort
+   replaces a variant already in the configured id; `default` adds nothing. The prompt is
    the tutor instructions (`ai_tutor/prompts.py`), the mode text, and `Learner: <transcript>`. One OpenCode session is created
    on the first turn and reused (`state/voice-call-session.json`), so the tutor remembers the conversation.
 5. Every `text` event of the agent is cleaned (`speech_text.spoken_summary`: no markdown/code/URLs/paths), numbers, dates,
@@ -45,7 +47,7 @@ The phone <-> computer hop is encrypted by Tailscale/HTTPS and only reachable in
    The first chunk is capped at a clause boundary (~48 characters) so audio starts early.
 6. Each sentence goes to **Kokoro** (or Piper) -> 16-bit WAV, sent immediately as an `audio` NDJSON line (base64). The browser
    decodes and plays the chunks gaplessly with WebAudio, then listens again.
-7. One log line per turn with numbers only (`turn model=... stt_ms=... first_audio_ms=... end=phrase segments=3 phrase_edits=0 since_speech_end_ms=... speech_end_to_first_audio_ms=...`); never transcripts, replies, audio or the token. `end=` is `phrase`, `timeout`, `button` or `limit`; count them to see how well your phrase is recognised. Segments log `segment idx=.. audio_s=.. stt_ms=.. chars=.. dropped=..`.
+7. One log line per turn with numbers only (`turn model=... effort=... mode=... stt_ms=... first_audio_ms=... end=phrase segments=3 phrase_edits=0 since_speech_end_ms=... speech_end_to_first_audio_ms=...`); never transcripts, replies, audio or the token. `end=` is `phrase`, `timeout`, `button` or `limit`; count them to see how well your phrase is recognised. Segments log `segment idx=.. audio_s=.. stt_ms=.. chars=.. dropped=..`.
 
 NDJSON event types: `state`, `transcript`, `reply` (`spoken` true/false), `audio`, `ping`, `empty`, `error`, `done` (timings).
 Only the first ~800 characters of a reply are spoken; the rest stays text on the page. Replies that look Polish
@@ -61,7 +63,7 @@ Only the first ~800 characters of a reply are spoken; the rest stays text on the
 | `tts.py` | voice catalogue (`kokoro:*`, `piper:*`), synthesis, fallbacks |
 | `speech_text.py` | markdown/URL/emoji stripping and number/abbreviation normalisation for speech |
 | `prompts.py` | tutor persona, modes (chat / tutor / strict / interview), optional context-project text |
-| `agent.py` | `opencode run` driver, model allowlist, session store, fallback to Sonnet on `provider.no-route`, fail-closed agent check |
+| `agent.py` | `opencode run` driver, model + effort allowlists, registry of running agent processes (aborted on a requested restart), session store, fallback to Sonnet on `provider.no-route`, fail-closed agent check |
 | `agent_policy.py` | renders/installs the read-only OpenCode agent from `agents/ai-tutor-voice.md.template` |
 
 Frontend (`web/`): `index.html`, `app.js` (call lifecycle, recorder, playback), `vad.js` (VAD + NDJSON parser, unit-tested with node), `turn.js` (end-phrase matcher + segment accumulator, unit-tested with node: `tests/turn_logic_test.js`),

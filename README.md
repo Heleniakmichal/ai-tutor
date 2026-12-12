@@ -25,7 +25,7 @@ Polish version / wersja polska: [README.pl.md](README.pl.md)
 *text* of what you said and the tutor's text reply are sent to the model provider through OpenCode. No analytics, no CDN assets.
 
 More: [architecture](docs/architecture.md) · [security model](docs/security.md) · [Tailscale details](docs/tailscale-serve.md) ·
-[troubleshooting](docs/troubleshooting.md) · [benchmark (Sonnet vs Haiku)](docs/benchmark.md) · [third-party licences](THIRD_PARTY_NOTICES.md)
+[operations: start / restart / stop](#operations-start-restart-stop) · [troubleshooting](docs/troubleshooting.md) · [benchmark (Sonnet vs Haiku)](docs/benchmark.md) · [third-party licences](THIRD_PARTY_NOTICES.md)
 
 ---
 
@@ -39,6 +39,7 @@ More: [architecture](docs/architecture.md) · [security model](docs/security.md)
 - [ ] **OpenCode V2** (tested: **2.4.5**, `opencode --version`), logged in with a **Claude subscription** through the provider **`claude-agent`**
       (`opencode auth login` -> *Claude Agent*; check with `opencode auth list` and `opencode models | grep claude-agent`).
       Installed with npm: `npm install -g @opencode/cli` -> needs **Node.js** (v22 was used; install via [nvm](https://github.com/nvm-sh/nvm)). See https://opencode.ai/docs for other install methods.
+      The program finds `opencode` itself, also when your shell has not loaded nvm - see [Where the program looks for `opencode`](#where-the-program-looks-for-opencode).
 - [ ] **Disk:** about **1.5 GB used** (measured: virtualenv 0.59 GB + models 0.86 GB: Whisper 0.46, Kokoro 0.34, Piper 0.06), keep **~3 GB free** while installing (download temp files, package cache). Optional extra Piper voices: +60..115 MB each.
 - [ ] **CPU/RAM:** 4+ cores and 8+ GB RAM recommended. Measured on 4 vCPUs: ~**1.3-1.6 GB RSS** while idle (Whisper + Kokoro loaded), about **2.5 s of all-core CPU per spoken utterance** (speech recognition) plus ~0.4 s of CPU per second of tutor speech. **No GPU** needed.
 - [ ] `ffmpeg` is **not** needed: it comes bundled with the `imageio-ffmpeg` Python package (no sudo). `espeak-ng` also comes bundled (`espeakng-loader`).
@@ -81,7 +82,12 @@ scripts/setup.sh
 Whisper `small.en`, Kokoro v1.0 and the Piper fallback voice into `models/` (SHA-256 checked; resumable), creates `.env`, installs the
 OpenCode agent `ai-tutor-voice` into `~/.config/opencode/agents/`, and finishes with `python -m ai_tutor --check`.
 Useful options: `--models-dir DIR`, `--from-models DIR` (reuse files you already have), `--with-voice piper:en_GB-alba-medium`,
-`--context-dir DIR`, `--python 3.10`, `--help`. It never uses sudo.
+`--context-dir DIR`, `--public-host NAME`, `--python 3.10`, `--help`. It never uses sudo.
+
+`AI_TUTOR_PUBLIC_HOST` (the name you open on the phone, e.g. `my-pc.tail1234.ts.net`) is filled in automatically from
+`tailscale status --json`; pass `--public-host` if the CLI is not available where you run setup. With it set, only that name
+and localhost are served (any other `Host` header gets **421**). A leftover `<machine>.<tailnet>.ts.net` placeholder is removed
+by setup, and `--check` warns if a value is not a plain host name.
 
 ```bash
 # 3. first run (foreground, Ctrl+C stops it) - listens on 127.0.0.1:8765 only
@@ -94,6 +100,13 @@ Useful options: `--models-dir DIR`, `--from-models DIR` (reuse files you already
 scripts/install-service.sh
 journalctl --user -u ai-tutor -f          # logs: numbers only, never transcripts or the token
 #    on a Linux server also: sudo loginctl enable-linger $USER
+```
+
+```bash
+# 4b. (recommended) a password you can type on the phone - the private link keeps working as a fallback
+scripts/set-password.sh                   # asked twice, nothing echoed; 12+ characters, a 3-4 word passphrase is best
+#    change it later: run it again (signs every browser out)   remove it: scripts/set-password.sh --clear
+#    the password is stored only as a salted scrypt hash in state/ (chmod 600), never in .env and never printed
 ```
 
 ```bash
@@ -120,6 +133,8 @@ scripts/show-link.sh --base-url https://<machine>.<tailnet>.ts.net
 1. Send the link to the phone privately (note-to-self, password manager, `tailscale file cp`).
 2. Open it **once** in **Chrome** with Tailscale connected. The token in the `#t=` part is never sent to a server: the page swaps
    it for a secure cookie (valid 90 days) and removes it from the address bar. Do this once per browser.
+   If you set a password (step 4b), you can also just open `https://<machine>.<tailnet>.ts.net/` with no token and sign in
+   with the password - easier on a new device. Both ways give the same session.
 3. Tap **Call**, allow the microphone, and start talking. **Finish your turn by saying "that's over for now"** (see below). The orb shows *Listening -> Hearing you -> Thinking -> speaking*.
    Optional: Chrome menu -> **Add to Home screen**. **Hang up** ends the call; **Mute** pauses the microphone.
 
@@ -129,7 +144,9 @@ scripts/show-link.sh --base-url https://<machine>.<tailnet>.ts.net
 |---|---|
 | **Mode** | **Chat** (no corrections) · **Tutor** (default: recasts your mistake + at most one short tip) · **Strict** ("Better: ..." for every error) · **Interview** (job-interview practice; uses your CV/prep files if a context project is set, otherwise starts by asking for a short pitch) |
 | **Model** | **Sonnet** (default) or **Haiku**. One OpenCode session serves both, so switching mid-conversation keeps the history. Sonnet stays the default: in the benchmark its first text came ~1.5 s earlier and the first audio ~0.9 s earlier (see [benchmark](docs/benchmark.md)) |
+| **Effort** | reasoning effort of the model: **Default** (no variant) · **Low** · **Medium** · **High**; remembered per browser, shown in the answer label (*Al · Sonnet · low*) and in the state line. Lower effort usually shortens the time to the first text; try it and see what suits you (no measured numbers yet). Technically it is an OpenCode model *variant*: `--model claude-agent/sonnet#low` ([docs](https://opencode.ai/docs/models/), *Variants*). `xhigh` / `max` are intentionally not offered |
 | **End phrase** | the phrase that sends your turn (see above); empty = the server's `AI_TUTOR_END_PHRASE` |
+| **Restart server** | restarts the server on the computer (confirm dialog; about 20 s; systemd service only). See [Operations](#operations-start-restart-stop) |
 | **Send** / **Clear** | appear while something is waiting to be sent: send it now / throw it away |
 | **Voice** | the installed Kokoro/Piper voices (default `kokoro:af_heart`); remembered per browser |
 | **Speed** | server-side: `AI_TUTOR_SPEED` (default 0.95; 1.0 = model default) |
@@ -171,6 +188,60 @@ shows what it heard). Tips: [troubleshooting](docs/troubleshooting.md#my-end-phr
 
 ---
 
+## Operations: start, restart, stop
+
+The service installed by `scripts/install-service.sh` is the systemd **user** unit **`ai-tutor.service`** (`--name` changes it), listening on
+`127.0.0.1:8765` (`AI_TUTOR_PORT`). Below, replace `ai-tutor` / `8765` if you chose other values. Details: [docs/operations.md](docs/operations.md).
+
+### From the computer
+
+```bash
+systemctl --user status ai-tutor        # running? (also: systemctl --user is-active ai-tutor)
+systemctl --user restart ai-tutor       # restart (after editing .env or updating the code)
+systemctl --user stop ai-tutor          # stop
+systemctl --user start ai-tutor         # start
+systemctl --user enable ai-tutor        # start automatically at login (install-service.sh does this)
+systemctl --user disable ai-tutor       # do not start at login (add --now to stop it as well)
+```
+
+* **Not installed as a service?** It runs in a terminal (`.venv/bin/python -m ai_tutor`): **Ctrl+C** stops it, run the command again to start. (The page's Restart button then answers 409.)
+* **Logs:** `journalctl --user -u ai-tutor -f` (service) or the terminal (foreground). There is no log file in `state/` (it holds the token and the session id). Numbers only, never transcripts or the token.
+* **Health check:** `curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8765/` -> **`401` means alive** (it wants the token); `000` = nothing listens.
+* **Fresh link for the phone:** `scripts/show-link.sh --base-url https://<machine>.<tailnet>.ts.net` (or `--auto`). `scripts/show-link.sh --rotate-token` invalidates **every** old link and cookie; no restart needed.
+* **Phone access off / on** (network level, on the machine where Tailscale runs; with WSL2 that is Windows): `tailscale serve --https=443 off` / `tailscale serve --bg 8765`. The server keeps running; `tailscale serve status` shows what is published.
+* **After a restart wait about 20 s:** Whisper and Kokoro load first (the port answers sooner, the first turn is slow until then).
+* **Windows + WSL2:** after a Windows reboot WSL is **not** running and so neither is the service: open the Ubuntu terminal (or `wsl -d <distro>`) and keep it alive; see "Always-on notes".
+
+### From the phone
+
+1. **The page's Restart button (recommended):** **Restart server** at the bottom of the page -> confirm. It hangs up an active call, shows *Restarting... (about 20 s)* and reloads when the server answers. It works only when the server runs as a systemd service (otherwise HTTP 409 with a message).
+   There is **no Stop button on purpose**: a stopped server cannot be started again from the page it serves.
+2. **From the OpenCode mobile app:** open a session of an agent that has **shell access on that computer** and send a plain message; the agent runs the `systemctl --user` commands above and reports back.
+
+   | English | Polish |
+   |---|---|
+   | *Restart the ai-tutor voice server* | *Zrestartuj serwer głosowy ai-tutor* |
+   | *Show the status of the ai-tutor voice server* | *Pokaż status serwera głosowego ai-tutor* |
+   | *Start the ai-tutor voice server* | *Uruchom serwer głosowy ai-tutor* |
+   | *Stop the ai-tutor voice server* | *Zatrzymaj serwer głosowy ai-tutor* |
+
+   **Stopping from the phone makes the call page unavailable** until you ask the agent (or the computer) to start it again: prefer **Restart**.
+   This needs an agent that is **allowed to run those commands**; the tutor's own read-only agent (`ai-tutor-voice`) deliberately is not, and must not be.
+3. **Emergency:** switch **Tailscale off on the phone** (VPN toggle in the app). Lost phone: also `scripts/show-link.sh --rotate-token`.
+
+### Quick fixes
+
+| Symptom | Cause -> fix |
+|---|---|
+| Login box / **401** page | token rotated or cookie expired -> `scripts/show-link.sh --base-url https://...`, open the whole link once |
+| Stuck on **Thinking...** | agent run hangs -> **Restart server** (or `systemctl --user restart ai-tutor`); a turn is aborted by itself after 150 s |
+| **No sound** | phone volume / silent mode; start the call with a tap; check `python -m ai_tutor --check` for installed voices; replies that are not English or longer than ~800 characters are text only |
+| **502 / Bad Gateway** from `tailscale serve` | the server is down -> `systemctl --user start ai-tutor`, wait ~20 s |
+| `Address already in use` / the service restarts every 5 s | **another copy runs on the same port** (usually one started by hand next to the service) -> `ss -ltnp \| grep 8765`, stop the extra copy, then `systemctl --user restart ai-tutor` |
+| Nothing works after a Windows reboot | WSL is not running -> start the distro (see above) |
+
+---
+
 ## 3. Configuration
 
 Settings come from the environment or from `.env` in the repo (`scripts/setup.sh` creates it from [`.env.example`](.env.example);
@@ -188,10 +259,11 @@ real environment variables win). The old prototype names still work as fallbacks
 | `AI_TUTOR_PUBLIC_HOST` | *(unset)* | **recommended behind `tailscale serve`**: the host name of the https link (`<machine>.<tailnet>.ts.net`). Other `Host` headers get **421** (also blunts DNS rebinding); the cookie is `Secure` whenever the host is not localhost. Unset = any host is served |
 | `AI_TUTOR_AGENT` (`AL_VOICE_CALL_AGENT`) | `ai-tutor-voice` | agent name for `opencode run --agent`. **Anything else = you own the permissions** |
 | `AI_TUTOR_AGENT_DIR` | `~/.config/opencode/agents` | where the agent file is installed |
-| `AI_TUTOR_OPENCODE_BIN` | found on `PATH` | full path to `opencode` |
+| `AI_TUTOR_OPENCODE_BIN` | *(searched, see below)* | full path to `opencode`. When set it is the **only** candidate: a wrong value is reported, not silently ignored |
 | `AI_TUTOR_OPENCODE_STANDALONE` | `0` | `1` = `opencode run --standalone` (private server per turn; slower, isolated) |
 | `AI_TUTOR_OPENCODE_SERVICE` | `~/.local/state/opencode/service.json` | used only to abort a running turn when you hang up (best effort) |
 | `AI_TUTOR_MODEL_SONNET` / `AI_TUTOR_MODEL_HAIKU` | `claude-agent/sonnet` / `claude-agent/haiku` | ids passed to `opencode run --model` (see `opencode models`) |
+| `AI_TUTOR_EFFORT` (`AL_VOICE_EFFORT`) | `default` | server-wide reasoning effort used when the page says *Default*: `default` (no variant), `low`, `medium` or `high`. Final model = id + `#<effort>`; an effort **replaces** a variant already written into `AI_TUTOR_MODEL_*` (e.g. `claude-agent/sonnet#max` + Low -> `claude-agent/sonnet#low`); with `default` the id is used as written. A typo falls back to `default` with a warning in `--check` |
 | `AI_TUTOR_NAME` | `Al` | the tutor's name (page title, introductions) |
 | `AI_TUTOR_LEARNER_NAME` | `the learner` | how the tutor addresses you |
 | `AI_TUTOR_LEARNER_LANGUAGE` | `Polish` | your native language (the tutor still answers in English only) |
@@ -222,9 +294,38 @@ scripts/setup.sh --fallback-voice en_GB-alba-medium     # downloads alba INSTEAD
 ```
 Details and attribution text: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
+### Where the program looks for `opencode`
+
+In this order (`python -m ai_tutor --check` shows which one won: `opencode binary: found via nvm: <path>`):
+
+1. `AI_TUTOR_OPENCODE_BIN` (full path). If it is set but wrong (missing / not executable) the check says so and **nothing else is tried**.
+2. `PATH`
+3. the usual install folders: `~/.opencode/bin`, `~/.local/bin`, `/usr/local/bin`, `/opt/homebrew/bin`, `~/.volta/bin`, `~/.bun/bin`,
+   `~/.npm-global/bin`, `~/.local/share/pnpm` (`$PNPM_HOME`), asdf shims
+4. nvm: `$NVM_BIN`, then `$NVM_DIR` (default `~/.nvm`) `/versions/node/*/bin`, **newest Node version first**
+5. fnm: `~/.local/share/fnm` / `~/.fnm` (`$FNM_DIR`), default alias, then installed versions newest first
+
+If nothing is found the check lists the places it searched and says: `not found on PATH or in the usual places - set
+AI_TUTOR_OPENCODE_BIN=/full/path/to/opencode (find it with `command -v opencode` in a shell where it works)`.
+
+**The nvm gotcha:** an npm-installed `opencode` lives in `~/.nvm/versions/node/<version>/bin/` and is on `PATH` only in shells that
+loaded nvm (a plain terminal started by a service, cron, an IDE or `ssh host command` has no nvm). The folder name contains the Node
+**version**, so after `nvm install` / a Node update the path changes. The search above picks the newest version that has
+`opencode`; if you pin `AI_TUTOR_OPENCODE_BIN` use a stable symlink (`ln -s "$(command -v opencode)" ~/.local/bin/opencode`) instead of the
+versioned path. The systemd service has a fixed `PATH` baked in by `scripts/install-service.sh` (it adds the folder where `opencode`
+and `node` were found): **re-run it after a Node update.**
+
+### Paths in `.env`
+
+Write paths as full paths, `~/...` or `$HOME/...` (existing environment variables only). `~name/...` is **another user's home**
+(`~Projects/cv` is a typo for `~/Projects/cv`): the program stops with one line such as
+`AI_TUTOR_CONTEXT_DIR is not a usable path ('~Projects/cv'): '~Projects' means the home of a user called 'Projects', and there is no such user. Did you mean '~/Projects/cv'?`
+(`python -m ai_tutor --check` shows it as a `FAIL` row and still runs the other checks). Nothing is guessed, and a bad
+`AI_TUTOR_CONTEXT_DIR` never silently turns the read-only context project off.
+
 ### Optional: a read-only context project
 
-Set `AI_TUTOR_CONTEXT_DIR=/path/to/folder` in `.env` (a folder with your CV, interview notes, a study diary ... ; path without spaces) and run
+Set `AI_TUTOR_CONTEXT_DIR=/path/to/folder` (or `~/path/to/folder`) in `.env` (a folder with your CV, interview notes, a study diary ... ; path without spaces) and run
 `.venv/bin/python -m ai_tutor.agent_policy install` (or `scripts/setup.sh --context-dir /path/to/folder`). Then the tutor may **read** that folder
 (never write), **Interview** mode uses your CV/prep files if they exist, and the page shows **What's new in my project?**. The permission
 rules are generated from the path - read-only is enforced by OpenCode's permission policy, not only by the prompt ([security](docs/security.md)).
@@ -243,6 +344,7 @@ Run `.venv/bin/python -m ai_tutor --check` first. Full table: [docs/troubleshoot
 * **My end phrase is not recognised** -> look at the dashed bubble: it shows what Whisper heard. `small.en` may mishear a short phrase with your accent; choose a longer, clearer phrase (`AI_TUTOR_END_PHRASE=I have finished my turn now`), tap **Send**, or wait for the 10 s timeout. Details: [troubleshooting](docs/troubleshooting.md#my-end-phrase-is-not-recognised).
 * **Words not recognised** -> the speech model is English-only (`small.en`); **Polish words are recognised poorly** (they come out as English-sounding guesses).
 * **Call stops when the screen locks** -> keep the screen on; Chrome/Tailscale battery "No restrictions".
+* **Hangs on "Thinking..." / 502 / nothing answers** -> see [Operations](#operations-start-restart-stop) (Restart button, `systemctl --user restart ai-tutor`).
 
 ## 5. Security notes (short)
 
@@ -251,6 +353,11 @@ Run `.venv/bin/python -m ai_tutor --check` first. Full table: [docs/troubleshoot
 * `requirements.txt` is **hash-pinned** and installed with `--require-hashes`; unusual packages (`httpx2`, `httpcore2`) are explained in [docs/security.md](docs/security.md#supply-chain).
 * `scripts/show-link.sh --rotate-token` invalidates every link and cookie at once (a running server notices immediately).
 * The agent is read-only by permission policy; no context project = nothing readable. The link contains the token - treat it like a password.
+* **Password sign-in (optional):** `scripts/set-password.sh` stores only a salted **scrypt** hash (`state/voice-call-password`, chmod 600);
+  no plaintext anywhere, nothing in `.env`. Wrong guesses are throttled with a growing lockout (5 in a row -> 30 s, doubling up to 15 min)
+  and at most 2 hash checks run at once; a valid **token link** still signs in during a password lockout, so you cannot be locked out of your
+  own app. Changing or clearing the password signs every browser out. A human passphrase is weaker than the 43-character token, so the
+  protection is: tailnet-only exposure + a long passphrase + the throttle. Never combine a short password with `tailscale funnel`.
 * Full model and hardening checklist: [docs/security.md](docs/security.md).
 
 ## 6. Tests

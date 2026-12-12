@@ -47,13 +47,26 @@ fi
 PY="$VENV/bin/python"
 [ -x "$PY" ] || { echo "ERROR: $PY not found - run scripts/setup.sh first" >&2; exit 1; }
 
-# PATH for the service: the folders that contain opencode and node right now + the usual ones
+# PATH for the service: the folders that contain opencode and node right now + the usual ones.
+# opencode is looked up the way the app itself does it (AI_TUTOR_OPENCODE_BIN, PATH, ~/.local/bin, nvm/fnm version
+# folders ...), so it is found even when THIS shell has not loaded nvm. Under nvm the folder of opencode also holds
+# `node` (opencode's `#!/usr/bin/env node`), so putting that folder on the unit's PATH is what makes it start.
+# NOTE: that folder contains the node VERSION (.../versions/node/v22.3.0/bin): re-run this script after a Node update.
+oc="$(AI_TUTOR_HOME="$ROOT" "$PY" -m ai_tutor.opencode_locator --path 2>/dev/null || true)"
+if [ -z "$oc" ]; then
+  oc="$(command -v opencode 2>/dev/null || true)"
+fi
+if [ -z "$oc" ]; then
+  echo "WARNING: opencode not found ($("$PY" -m ai_tutor.opencode_locator 2>&1 | head -n1))." >&2
+  echo "         The unit is written anyway; set AI_TUTOR_OPENCODE_BIN=/full/path/to/opencode in $ROOT/.env, then re-run." >&2
+fi
 svc_path=""
-for tool in opencode node; do
-  p="$(command -v "$tool" 2>/dev/null || true)"
-  [ -n "$p" ] && svc_path="$svc_path:$(dirname "$(readlink -f "$p")")" && svc_path="$svc_path:$(dirname "$p")"
+for p in "$oc" "$(command -v node 2>/dev/null || true)"; do
+  [ -n "$p" ] || continue
+  svc_path="$svc_path:$(dirname "$(readlink -f "$p")"):$(dirname "$p")"
 done
 svc_path="${svc_path#:}:$HOME/.local/bin:$HOME/.opencode/bin:/usr/local/bin:/usr/bin:/bin"
+svc_path="${svc_path#:}"
 svc_path="$(printf '%s' "$svc_path" | awk -v RS=: -v ORS=: '!seen[$0]++' | sed 's/:$//')"
 
 render() {

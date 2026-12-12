@@ -16,6 +16,7 @@ import io
 import json
 import os
 import py_compile
+import re
 import shutil
 import stat
 import subprocess
@@ -424,10 +425,12 @@ class TurnStreamTests(ServerCase):
         _, _, html = self.req("GET", "/", headers=self.bearer())
         self.assertIn(b'name="tutor-context" content="1"', html)
 
-    def turn(self, body=b"fakeaudio" * 300, practice=None, mode=None, voice=None, model=None):
+    def turn(self, body=b"fakeaudio" * 300, practice=None, mode=None, voice=None, model=None, effort=None):
         extra = {"Content-Type": "audio/webm;codecs=opus"}
         if model is not None:
             extra["X-Model"] = model
+        if effort is not None:
+            extra["X-Effort"] = effort
         if practice is not None:  # legacy header
             extra["X-Practice"] = "1" if practice else "0"
         if mode is not None:
@@ -534,6 +537,99 @@ class TurnStreamTests(ServerCase):
         finally:
             self.app.agent = old
         self.assertEqual(called, [])
+
+    def test_effort_header_reaches_agent_and_defaults_to_default(self):
+        seen = []
+
+        def agent(text, mode, ping=None, model=None, info=None, effort="default"):
+            seen.append(effort)
+            info["effort"] = vcs.resolve_effort(effort)
+            yield "Okay, that sounds nice."
+
+        old = self.app.agent
+        self.app.agent = agent
+        try:
+            self.turn()                                  # no header -> default
+            self.turn(effort="")                         # empty -> default
+            self.turn(effort="default")
+            self.turn(effort="low")
+            self.turn(effort="MEDIUM")                   # case-insensitive
+            evs = self.turn(effort="high")
+        finally:
+            self.app.agent = old
+        self.assertEqual(seen, ["default", "default", "default", "low", "medium", "high"])
+        self.assertEqual(evs[-1]["timings"]["effort"], "high")
+        self.assertEqual([e for e in evs if e["type"] == "transcript"][0]["effort"], "high")
+
+    def test_unknown_effort_is_refused_before_the_agent_runs(self):
+        called = []
+
+        def agent(text, mode, ping=None, model=None, info=None, effort="default"):
+            called.append(effort)
+            yield "should not run"
+
+        old = self.app.agent
+        self.app.agent = agent
+        try:
+            for bad in ("xhigh", "max", "none", "low,high", "low; rm -rf /", "../../x", "--auto", "sonnet#low", "0"):
+                h = self.bearer({"Content-Type": "audio/webm", "X-Effort": bad})
+                st, _, data = self.req("POST", "/api/turn", body=b"fakeaudio" * 300, headers=h)
+                self.assertEqual(st, 400, bad)
+                self.assertIn("unknown effort", json.loads(data)["error"])
+                st, _, _ = self.req("POST", "/api/text-turn", body=json.dumps({"text": "hello there"}).encode(),
+                                    headers=self.bearer({"Content-Type": "application/json", "X-Effort": bad}))
+                self.assertEqual(st, 400, bad)
+            st, _, _ = self.req("POST", "/api/context-news", body=b"",
+                                headers=self.bearer({"Content-Type": "application/json", "X-Effort": "max"}))
+            self.assertEqual(st, 400)
+        finally:
+            self.app.agent = old
+        self.assertEqual(called, [])
+
+    def test_effort_applies_to_text_turns_and_context_news(self):
+        seen = []
+
+        def agent(text, mode, ping=None, model=None, info=None, effort="default"):
+            seen.append((mode, model, effort))
+            yield "Here you go."
+
+        old = self.app.agent
+        self.app.agent = agent
+        try:
+            st, _, _ = self.req("POST", "/api/text-turn", body=json.dumps({"text": "hello there"}).encode(),
+                                headers=self.bearer({"Content-Type": "application/json", "X-Effort": "low", "X-Model": "haiku"}))
+            self.assertEqual(st, 200)
+            st, _, _ = self.req("POST", "/api/context-news", body=b"",
+                                headers=self.bearer({"Content-Type": "application/json", "X-Effort": "medium"}))
+            self.assertEqual(st, 200)
+        finally:
+            self.app.agent = old
+        self.assertEqual(seen, [("tutor", "haiku", "low"), ("chat", "sonnet", "medium")])
+
+    def test_effort_is_in_the_turn_log_line_and_agents_without_the_parameter_still_work(self):
+        def agent(text, mode, ping=None):                # old signature: no model / info / effort
+            yield "Fine."
+
+        old = self.app.agent
+        self.app.agent = agent
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(buf):
+                evs = self.turn(effort="low")
+        finally:
+            self.app.agent = old
+        self.assertEqual(evs[-1]["type"], "done")
+        line = [ln for ln in buf.getvalue().splitlines() if "turn model=" in ln][0]
+        self.assertRegex(line, r"turn model=sonnet effort=low mode=tutor ")
+
+    def test_status_and_voices_list_the_efforts(self):
+        for path in ("/api/status", "/api/voices"):
+            if path == "/api/voices":
+                need_voices(self)
+            st, _, data = self.req("GET", path, headers=self.bearer())
+            d = json.loads(data)
+            self.assertEqual(d["efforts"], ["default", "low", "medium", "high"], path)
+            self.assertEqual(d["default_effort"], "default", path)
 
     def test_context_news_uses_selected_model(self):
         seen = []
@@ -750,6 +846,141 @@ class TurnStreamTests(ServerCase):
         self.assertEqual(st, 200)
         self.assertIsNone(self.app.sessions.get())
 
+
+class RestartEndpointTests(ServerCase):
+    """POST /api/admin/restart: authenticated, same-origin, rate limited, only under systemd. The process is never
+    really stopped here: App.on_restart is replaced by an event."""
+
+    def setUp(self):
+        super().setUp()
+        self.app._restarts.clear()
+        self.app.restarting = False
+        self.fired = threading.Event()
+        self.app.on_restart = self.fired.set
+        self.app.restart_delay = 0.05
+        self._systemd = vcs.running_under_systemd
+        self._abort = agentmod.abort_all_runs
+        self.aborted = []
+        agentmod.abort_all_runs = lambda sessions=None: self.aborted.append(sessions) or 0
+
+    def tearDown(self):
+        if self.app._restart_timer is not None:           # a pending exit callback must not leak into the next test
+            self.app._restart_timer.join(3)
+            self.app._restart_timer = None
+        vcs.running_under_systemd = self._systemd
+        agentmod.abort_all_runs = self._abort
+        self.app.on_restart = None
+        self.app.restarting = False
+        self.app._restarts.clear()
+
+    def post(self, headers=None, body=b""):
+        h = self.bearer({"Content-Type": "application/json", **(headers or {})})
+        return self.req("POST", "/api/admin/restart", body=body, headers=h)
+
+    def test_running_under_systemd_follows_invocation_id(self):
+        keep = os.environ.pop("INVOCATION_ID", None)
+        try:
+            self.assertFalse(self._systemd())
+            os.environ["INVOCATION_ID"] = "  "
+            self.assertFalse(self._systemd())
+            os.environ["INVOCATION_ID"] = "0123456789abcdef0123456789abcdef"
+            self.assertTrue(self._systemd())
+        finally:
+            os.environ.pop("INVOCATION_ID", None)
+            if keep is not None:
+                os.environ["INVOCATION_ID"] = keep
+
+    def test_outside_systemd_is_409_with_a_clear_message_and_nothing_happens(self):
+        vcs.running_under_systemd = lambda: False
+        st, _, data = self.post()
+        self.assertEqual(st, 409)
+        msg = json.loads(data)["error"]
+        self.assertIn("systemd", msg)
+        self.assertIn("Ctrl+C", msg)
+        self.assertFalse(self.fired.wait(0.3))
+        self.assertFalse(self.app.restarting)
+        self.assertEqual(self.aborted, [])
+
+    def test_needs_the_token_everywhere_and_never_restarts_without_it(self):
+        vcs.running_under_systemd = lambda: True
+        for h in ({}, {"Authorization": "Bearer wrong"}, {"Cookie": f"{vcs.COOKIE_NAME}=nope"}):
+            st, _, _ = self.req("POST", "/api/admin/restart", body=b"", headers={"Content-Type": "application/json", **h})
+            self.assertEqual(st, 401, h)
+        self.assertFalse(self.fired.wait(0.3))
+        self.assertFalse(self.app.restarting)
+
+    def test_cross_origin_post_is_refused(self):
+        vcs.running_under_systemd = lambda: True
+        st, _, _ = self.post({"Origin": "https://evil.example"})
+        self.assertEqual(st, 403)
+        st, _, _ = self.post({"Origin": "null"})
+        self.assertEqual(st, 403)
+        self.assertFalse(self.fired.wait(0.3))
+
+    def test_only_post_restarts(self):
+        vcs.running_under_systemd = lambda: True
+        for method in ("GET", "PUT", "DELETE"):
+            st, _, _ = self.req(method, "/api/admin/restart", headers=self.bearer())
+            self.assertIn(st, (404, 405), method)
+        self.assertFalse(self.fired.wait(0.3))
+
+    def test_there_is_no_stop_endpoint(self):
+        for path in ("/api/admin/stop", "/api/admin/shutdown", "/api/admin/start", "/api/admin"):
+            st, _, _ = self.req("POST", path, body=b"", headers=self.bearer({"Content-Type": "application/json"}))
+            self.assertEqual(st, 404, path)
+
+    def test_accepted_under_systemd_replies_202_then_exits_after_a_moment(self):
+        vcs.running_under_systemd = lambda: True
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            st, r, data = self.post(body=b"{}")          # a tiny body is tolerated and ignored
+            self.assertEqual(st, 202)
+            self.assertEqual(json.loads(data), {"ok": True})
+            self.assertEqual((r.getheader("Connection") or "").lower(), "close")
+            self.assertTrue(self.fired.wait(3), "the exit callback was never called")
+        self.assertTrue(self.app.restarting)
+        self.assertEqual(self.aborted, [self.app.sessions])                   # in-flight agent runs are aborted first
+        self.assertNotIn(TOKEN, buf.getvalue())
+
+    def test_exit_waits_until_the_reply_could_be_flushed(self):
+        vcs.running_under_systemd = lambda: True
+        self.app.restart_delay = 0.4
+        st, _, _ = self.post()
+        self.assertEqual(st, 202)                         # the client has the whole reply ...
+        self.assertFalse(self.fired.is_set())             # ... before the exit callback runs
+        self.assertTrue(self.fired.wait(3))
+
+    def test_default_delay_is_about_half_a_second(self):
+        self.assertAlmostEqual(vcs.RESTART_DELAY_S, 0.5)
+        self.assertAlmostEqual(vcs.App(TOKEN, self.state).restart_delay, 0.5)
+
+    def test_new_turns_are_refused_while_restarting_and_a_second_request_is_idempotent(self):
+        vcs.running_under_systemd = lambda: True
+        self.assertEqual(self.post()[0], 202)
+        st, _, data = self.post()
+        self.assertEqual(st, 202)
+        self.assertEqual(json.loads(data).get("restarting"), True)
+        st, _, data = self.req("POST", "/api/text-turn", body=json.dumps({"text": "hello there"}).encode(),
+                               headers=self.bearer({"Content-Type": "application/json"}))
+        self.assertEqual(st, 503)
+        self.assertIn("restarting", json.loads(data)["error"])
+        st, _, _ = self.req("GET", "/api/status", headers=self.bearer())     # status keeps answering
+        self.assertEqual(st, 200)
+
+    def test_rate_limited(self):
+        vcs.running_under_systemd = lambda: True
+        codes = []
+        for _ in range(vcs.RESTARTS_PER_MINUTE + 2):
+            self.app.restarting = False                   # (a real process would be gone after the first one)
+            codes.append(self.post()[0])
+        self.assertEqual(codes, [202] * vcs.RESTARTS_PER_MINUTE + [429, 429])
+
+    def test_the_real_exit_path_stops_the_server_via_the_callback_only(self):
+        # main() sets on_restart to a function that shuts the HTTP server down; here we just check the wiring exists
+        import inspect as _inspect
+        src = _inspect.getsource(vcs.main)
+        self.assertIn("app.on_restart", src)
+        self.assertIn("srv.shutdown()", src)
 
 class RealEnginesTests(ServerCase):
     """Real Whisper + TTS + ffmpeg with browser-style containers; agent just echoes."""
@@ -977,6 +1208,34 @@ class FrontendTests(unittest.TestCase):
         self.assertIn("'X-Model': el.model.value", js)
         self.assertIn("saveStr('model'", js)          # remembered per browser
         self.assertIn("loadStr('model'", js)
+
+    def test_page_has_effort_dropdown_and_sends_the_header(self):
+        html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('id="effort"', html)
+        sel = html[html.index('id="effort"'):]
+        sel = sel[:sel.index("</select>")]
+        self.assertEqual(re.findall(r'<option value="([a-z]+)"', sel), ["default", "low", "medium", "high"])
+        self.assertNotIn("xhigh", html)
+        self.assertNotIn('value="max"', html)
+        self.assertIn("'X-Effort': el.effort.value", js)
+        self.assertIn("saveStr('effort'", js)          # remembered per browser
+        self.assertIn("loadStr('effort'", js)
+        self.assertIn("effortTag(", js)                 # shown in the bubble label and the state line
+
+    def test_page_has_restart_button_with_confirm_and_waits_for_the_server(self):
+        html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('id="restartBtn"', html)
+        self.assertIn("Restart server", html)
+        self.assertNotRegex(html + js, r"(?i)api/admin/(stop|shutdown)")      # no stop button on purpose
+        self.assertIn("/api/admin/restart", js)
+        self.assertIn("window.confirm(", js)
+        self.assertIn("Restarting… (about 20 s)", js)
+        self.assertIn("/api/status", js)
+        self.assertIn("location.reload()", js)
+        # a call in progress is hung up BEFORE the request goes out
+        self.assertLess(js.index("hangUp();              // hang up first"), js.index("fetch('/api/admin/restart'"))
 
     def test_js_syntax(self):
         for f in ("app.js", "vad.js", "turn.js"):

@@ -62,6 +62,12 @@ Kokoro sounds much more natural than Piper medium voices, at ~1 s to first audio
 server caps the first spoken chunk at ~48 characters (a clause boundary, never mid-phrase). Not used: Supertonic, Kitten TTS
 (no faster than Kokoro here), Pocket TTS (gated model).
 
+## Effort (variants)
+
+The page's **Effort** drop-down (Default / Low / Medium / High) appends an OpenCode model variant (`claude-agent/sonnet#low`). Lower effort usually
+shortens the time to the first text, but this benchmark was run **before** that option existed and has **no effort numbers**: try it yourself. The
+per-turn log line carries `effort=`, so you can compare your own turns (`journalctl --user -u ai-tutor | grep 'turn model='`).
+
 ## Reproduce
 
 ```bash

@@ -40,10 +40,37 @@ the network path is hostile and keeps the agent as weak as possible.
   Do this if the link was shared by accident, a phone was lost, or you saw `tailscale funnel` enabled.
 * Treat the private link like a password: it contains the token. Do not paste it into chats or tickets.
 
+### Password sign-in (optional, alongside the token)
+
+`scripts/set-password.sh` (or `python -m ai_tutor --set-password`) lets the owner pick a passphrase for the phone instead of pasting
+the 43-character token. The token link keeps working; both give the same cookie.
+
+* **Storage:** only a salted hash in `state/voice-call-password` (chmod 600, atomic write):
+  `scrypt$v=1$n=32768,r=8,p=1$<16-byte salt>$<32-byte hash>` (stdlib `hashlib.scrypt`, N=2^15, r=8, p=1 -> 32 MiB, ~0.1 s here).
+  Parameters are read from the file with hard caps (MAX_N/MAX_R/MAX_P), so a corrupt or hostile file cannot make the server allocate
+  gigabytes. **Never in `.env` and never in the environment:** environment and dotenv files leak into `ps`, `docker inspect`, backups and
+  commits far more easily than a 0600 state file.
+* **Policy:** 12-256 characters, NFKC-normalised (so a phone keyboard's composed/decomposed forms still match), case-sensitive, at least
+  5 distinct characters, no simple sequences, a small blocklist plus "weak word + digits". Messages never echo the password.
+* **Comparison:** constant time (`hmac.compare_digest`); the KDF runs even for a wrong, empty or over-long attempt, so timing does not
+  reveal how close the guess was.
+* **Throttle (stricter than the token's):** a KDF slot first (at most 2 concurrent, else 429 `busy`, nothing charged), then a growing
+  lockout per hint bucket: 5 failures in a row -> 30 s, doubling up to 15 min; and a global ceiling of 15 consecutive failures over all hints
+  (hints are spoofable, so the global one is the real limit); a bucket idle for an hour starts from zero. A locked-out client
+  never reaches the KDF. A **valid token always signs in**, including during a password lockout (256-bit random: brute force is hopeless),
+  so the owner cannot be locked out; the lockout still protects the password.
+* **Sessions:** the cookie is `HMAC(token, label + epoch)`; `state/voice-call-cookie-epoch` is rewritten by `--set-password` and
+  `--clear-password`, so a password change signs out every browser. `--rotate-token` also signs everyone out (as before) but does not
+  touch the password. A running server picks changes up by file mtime, no restart needed.
+* **Residual risk, stated plainly:** a human passphrase is far weaker than the token, so the real defences are tailnet-only exposure,
+  the 12+ character passphrase and the throttle. Do not use this app with `tailscale funnel` while a password is enabled; treat a
+  leaked password like a leaked token (`scripts/set-password.sh` again, or `--clear-password` + rotate the token).
+
 ## Resource limits
 
 Request body <= 4 MB, utterance <= 60 s, audio segment <= 2 MB (90 per minute, 4 in flight), text turn <= 4000 characters / 32 KB, 20 turns/minute, one turn at a time, 16 connections, agent timeout 150 s, header read
-timeout 30 s. The model comes from an allowlist (`sonnet`, `haiku`); anything else is HTTP 400 before an agent starts. The
+timeout 30 s. The model comes from an allowlist (`sonnet`, `haiku`) and so does the reasoning effort (`X-Effort`: `default`, `low`, `medium`, `high`; the final `--model` value is the allowlisted id plus `#<effort>`); anything else is HTTP 400 before an agent starts.
+`POST /api/admin/restart` follows the rules of every other POST (token or cookie, same-origin only, rate limit 3/min, no body); it only works when systemd started the process (`INVOCATION_ID`), otherwise 409. It can only make the server exit cleanly (systemd then restarts it): it cannot run a command, and **there is no stop endpoint** on purpose. See [operations](operations.md). The
 `opencode` command is built as an argument list (no shell); the spoken text is a single argument.
 
 ## What the agent can do (read-only by permission policy, not only by prompt)

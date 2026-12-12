@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -494,10 +495,12 @@ class RunnerTests(unittest.TestCase):
          agentmod.agent_cwd) = self.old
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def run_stream(self, store, model_key=None, outputs=None, text="hello", mode="tutor", info=None):
+    def run_stream(self, store, model_key=None, outputs=None, text="hello", mode="tutor", info=None, effort=None):
         cmds = []
         agentmod.subprocess.Popen = _fake_popen_factory(cmds, outputs or [self.TEXT_LINE])
         kw = {} if model_key is None else {"model_key": model_key}
+        if effort is not None:
+            kw["effort"] = effort
         out = list(agentmod.run_agent_stream(text, mode, store, info=info, **kw))
         return out, cmds
 
@@ -514,10 +517,15 @@ class RunnerTests(unittest.TestCase):
         self.assertIsNone(agentmod.voice_agent_problem())
 
     def test_missing_opencode_is_a_clear_error(self):
-        agentmod.opencode_bin = lambda: None
-        with self.assertRaises(agentmod.AgentError) as cm:
-            self.run_stream(self.store())
-        self.assertIn("opencode binary not found", str(cm.exception))
+        from ai_tutor import opencode_locator
+        nothing = opencode_locator.Lookup(searched=["PATH", "~/.local/bin"])       # (the real search: tests/test_locator_paths.py)
+        with unittest.mock.patch.object(agentmod, "opencode_lookup", lambda: nothing):
+            agentmod.opencode_bin = lambda: None
+            with self.assertRaises(agentmod.AgentError) as cm:
+                self.run_stream(self.store())
+        self.assertEqual(str(cm.exception), "opencode binary: not found on PATH or in the usual places - set "
+                         "AI_TUTOR_OPENCODE_BIN=/full/path/to/opencode (find it with `command -v opencode` in a shell "
+                         "where it works). Searched: PATH; ~/.local/bin")
 
     def test_model_flag_comes_from_the_allowlist_only(self):
         store = self.store()
@@ -542,6 +550,99 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(agentmod.parse_model("Haiku"), "haiku")
         self.assertIsNone(agentmod.parse_model("opus"))
         self.assertIsNone(agentmod.parse_model("claude-agent/haiku"))
+
+    def test_parse_effort_and_model_with_effort(self):
+        for raw, want in ((None, "default"), ("", "default"), ("  ", "default"), ("default", "default"), ("LOW", "low"),
+                          (" medium ", "medium"), ("high", "high")):
+            self.assertEqual(agentmod.parse_effort(raw), want, raw)
+        for bad in ("xhigh", "max", "none", "low,high", "low; rm -rf /", "../x", "--auto", "#low", "claude-agent/sonnet#low"):
+            self.assertIsNone(agentmod.parse_effort(bad), bad)
+        self.assertEqual(agentmod.model_with_effort("claude-agent/sonnet", "low"), "claude-agent/sonnet#low")
+        self.assertEqual(agentmod.model_with_effort("claude-agent/sonnet", "default"), "claude-agent/sonnet")
+        # an explicit effort REPLACES a variant that is already part of the configured id; default leaves it alone
+        self.assertEqual(agentmod.model_with_effort("claude-agent/sonnet#max", "medium"), "claude-agent/sonnet#medium")
+        self.assertEqual(agentmod.model_with_effort("claude-agent/sonnet#max", "default"), "claude-agent/sonnet#max")
+        self.assertEqual(agentmod.model_with_effort("claude-agent/sonnet", "bogus"), "claude-agent/sonnet")
+
+    def test_effort_becomes_a_model_variant_on_the_command_line(self):
+        store = self.store()
+        for effort, want in ((None, "claude-agent/sonnet"), ("default", "claude-agent/sonnet"), ("low", "claude-agent/sonnet#low"),
+                             ("medium", "claude-agent/sonnet#medium"), ("high", "claude-agent/sonnet#high")):
+            info = {}
+            _, cmds = self.run_stream(store, "sonnet", info=info, effort=effort)
+            cmd = cmds[0][0]
+            self.assertEqual(cmd[cmd.index("--model") + 1], want, effort)
+            self.assertEqual(info["effort"], effort if effort not in (None, "default") else "default")
+        _, cmds = self.run_stream(store, "haiku", effort="low")
+        self.assertEqual(cmds[0][0][cmds[0][0].index("--model") + 1], "claude-agent/haiku#low")
+        for bad in ("xhigh", "max", "--auto", "low;x"):
+            with self.assertRaises(agentmod.AgentError):
+                self.run_stream(store, "sonnet", effort=bad)
+
+    def test_effort_replaces_a_variant_inside_the_configured_model_id(self):
+        store = self.store()
+        old = agentmod.MODELS, agentmod.FALLBACK_MODEL
+        agentmod.MODELS = {"sonnet": "claude-agent/sonnet#max", "haiku": "claude-agent/haiku"}
+        agentmod.FALLBACK_MODEL = "claude-agent/sonnet#max"
+        try:
+            _, cmds = self.run_stream(store, "sonnet", effort="low")
+            self.assertEqual(cmds[0][0][cmds[0][0].index("--model") + 1], "claude-agent/sonnet#low")
+            _, cmds = self.run_stream(store, "sonnet")                # no effort: the id's own variant stays
+            self.assertEqual(cmds[0][0][cmds[0][0].index("--model") + 1], "claude-agent/sonnet#max")
+        finally:
+            agentmod.MODELS, agentmod.FALLBACK_MODEL = old
+
+    def test_server_default_effort_applies_to_default_only(self):
+        store = self.store()
+        old = agentmod.DEFAULT_EFFORT
+        agentmod.DEFAULT_EFFORT = "medium"                           # as if AI_TUTOR_EFFORT=medium
+        try:
+            info = {}
+            _, cmds = self.run_stream(store, "sonnet", info=info, effort="default")
+            self.assertEqual(cmds[0][0][cmds[0][0].index("--model") + 1], "claude-agent/sonnet#medium")
+            self.assertEqual(info["effort"], "medium")
+            _, cmds = self.run_stream(store, "sonnet", effort="high")  # an explicit choice wins
+            self.assertEqual(cmds[0][0][cmds[0][0].index("--model") + 1], "claude-agent/sonnet#high")
+        finally:
+            agentmod.DEFAULT_EFFORT = old
+
+    def test_no_route_fallback_keeps_the_effort(self):
+        store = self.store()
+        no_route = '{"type":"error","error":{"name":"provider.no-route"}}\n'
+        info = {}
+        out, cmds = self.run_stream(store, "haiku", outputs=[no_route, self.TEXT_LINE], info=info, effort="low")
+        self.assertEqual(out, ["Hi!"])
+        models = [c[0][c[0].index("--model") + 1] for c in cmds]
+        self.assertEqual(models, ["claude-agent/haiku#low", "claude-agent/sonnet#low"])
+        self.assertEqual((info["model"], info["effort"], info.get("fallback")), ("sonnet", "low", True))
+
+    def test_abort_all_runs_kills_registered_processes(self):
+        killed = []
+
+        class P:
+            pid = 0
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                return 0
+
+        p = P()
+        agentmod._LIVE_RUNS.add(p)
+        old = agentmod._kill_group
+        agentmod._kill_group = lambda proc: killed.append(proc)
+        try:
+            self.assertEqual(agentmod.abort_all_runs(None), 1)
+        finally:
+            agentmod._kill_group = old
+            agentmod._LIVE_RUNS.discard(p)
+        self.assertEqual(killed, [p])
+        self.assertEqual(agentmod.abort_all_runs(None), 0)
+
+    def test_runs_are_unregistered_when_finished(self):
+        self.run_stream(self.store())
+        self.assertEqual(len(agentmod._LIVE_RUNS), 0)
 
     def test_one_session_serves_both_models_and_existing_session_is_kept(self):
         store = self.store()

@@ -6,6 +6,7 @@ Run:  .venv/bin/python -m unittest tests/test_prompts_config.py -v
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -126,6 +127,32 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config._model_id("provider/model#high", "x"), "provider/model#high")
         for bad in ("--auto", "a b", "a;b", "$(x)", "", None, "-m"):
             self.assertEqual(config._model_id(bad, "fallback"), "fallback", bad)
+
+    def test_effort_setting(self):
+        self.assertEqual(config.EFFORTS, ("default", "low", "medium", "high"))     # xhigh / max are not offered
+        for raw, want in ((None, "default"), ("", "default"), ("Low", "low"), (" HIGH ", "high"), ("medium", "medium")):
+            self.assertEqual(config.normalize_effort(raw), want, raw)
+        for bad in ("xhigh", "max", "fast", "low;x"):
+            self.assertIsNone(config.normalize_effort(bad), bad)
+        self.assertEqual(config.EFFORT, "default")                                  # hermetic env: nothing set
+        self.assertIsNone(config.EFFORT_PROBLEM)
+
+    def test_effort_env_names_and_typo_handling(self):
+        code = ("from ai_tutor import config; print(config.EFFORT, config.EFFORT_PROBLEM or '-')")
+        base = {k: v for k, v in os.environ.items() if not k.startswith(("AI_TUTOR_", "AL_VOICE_"))}
+        base.update({"AI_TUTOR_ENV_FILE": os.devnull, "PYTHONPATH": str(ROOT / "src")})
+
+        def run(**extra):
+            r = subprocess.run([sys.executable, "-c", code], env={**base, **extra}, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.strip()
+
+        self.assertEqual(run(AI_TUTOR_EFFORT="low"), "low -")
+        self.assertEqual(run(AL_VOICE_EFFORT="medium"), "medium -")                  # legacy name
+        self.assertEqual(run(AI_TUTOR_EFFORT="high", AL_VOICE_EFFORT="low"), "high -")   # AI_TUTOR_* wins
+        out = run(AI_TUTOR_EFFORT="xhigh")                                           # typo: default + a warning, no crash
+        self.assertTrue(out.startswith("default "), out)
+        self.assertIn("not allowed", out)
 
     def test_defaults_are_repo_relative_and_context_is_off(self):
         self.assertEqual(config.STATE_DIR, config.HOME_DIR / "state")
