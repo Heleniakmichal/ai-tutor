@@ -579,6 +579,7 @@ STATIC_ROUTES = {
     "/app.js": "app.js",
     "/vad.js": "vad.js",
     "/turn.js": "turn.js",
+    "/sw.js": "sw.js",
     "/style.css": "style.css",
     "/icon-192.png": "icon-192.png",
     "/icon-512.png": "icon-512.png",

@@ -17,6 +17,9 @@
   var AFTER_PLAYBACK_MS = 250;      // let the tail of the tutor's voice fade before listening again
   var ACC_TICK_MS = 200;            // how often the hint / countdown / send decision is refreshed
 
+  // Pass-through service worker (no caching), only so the browser offers a real "Install app".
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(function () {});
+
   var Vad = window.TutorVad, Turn = window.TutorTurn;
   var meta = function (n) { var m = document.querySelector('meta[name="' + n + '"]'); return m ? m.content : ''; };
   var TUTOR = meta('tutor-name') || 'Tutor';
