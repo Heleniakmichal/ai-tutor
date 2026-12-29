@@ -17,15 +17,15 @@
 </head>
 <body>
 <main>
-  <header>
-    <h1>__TUTOR__</h1>
-    <span id="timer" class="timer">00:00</span>
+  <header id="orb" class="orb idle">
+    <div class="bar-row">
+      <span class="ring" aria-hidden="true"></span>
+      <h1>__TUTOR__</h1>
+      <div id="stateText" class="state-text" aria-live="polite">Ready</div>
+      <span id="timer" class="timer">00:00</span>
+    </div>
+    <canvas id="wave" class="wave" aria-hidden="true"></canvas>
   </header>
-
-  <section id="orb" class="orb idle" aria-live="polite">
-    <div class="ring"></div>
-    <div id="stateText" class="state-text">Ready</div>
-  </section>
 
   <section id="log" class="log" aria-label="Conversation"></section>
 

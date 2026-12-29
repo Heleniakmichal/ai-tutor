@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>STT in the browser - benchmark</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <h1>Speech recognition in the browser</h1>
+  <p>Read 6 sentences once. Then each model transcribes the <b>same</b> recordings on this phone, one at a time.</p>
+
+  <p class="privacy">
+    <b>Privacy:</b> your recordings are sent to <b>your own computer</b> (the one serving this page) so that the server
+    model can be scored on identical audio. Untick the box to keep the audio on the phone. The results
+    (timings, device info and recognised text) are sent either way.
+    <label><input type="checkbox" id="sendAudio" checked> Send my recordings to my computer</label>
+  </p>
+
+  <section>
+    <h2>Device</h2>
+    <dl id="deviceInfo"><dt>...</dt></dl>
+  </section>
+
+  <section>
+    <h2>1. Record <span id="recCount"></span></h2>
+    <p id="sentence" class="sentence">...</p>
+    <p id="recStatus" class="status"></p>
+    <audio id="player" controls hidden></audio>
+    <div class="row">
+      <button id="prevBtn">Back</button>
+      <button id="recBtn" class="primary">Record</button>
+      <button id="nextBtn">Next</button>
+    </div>
+    <button id="resetBtn" class="link">Delete all recordings and results on this phone</button>
+  </section>
+
+  <section>
+    <h2>2. Benchmark</h2>
+    <p>Models are large. <b>Use Wi-Fi</b>, keep the screen on and stay on this page.</p>
+    <div id="modelList"></div>
+    <label><input type="checkbox" id="forceWasm"> Force WASM (CPU), do not use WebGPU</label>
+    <label><input type="checkbox" id="normalise" checked> Normalise volume before recognition</label>
+    <button id="runBtn" class="primary wide" disabled>Run benchmark</button>
+    <button id="skipBtn" class="wide" hidden>Skip the current model</button>
+    <button id="clearCacheBtn" class="link">Delete downloaded models (to measure a cold download again)</button>
+    <p id="runStatus" class="status"></p>
+    <progress id="bar" max="100" value="0" hidden></progress>
+    <p id="uploadStatus" class="status"></p>
+  </section>
+
+  <section id="resultsSection" hidden>
+    <h2>3. Results</h2>
+    <div id="results"></div>
+    <h3>Summary</h3>
+    <div class="scroll"><table id="summary"></table></div>
+    <button id="saveBtn" class="wide">Download results (JSON)</button>
+  </section>
+
+  <script src="app.js"></script>
+</body>
+</html>

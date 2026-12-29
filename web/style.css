@@ -5,31 +5,29 @@ html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text);
   font: 16px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
 main { display:flex; flex-direction:column; height:auto; max-width:34rem; margin:0 auto;
   padding: max(.5rem, env(safe-area-inset-top)) .9rem max(.6rem, env(safe-area-inset-bottom)); }
-header { display:flex; justify-content:space-between; align-items:baseline; }
-h1 { margin:0; font-size:1.3rem; }
-.timer { color: var(--dim); font-variant-numeric: tabular-nums; }
-
-/* Call-state bar: --c = state colour (border + dot), --t = faint background tint. The dot (.ring) shows
-   the state, the bottom sweep (thinking) shows work in progress. */
-.orb { --c:#334; --t:transparent; position:relative; overflow:hidden; flex:none; margin:.4rem 0;
-  height:3rem; padding:0 .9rem; border-radius:.9rem; display:flex; align-items:center; gap:.65rem;
+/* Top bar: tutor name, call state and timer in one row, the voice curve (canvas, drawn by app.js) below.
+   --c = state colour (border + dot), --t = faint background tint. */
+.orb { --c:#334; --t:transparent; flex:none; margin:0 0 .4rem; height:3.75rem; padding:.25rem .8rem 0;
+  border-radius:.9rem; display:flex; flex-direction:column; overflow:hidden;
   background: linear-gradient(var(--t), var(--t)), var(--card); border:2px solid var(--c);
   transition: border-color .2s, box-shadow .2s, background .2s; }
-.orb .ring { flex:none; width:.8rem; height:.8rem; border-radius:50%; background: var(--c); }
-.orb .state-text { flex:1; min-width:0; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.bar-row { display:flex; align-items:center; gap:.55rem; height:1.45rem; }
+.orb .ring { flex:none; width:.65rem; height:.65rem; border-radius:50%; background: var(--c); }
+h1 { flex:none; max-width:40%; margin:0; font-size:1.1rem; line-height:1.3; white-space:nowrap; overflow:hidden;
+  text-overflow:ellipsis; }
+.orb .state-text { flex:1; min-width:0; font-size:.9rem; font-weight:600; white-space:nowrap; overflow:hidden;
+  text-overflow:ellipsis; }
+.timer { flex:none; color: var(--dim); font-size:.9rem; font-variant-numeric: tabular-nums; }
+.wave { display:block; width:100%; height:1.85rem; }
 .orb.idle { --c:#334; }
 .orb.listening { --c: var(--green); --t: rgba(34,181,115,.10); }
 .orb.listening .ring { animation: pulse 2s infinite; }
 .orb.hearing { --c: var(--blue); --t: rgba(45,127,249,.16); box-shadow:0 0 14px rgba(45,127,249,.6); }
 .orb.thinking { --c: var(--amber); --t: rgba(245,165,36,.10); }
-.orb.thinking::after { content:""; position:absolute; left:0; bottom:0; width:35%; height:3px; background: var(--amber);
-  animation: sweep 1.2s ease-in-out infinite alternate; }
 .orb.speaking { --c: var(--violet); --t: rgba(142,107,242,.14); box-shadow:0 0 14px rgba(142,107,242,.6); }
-.orb.speaking .ring { animation: pulse2 1s infinite; }
 .orb.muted { --c: var(--red); --t: rgba(229,72,77,.12); }
-@keyframes pulse { 0% { box-shadow:0 0 0 0 rgba(34,181,115,.6);} 70% { box-shadow:0 0 0 .6rem rgba(34,181,115,0);} 100% { box-shadow:0 0 0 0 rgba(34,181,115,0);} }
-@keyframes pulse2 { 0%,100% { transform:scale(1);} 50% { transform:scale(1.5);} }
-@keyframes sweep { from { transform:translateX(0);} to { transform:translateX(185%);} }
+@keyframes pulse { 0% { box-shadow:0 0 0 0 rgba(34,181,115,.6);} 70% { box-shadow:0 0 0 .45rem rgba(34,181,115,0);} 100% { box-shadow:0 0 0 0 rgba(34,181,115,0);} }
+@media (prefers-reduced-motion: reduce) { .orb, .orb .ring { transition:none; animation:none !important; } }
 
 .log { flex:1 1 auto; overflow-y:auto; display:flex; flex-direction:column; gap:.4rem; padding:.1rem 0;
   min-height:45vh; max-height:62vh; min-height:45dvh; max-height:62dvh; }

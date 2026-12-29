@@ -42,7 +42,8 @@
     // phrase mode: one accumulator per turn; accGen invalidates replies of cleared / sent turns
     acc: Turn.createAccumulator({}), accGen: 0, segCtl: new Set(), segVoiced: 0, swapping: false,
     liveBubble: null, lastAccTick: 0, serverPhrase: Turn.DEFAULT_PHRASE, textTurn: false,
-    turnInfo: null
+    turnInfo: null,
+    outAnalyser: null, outBuf: null          // loudness of the tutor's voice (drives the curve; not the mic analyser)
   };
   var vadListen = Vad.createVad({ startMs: 120, endSilenceMs: SEGMENT_SILENCE_MS, minVoicedMs: 350 });
   var vadBarge = Vad.createVad({ startMs: 350, endSilenceMs: 800, minVoicedMs: 350, startMult: 3, startFloor: 0.05 });
@@ -99,12 +100,92 @@
     el.voice.value = has ? want : d.default;
   }).catch(function () { /* voice list is optional */ });
 
+  // ---------------------------------------------------------------- voice curve (top bar)
+  // A rainbow line. It moves only while the tutor speaks (height follows the real loudness of the played voice)
+  // and while thinking (a small ripple travels along it); otherwise it eases to an almost flat line and the
+  // animation loop stops. No loop either when the page is hidden or the user prefers reduced motion.
+  function readOutRms() {
+    var an = st.outAnalyser, buf = st.outBuf, sum = 0, i, v;
+    if (!an) return 0;
+    var isFloat = buf instanceof Float32Array;
+    if (isFloat) an.getFloatTimeDomainData(buf); else an.getByteTimeDomainData(buf);
+    for (i = 0; i < buf.length; i++) { v = isFloat ? buf[i] : (buf[i] - 128) / 128; sum += v * v; }
+    return Math.sqrt(sum / buf.length);
+  }
+  function createCurve(canvas) {
+    var g = canvas.getContext('2d');
+    var REST = { idle: 0.05, muted: 0.03, listening: 0.1, hearing: 0.18, thinking: 0.05, speaking: 0.07 };
+    var motion = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : { matches: false };
+    var state = 'idle', raf = 0, last = 0, time = 0, level = 0, amp = REST.idle, alpha = 0.35, w = 0, h = 0, dpr = 1;
+    function targetAlpha() { return state === 'idle' || state === 'muted' ? 0.35 : state === 'speaking' ? 1 : 0.8; }
+    function moving() { return state === 'speaking' || state === 'thinking'; }
+    function draw() {
+      if (!g || !w || !h) return;
+      var still = motion.matches;
+      var a = still ? (state === 'speaking' ? 0.55 : REST[state]) : amp;
+      var half = h / 2 - 3, i, x, y, env, grad, hue = time * 18;          // one full colour cycle in 20 s
+      var ripple = state === 'thinking' && !still ? (time / 1.8 % 1) * 1.4 - 0.2 : null;
+      g.setTransform(dpr, 0, 0, dpr, 0, 0);
+      g.clearRect(0, 0, w, h);
+      grad = g.createLinearGradient(0, 0, w, 0);
+      for (i = 0; i <= 6; i++) grad.addColorStop(i / 6, 'hsl(' + Math.round((hue + i * 55) % 360) + ',90%,64%)');
+      g.beginPath();
+      for (i = 0; i <= 96; i++) {
+        x = i / 96;
+        env = Math.sin(Math.PI * x);                                      // both ends stay on the middle line
+        y = a * env * (0.62 * Math.sin(x * 8.2 - time * 2.6) + 0.28 * Math.sin(x * 17 + time * 1.9 + 1.7) +
+                       0.14 * Math.sin(x * 26 - time * 3.3));
+        if (ripple !== null) y += 0.4 * Math.exp(-Math.pow((x - ripple) / 0.09, 2)) * Math.sin((x - ripple) * 40);
+        if (i) g.lineTo(x * (w - 4) + 2, h / 2 + half * y); else g.moveTo(2, h / 2 + half * y);
+      }
+      g.strokeStyle = grad; g.lineCap = 'round'; g.lineJoin = 'round';
+      var al = still ? targetAlpha() : alpha;
+      g.globalAlpha = al * 0.2; g.lineWidth = 6; g.stroke();             // soft glow
+      g.globalAlpha = al; g.lineWidth = 2.25; g.stroke();
+    }
+    function stop() { if (raf) cancelAnimationFrame(raf); raf = 0; }
+    function frame(now) {
+      var dt = Math.max(0, Math.min(100, now - last)) / 1000; last = now;
+      time += dt;
+      var heard = state === 'speaking' ? Math.min(1, Math.max(0, readOutRms() - 0.008) / 0.17) : 0;
+      level += (heard - level) * (1 - Math.exp(-dt / (heard > level ? 0.09 : 0.28)));   // quick rise, slow fall
+      var want = REST[state] + (state === 'speaking' ? 0.93 * level : 0);
+      amp += (want - amp) * (1 - Math.exp(-dt / 0.12));
+      alpha += (targetAlpha() - alpha) * (1 - Math.exp(-dt / 0.15));
+      var settled = !moving() && Math.abs(want - amp) < 0.005 && Math.abs(targetAlpha() - alpha) < 0.01;
+      if (settled) { amp = want; alpha = targetAlpha(); }
+      draw();
+      raf = settled ? 0 : requestAnimationFrame(frame);
+    }
+    function refresh() {                        // after a change of state / visibility / motion preference
+      if (state === 'idle' || motion.matches || document.hidden) {          // nothing may move: one static picture
+        stop(); level = 0; amp = REST[state]; alpha = targetAlpha(); draw(); return;
+      }
+      if (!raf) { last = performance.now(); raf = requestAnimationFrame(frame); }
+    }
+    function resize() {
+      dpr = window.devicePixelRatio || 1;
+      w = canvas.clientWidth; h = canvas.clientHeight;
+      var pw = Math.round(w * dpr), ph = Math.round(h * dpr);
+      if (canvas.width !== pw || canvas.height !== ph) { canvas.width = pw; canvas.height = ph; }
+      draw();
+    }
+    if (window.ResizeObserver) new ResizeObserver(resize).observe(canvas);
+    window.addEventListener('resize', resize);  // also covers a devicePixelRatio change
+    document.addEventListener('visibilitychange', refresh);
+    if (motion.addEventListener) motion.addEventListener('change', refresh);
+    resize();
+    return { set: function (s) { state = s; refresh(); } };
+  }
+  var curve = createCurve($('wave'));
+
   // ---------------------------------------------------------------- UI
   var LABELS = { idle: 'Ready', listening: 'Listening…', hearing: 'Hearing you…', thinking: 'Thinking…', speaking: TUTOR + ' is speaking…' };
   function setState(s) {
     st.state = s;
     var shown = (st.muted && (s === 'listening' || s === 'hearing')) ? 'muted' : s;
     el.orb.className = 'orb ' + shown;
+    curve.set(shown);
     var label = shown === 'muted' ? 'Muted' : LABELS[s];
     if (s === 'thinking') {                                  // which model (and effort) is answering
       var mdl = MODELS[st.turnModel || el.model.value] + effortTag(st.turnEffort || el.effort.value);
@@ -155,16 +236,16 @@
     }).then(function (buf) {
       if (!buf || id !== st.turnId || !st.ctx) return;
       var src = st.ctx.createBufferSource();
-      src.buffer = buf; src.connect(st.ctx.destination);
+      src.buffer = buf; src.connect(st.outAnalyser || st.ctx.destination);
       var t = Math.max(st.ctx.currentTime + 0.03, st.nextTime);
       src.start(t); st.nextTime = t + buf.duration;
       st.sources.add(src);
-      src.onended = function () { st.sources.delete(src); maybeFinishPlayback(id); };
+      src.onended = function () { st.sources.delete(src); src.disconnect(); maybeFinishPlayback(id); };
     }).catch(function (e) { console.warn('audio decode/play failed', e); })
       .then(function () { st.pending--; maybeFinishPlayback(id); });
   }
   function stopPlayback() {
-    st.sources.forEach(function (s) { s.onended = null; try { s.stop(); } catch (e) { /* already stopped */ } });
+    st.sources.forEach(function (s) { s.onended = null; try { s.stop(); } catch (e) { /* already stopped */ } s.disconnect(); });
     st.sources.clear(); st.nextTime = 0; st.playChain = Promise.resolve();
   }
   function maybeFinishPlayback(id) {
@@ -507,6 +588,9 @@
     st.analyser = st.ctx.createAnalyser(); st.analyser.fftSize = 1024;
     st.buf = new Float32Array(st.analyser.fftSize); st.bytes = new Uint8Array(st.analyser.fftSize);
     src.connect(st.analyser);
+    st.outAnalyser = st.ctx.createAnalyser(); st.outAnalyser.fftSize = 1024;   // tutor voice -> speakers, measured on the way
+    st.outBuf = st.outAnalyser.getFloatTimeDomainData ? new Float32Array(1024) : new Uint8Array(1024);
+    st.outAnalyser.connect(st.ctx.destination);
     st.muted = false; st.turnId++;
     st.callStart = Date.now();
     st.clockTimer = setInterval(function () { el.timer.textContent = fmt(Date.now() - st.callStart); }, 500);
@@ -524,6 +608,7 @@
     accDiscard();                                   // forget accumulated text, cancel segment uploads in flight
     if (st.abort) { try { st.abort.abort(); } catch (e) { /* ignore */ } st.abort = null; }
     stopPlayback(); discardRecorder();
+    if (st.outAnalyser) { st.outAnalyser.disconnect(); st.outAnalyser = null; }
     clearInterval(st.vadTimer); clearInterval(st.clockTimer);
     if (st.stream) st.stream.getTracks().forEach(function (t) { t.stop(); });
     if (st.ctx) { try { st.ctx.close(); } catch (e) { /* ignore */ } }

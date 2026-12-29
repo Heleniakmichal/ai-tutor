@@ -1,0 +1,3 @@
+# recordings of a real person's voice and their transcripts: must never reach git
+results/
+__pycache__/
