@@ -1,0 +1,54 @@
+# ADR 0001: Speech recognition runs on the user's device
+
+- Status: Accepted (not implemented yet)
+- Date: 2026-12-29
+
+## Context
+
+The tutor is going from a single-user tool to a public web app. Server-side recognition competes for CPU with
+speech synthesis on small machines, and every recording has to leave the user's device. Target: ten users at once,
+at the lowest possible cost.
+
+## Decision
+
+- Run **Moonshine base** in the browser on the **CPU (WASM)**, on phones and desktops.
+- Run a short **device test** before enabling it. A slow device uses server recognition instead.
+- Send a clip to the server (`base.en`) when the on-device result is **empty**.
+- Trim leading silence before recognition.
+
+## Why
+
+- Speed: 1.8 s per clip on a mid-range phone and 3.1 s on an old one. Whisper `base.en` took 5.7 s and 7.5 s.
+- Privacy: when recognition runs on the device, the audio stays there.
+- Cost: the server does no recognition work for capable devices.
+
+## Measurements
+
+Word errors out of 99, six sentences, one speaker. The two phones used different recordings.
+
+| Model (CPU) | Download | Mid-range phone | Old phone |
+|---|---|---|---|
+| Moonshine base | 127 MB | 1.8 s, 5 errors | 3.1 s, 11 errors (7 from one empty result) |
+| Whisper base.en | 80 MB | 5.7 s, 6 errors | 7.5 s, 2 errors |
+
+The server (`small.en`) made 2 errors on each set.
+
+## Alternatives
+
+- **Whisper base.en on the device:** smaller download and better on the old phone, but too slow for conversation.
+- **WebGPU:** slower than the CPU on both phones.
+- **Server only:** consistent quality, but uses server CPU and uploads all audio.
+
+## Consequences
+
+- First use downloads about 143 MB (127 MB model plus the runtime).
+- Accuracy can be lower than server recognition.
+- Privacy is partial: the transcript still goes to the language model provider (Claude API), and fallback clips go
+  to our server. Fallback audio must not be saved.
+- On the old phone the system stopped responding after the benchmark (cause not confirmed).
+- The server must send `COOP` and `COEP` headers for multi-threaded WASM.
+
+## Not verified
+
+iPhone, Safari, Firefox, Mac, battery use, more speakers. The empty result disappeared after trimming silence on
+one clip only, so that cause is a lead and not proven.

@@ -49,6 +49,13 @@ The phone <-> computer hop is encrypted by Tailscale/HTTPS and only reachable in
    decodes and plays the chunks gaplessly with WebAudio, then listens again.
 7. One log line per turn with numbers only (`turn model=... effort=... mode=... stt_ms=... first_audio_ms=... end=phrase segments=3 phrase_edits=0 since_speech_end_ms=... speech_end_to_first_audio_ms=...`); never transcripts, replies, audio or the token. `end=` is `phrase`, `timeout`, `button` or `limit`; count them to see how well your phrase is recognised. Segments log `segment idx=.. audio_s=.. stt_ms=.. chars=.. dropped=..`.
 
+With `AI_TUTOR_DEVICE_STT=1` (ADR 0001) step "segment -> server" has a second path: the page decodes the segment to 16 kHz,
+cuts the leading silence and runs Moonshine base in a Web Worker (`web/stt-client.js`, `web/stt-worker.js`), then sends the
+text to `POST /api/segment-text`, which replies like `/api/segment`. Not ready, empty, error or too slow -> the audio goes to
+`/api/segment` with `X-Stt-Fallback: 1`. One segment runs at a time; the accumulator keeps the order, so the end phrase works
+the same. The page learns about the feature from `<meta name="tutor-stt">` and `GET /api/stt`, and loads the pinned files from
+`/stt/<tag>/...` (the model and the WASM binary are kept in Cache Storage).
+
 NDJSON event types: `state`, `transcript`, `reply` (`spoken` true/false), `audio`, `ping`, `empty`, `error`, `done` (timings).
 Only the first ~800 characters of a reply are spoken; the rest stays text on the page. Replies that look Polish
 (diacritics) are shown but not spoken (the English voice would garble them).
@@ -58,9 +65,13 @@ Only the first ~800 characters of a reply are spoken; the rest stays text on the
 | Module | Job |
 |---|---|
 | `config.py` | all environment variables / `.env`, paths (no hard-coded locations) |
-| `server.py` | HTTP server, auth (token -> cookie), limits, segment / text-turn endpoints, hallucination guard, turn pipeline, `--check`, `--show-link`, `--rotate-token` |
+| `server.py` | HTTP server, auth (token -> cookie), limits, segment / segment-text / text-turn endpoints, hallucination guard, turn pipeline, `--check`, `--show-link`, `--rotate-token` |
 | `stt.py` | ffmpeg conversion, faster-whisper (one long-lived inference thread; also returns `rms`, `no_speech_prob`, `avg_logprob`), model lookup |
-| `tts.py` | voice catalogue (`kokoro:*`, `piper:*`), synthesis, fallbacks |
+| `device_stt.py` | allowlist and integrity check of the files for recognition in the browser |
+| `tts.py` | voice catalogue (`kokoro:*`, `piper:*`, `supertonic:*`), synthesis, fallbacks, sharing with a voice worker (`speak`); one synthesis at a time per machine, first come first served |
+| `remote_tts.py` | client of the voice worker (deadline per sentence, circuit breaker) and the choice of machine for a sentence |
+| `tts_worker.py` | `python -m ai_tutor.tts_worker`: Supertonic for an app on another machine; bearer secret, bounded queue, loopback by default |
+| `telemetry.py` | optional OpenTelemetry spans / metrics to JSONL or stderr; numbers only |
 | `speech_text.py` | markdown/URL/emoji stripping and number/abbreviation normalisation for speech |
 | `prompts.py` | tutor persona, modes (chat / tutor / strict / interview), optional context-project text |
 | `agent.py` | `opencode run` driver, model + effort allowlists, registry of running agent processes (aborted on a requested restart), session store, fallback to Sonnet on `provider.no-route`, fail-closed agent check |

@@ -6,6 +6,7 @@
 <title>__TUTOR__ - AI tutor</title>
 <meta name="tutor-name" content="__TUTOR__">
 <meta name="tutor-context" content="__CONTEXT__">
+<meta name="tutor-stt" content="__STT__">
 <meta name="theme-color" content="#10141a">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
@@ -26,6 +27,19 @@
     </div>
     <canvas id="wave" class="wave" aria-hidden="true"></canvas>
   </header>
+
+  <p class="aivoice">The tutor’s voice is machine-generated.</p>
+
+  <section id="sttBox" class="sttbox" hidden>
+    <span id="sttStatus" aria-live="polite">Speech recognition: on the server</span>
+    <button id="sttChange" class="link" hidden></button>
+    <progress id="sttBar" hidden></progress>
+    <div id="sttOffer" class="sttoffer" hidden>
+      <p id="sttOfferText"></p>
+      <button id="sttYes" class="btn send">Download and test</button>
+      <button id="sttNo" class="btn clear">No, use the server</button>
+    </div>
+  </section>
 
   <section id="log" class="log" aria-label="Conversation"></section>
 

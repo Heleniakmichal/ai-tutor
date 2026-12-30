@@ -299,6 +299,40 @@ FALLBACK_VOICE = normalize_voice_id(env("AI_TUTOR_FALLBACK_VOICE", "AI_TUTOR_FAL
 KOKORO_MODEL = env("AI_TUTOR_KOKORO_MODEL", "AL_VOICE_KOKORO_MODEL", default="kokoro-v1.0.onnx") or "kokoro-v1.0.onnx"
 FIRST_CHUNK_CHARS = env_int("AI_TUTOR_FIRST_CHUNK", "AL_VOICE_CALL_FIRST_CHUNK", default=48)
 
+# ---- Supertonic + optional voice worker (a second machine for more capacity, docs/adr/0003) -----------
+SUPERTONIC_STEPS = max(1, min(32, env_int("AI_TUTOR_SUPERTONIC_STEPS", default=8)))
+WORKER_URL = (env("AI_TUTOR_WORKER_URL", default="") or "").rstrip("/")
+WORKER_SECRET_FILE = env_path("AI_TUTOR_WORKER_SECRET_FILE", default=None, is_dir=False)
+WORKER_SECRET_MIN = 32
+WORKER_TIMEOUT = max(0.5, env_float("AI_TUTOR_WORKER_TIMEOUT", default=8.0))      # seconds per sentence, client side
+WORKER_COOLDOWN = max(1.0, env_float("AI_TUTOR_WORKER_COOLDOWN", default=30.0))   # no calls to a failed worker for this long
+WORKER_HOST = env("AI_TUTOR_WORKER_HOST", default="127.0.0.1") or "127.0.0.1"     # the worker's bind address
+WORKER_PORT = env_int("AI_TUTOR_WORKER_PORT", default=8766)
+WORKER_QUEUE = max(1, env_int("AI_TUTOR_WORKER_QUEUE", default=4))                # requests held at once, more get 503
+
+
+def worker_secret() -> str:
+    """Shared secret of the app and the voice worker: AI_TUTOR_WORKER_SECRET, else the content of
+    AI_TUTOR_WORKER_SECRET_FILE. "" when missing or shorter than WORKER_SECRET_MIN characters."""
+    value = env("AI_TUTOR_WORKER_SECRET", default="") or ""
+    if not value and WORKER_SECRET_FILE is not None:
+        try:
+            value = WORKER_SECRET_FILE.read_text(encoding="utf-8").strip()
+        except OSError:
+            value = ""
+    ok = len(value) >= WORKER_SECRET_MIN and value.isascii() and value.isprintable()
+    return value if ok else ""
+
+
+# ---- telemetry (OpenTelemetry, optional) -------------------------------------------------------------
+TELEMETRY = (env("AI_TUTOR_TELEMETRY", default="off") or "off").lower()           # off | console | jsonl
+TELEMETRY_FILE = env_path("AI_TUTOR_TELEMETRY_FILE", default=STATE_DIR / "telemetry.jsonl", is_dir=False)
+
+# ---- speech recognition in the browser (docs/adr/0001) ------------------------------------------------
+# Off by default. On: the page offers to run Moonshine base on the user's device (needs
+# `scripts/download_models.py --with stt-browser`); the server keeps recognising everything the device does not.
+DEVICE_STT = (env("AI_TUTOR_DEVICE_STT", default="") or "").lower() in ("1", "true", "yes", "on")
+
 # ---- end-of-utterance phrase ---------------------------------------------------------------------
 # The learner ends a turn by saying this phrase (a pause only closes a speech segment); after END_TIMEOUT_MS of silence
 # with something understood the turn is sent anyway; the page also has a Send button.

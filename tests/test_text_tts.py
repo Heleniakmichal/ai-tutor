@@ -126,7 +126,7 @@ class Catalog(unittest.TestCase):
         self.assertEqual(len(ids), len(set(ids)))
         for v in voice_tts.CATALOG:
             self.assertEqual(v.id, f"{v.engine}:{v.name}")
-            self.assertIn(v.engine, ("kokoro", "piper"))
+            self.assertIn(v.engine, ("kokoro", "piper", "supertonic"))
 
     def test_resolve_falls_back(self):
         if not voice_tts.available_voices():
@@ -230,6 +230,11 @@ class RealSynthesis(unittest.TestCase):
             self.skipTest("kokoro not installed")
         self._check("kokoro:af_heart")
         self._check("kokoro:bf_emma")
+
+    def test_supertonic_voice(self):
+        if "supertonic:F1" not in [v.id for v in voice_tts.available_voices()]:
+            self.skipTest("supertonic not installed (requirements-optional.txt + model set supertonic-3)")
+        self._check("supertonic:F1")
 
     def test_empty_text_rejected(self):
         with self.assertRaises(voice_io.VoiceError):

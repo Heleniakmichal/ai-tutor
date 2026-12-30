@@ -291,10 +291,12 @@ def run_agent_stream(text: str, mode: str, sessions: SessionStore, ping=None,
         cmd.append(prompt)
         t_spawn = time.time()
         info.pop("first_text_s", None)
+        child_env = agent_policy.hardened_env()      # git: no pager/fsmonitor/hooks from repo config, no global config
+        child_env.pop("AI_TUTOR_WORKER_SECRET", None)   # the agent has no business with the voice worker
         proc = subprocess.Popen(
             cmd, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, start_new_session=True,
-            env=agent_policy.hardened_env(),   # git: no pager/fsmonitor/hooks from repo config, no global config
+            env=child_env,
         )
         with _LIVE_LOCK:
             _LIVE_RUNS.add(proc)

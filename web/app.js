@@ -48,6 +48,16 @@
   var vadListen = Vad.createVad({ startMs: 120, endSilenceMs: SEGMENT_SILENCE_MS, minVoicedMs: 350 });
   var vadBarge = Vad.createVad({ startMs: 350, endSilenceMs: 800, minVoicedMs: 350, startMult: 3, startFloor: 0.05 });
 
+  // On-device speech recognition (stt-client.js): loaded only when the server offers it, otherwise `stt` stays null and
+  // every segment goes to the server as audio.
+  var stt = null;
+  if (meta('tutor-stt') === '1') {
+    var sttScript = document.createElement('script');
+    sttScript.src = '/stt-client.js';
+    sttScript.onload = function () { stt = window.TutorStt.create(); };
+    document.head.appendChild(sttScript);
+  }
+
   // ---------------------------------------------------------------- settings
   function loadSetting(k) { try { return localStorage.getItem('alcall.' + k) === '1'; } catch (e) { return false; } }
   function saveSetting(k, v) { try { localStorage.setItem('alcall.' + k, v ? '1' : '0'); } catch (e) { /* private mode */ } }
@@ -410,19 +420,29 @@
     if (gen !== st.accGen || id0 !== st.turnId || !st.stream) return;
     if (!blob || blob.size < 1500) { evaluate(); return; }
     var idx = st.acc.addSegment(performance.now());
-    postSegment(blob, idx, voiced, gen);
+    if (stt) recognizeSegment(blob, idx, voiced, gen); else postSegment(blob, idx, voiced, gen);
     renderAcc();
   }
-  async function postSegment(blob, idx, voiced, gen) {
+  async function recognizeSegment(blob, idx, voiced, gen) {     // on this device first; the server takes what it cannot do
+    var res = await stt.recognize(blob, function () { return gen !== st.accGen; });
+    if (gen === st.accGen) postSegment(blob, idx, voiced, gen, res);
+  }
+  async function postSegment(blob, idx, voiced, gen, local) {   // audio -> /api/segment, or a local transcript
     var ctl = new AbortController(), t0 = performance.now();
     st.segCtl.add(ctl);
     var timer = setTimeout(function () { try { ctl.abort(); } catch (e) { /* ignore */ } }, SEG_REQUEST_TIMEOUT_MS);
     try {
-      var r = await fetch('/api/segment', {
-        method: 'POST', body: blob, credentials: 'same-origin', signal: ctl.signal,
-        headers: { 'Content-Type': blob.type || 'audio/webm', 'X-Seg': String(idx), 'X-Seg-Voiced-Ms': String(Math.round(voiced)) }
+      var onDevice = !!local && local.location === 'device';
+      var headers = { 'Content-Type': blob.type || 'audio/webm', 'X-Seg': String(idx), 'X-Seg-Voiced-Ms': String(Math.round(voiced)) };
+      if (onDevice) headers['Content-Type'] = 'application/json';
+      else if (local && local.location === 'fallback') headers['X-Stt-Fallback'] = '1';
+      var r = await fetch(onDevice ? '/api/segment-text' : '/api/segment', {
+        method: 'POST', credentials: 'same-origin', signal: ctl.signal, headers: headers,
+        body: onDevice ? JSON.stringify({ text: local.text, stt_ms: local.ms, audio_s: local.audioS, rms: local.rms }) : blob
       });
       if (gen !== st.accGen) return;
+      // the server no longer takes transcripts (restarted with the feature off): send the audio after all
+      if (onDevice && !r.ok && r.status !== 401 && r.status !== 429) return postSegment(blob, idx, voiced, gen, { location: 'fallback' });
       if (r.status === 401) { notice('Signed out. Reload this page and sign in again (password or private link).'); hangUp(); return; }
       if (!r.ok) {
         var msg = 'Server said ' + r.status;

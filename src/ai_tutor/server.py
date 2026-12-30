@@ -13,7 +13,9 @@ now", env AI_TUTOR_END_PHRASE; silence timeout AI_TUTOR_END_TIMEOUT_MS) - a paus
        -> streamed back as NDJSON, so the browser starts speaking after the first sentence.
 
 Audio never leaves this machine: STT and TTS are local. Only the TEXT transcript (and the agent's
-reply) goes to the model provider through OpenCode.
+reply) goes to the model provider through OpenCode. With AI_TUTOR_DEVICE_STT=1 (docs/adr/0001) the page may recognise
+speech itself and send the TEXT of a segment to POST /api/segment-text instead of its audio. With AI_TUTOR_WORKER_URL
+(docs/adr/0003) reply sentences also go to your own second machine, which synthesises some of them.
 Run:  python -m ai_tutor            (with the project venv; see README.md)
 
 SECURITY MODEL (this controls an agent that can read files on this machine):
@@ -31,6 +33,8 @@ SECURITY MODEL (this controls an agent that can read files on this machine):
     changing/clearing the password or rotating the token signs every browser out;
   * a request through a tunnel or proxy looks like loopback with a visitor-chosen Host, so
     "is it local?" is never used as a trust signal; with AI_TUTOR_PUBLIC_HOST set, any other Host gets 421;
+  * a transcript from the browser (/api/segment-text) is untrusted input like any typed text: same auth, same-origin,
+    rate and size limits, same cleaning and hallucination guard as server recognition;
   * body size cap, utterance length cap, one turn at a time, turn + auth-failure rate limits;
   * the model (header X-Model) is picked from an allowlist (agent.MODELS); anything else is a 400; so is the reasoning
     effort (header X-Effort: default|low|medium|high, appended to the model id as an OpenCode variant `#low` ...);
@@ -44,16 +48,20 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
+import functools
 import getpass
 import hashlib
 import hmac
 import html
 import inspect
 import json
+import math
 import os
 import re
 import secrets
 import select
+import shutil
 import signal
 import socket
 import sys
@@ -66,7 +74,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import agent as agentmod
-from . import auth, config, prompts, speech_text, stt, tts
+from . import auth, config, device_stt, prompts, speech_text, stt, telemetry, tts
 from .agent import (AgentError, DEFAULT_EFFORT, DEFAULT_MODEL, EFFORTS, MODEL_LABELS, MODELS, SessionStore,  # noqa: F401
                     log, parse_effort, parse_model, resolve_effort, run_agent_stream, voice_agent_problem)
 from .prompts import MODES, DEFAULT_MODE, build_prompt, normalize_mode  # noqa: F401
@@ -168,9 +176,38 @@ class TextTurnError(Exception):
 
 
 def _clamp_int(v, lo: int, hi: int) -> int | None:
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
+    v = _clamp_float(v, lo, hi)
+    return None if v is None else int(v)
+
+
+def _clamp_float(v, lo: float, hi: float) -> float | None:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or (isinstance(v, float) and not math.isfinite(v)):
         return None
-    return max(lo, min(hi, int(v)))
+    return max(lo, min(hi, v))
+
+
+def clean_text(raw: str) -> str:
+    """Text from a browser: no control characters or lone surrogates, single spaces."""
+    text = raw.encode("utf-8", "ignore").decode("utf-8")
+    text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", " ", text)          # control chars -> space (newlines too)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def parse_segment_text(body: bytes) -> tuple[str, dict]:
+    """Body of POST /api/segment-text -> (text, numbers). Everything comes from the browser and is untrusted: the text
+    is cleaned and capped like server recognition output, the numbers only feed the junk guard, log and telemetry."""
+    try:
+        obj = json.loads(body.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise TextTurnError(400, "body must be JSON") from None
+    if not isinstance(obj, dict) or not isinstance(obj.get("text"), str):
+        raise TextTurnError(400, "missing text")
+    text = clean_text(obj["text"])
+    if len(text) > MAX_TEXT_CHARS:
+        raise TextTurnError(413, f"text too long (limit {MAX_TEXT_CHARS} characters)")
+    return text, {"stt_ms": _clamp_int(obj.get("stt_ms"), 0, 600000) or 0,
+                  "audio_s": _clamp_float(obj.get("audio_s"), 0, MAX_UTTERANCE_SECONDS) or 0,
+                  "rms": _clamp_float(obj.get("rms"), 0, 1)}
 
 
 def parse_text_turn(body: bytes) -> tuple[str, dict]:
@@ -186,8 +223,7 @@ def parse_text_turn(body: bytes) -> tuple[str, dict]:
     raw = obj["text"]
     if len(raw) > MAX_TEXT_CHARS * 2:
         raise TextTurnError(413, f"text too long (limit {MAX_TEXT_CHARS} characters)")
-    text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", " ", raw)          # control chars -> space (newlines too)
-    text = re.sub(r"\s+", " ", text).strip()
+    text = clean_text(raw)
     if len(text) > MAX_TEXT_CHARS:
         raise TextTurnError(413, f"text too long (limit {MAX_TEXT_CHARS} characters)")
     if len(re.sub(r"[^A-Za-z0-9]", "", text)) < 2:
@@ -314,10 +350,11 @@ def speakable_sentences(text: str, voice: "tts.Voice | None" = None, first: bool
 
 # --------------------------------------------------------------------------- speech engines
 
-def tts_wav(text: str, voice: str | None = None) -> tuple[bytes, float]:
-    """Local TTS -> WAV bytes (16-bit mono PCM; plays everywhere incl. iOS Safari).
-    `voice` is an id from tts.CATALOG (`kokoro:af_heart`, `piper:...`); None = configured default."""
-    return tts.synth_wav(text, voice)
+def tts_wav(text: str, voice: str | None = None, info: dict | None = None) -> tuple[bytes, float]:
+    """TTS -> WAV bytes (16-bit mono PCM; plays everywhere incl. iOS Safari).
+    `voice` is an id from tts.CATALOG (`kokoro:af_heart`, `piper:...`); None = configured default.
+    `info` receives how it was made (engine, fallback ...), see tts.speak."""
+    return tts.speak(text, voice, info)
 
 
 def call_engines_available() -> tuple[bool, str]:
@@ -336,7 +373,7 @@ def warm_models() -> None:
     try:
         t0 = time.time()
         stt._stt_executor.submit(stt._get_whisper).result()
-        tts_wav("Hello there, I'm ready when you are.")
+        tts.synth_wav("Hello there, I'm ready when you are.")     # this machine; the worker warms itself
         log(f"models warm in {time.time() - t0:.1f}s")
     except Exception as e:  # noqa: BLE001
         log(f"warm-up failed: {e}")
@@ -348,8 +385,10 @@ class App:
     """Holds config, auth state and the (injectable) speech/agent engines."""
 
     def __init__(self, token: str, state_dir: Path, stt=stt_file, tts=tts_wav, agent=None, token_path: Path | None = None,
-                 password_path: Path | None = None, epoch_path: Path | None = None):
+                 password_path: Path | None = None, epoch_path: Path | None = None,
+                 stt_assets: device_stt.Assets | None = None):
         self.token = token
+        self.stt_assets = stt_assets          # not None = the page may recognise speech on the device (docs/adr/0001)
         self.token_path = token_path          # when given, a rotated token file is picked up without a restart
         # Password files live next to the token file; without a token_path (unit tests) there is no password support,
         # so a stray file in a shared temp dir can never switch it on.
@@ -369,9 +408,9 @@ class App:
         self.stt = stt
         self.tts = tts
         try:  # test doubles / old engines may take just (text)
-            self._tts_takes_voice = "voice" in inspect.signature(tts).parameters
+            self._tts_params = frozenset(inspect.signature(tts).parameters)
         except (TypeError, ValueError):
-            self._tts_takes_voice = False
+            self._tts_params = frozenset()
         self.agent = agent or (lambda text, mode, ping=None, model=DEFAULT_MODEL, info=None, effort="default":
                                run_agent_stream(text, mode, self.sessions, ping, model, info, effort))
         self.turn_lock = threading.Lock()
@@ -435,8 +474,13 @@ class App:
         if self.on_restart:
             self.on_restart()
 
-    def speak(self, text: str, voice: str | None):
-        return self.tts(text, voice=voice) if self._tts_takes_voice else self.tts(text)
+    def speak(self, text: str, voice: str | None, info: dict | None = None):
+        kw = {}
+        if "voice" in self._tts_params:
+            kw["voice"] = voice
+        if "info" in self._tts_params:
+            kw["info"] = info
+        return self.tts(text, **kw)
 
     # -- credential files (`--rotate-token`, `--set-password`, `--clear-password` rewrite them atomically; a running
     #    server notices by (inode, mtime, size) on the next request, no restart needed)
@@ -584,6 +628,13 @@ STATIC_ROUTES = {
     "/icon-192.png": "icon-192.png",
     "/icon-512.png": "icon-512.png",
 }
+# served only when on-device speech recognition is on (the page does not ask for them otherwise)
+DEVICE_STT_ROUTES = {"/stt-client.js": "stt-client.js", "/stt-worker.js": "stt-worker.js"}
+# The recognition worker and the code it loads compile WebAssembly, which needs 'wasm-unsafe-eval'. A worker is governed
+# by the policy of its own script, so the page keeps the stricter one.
+STT_WORKER_CSP = ("default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; base-uri 'none'; "
+                  "form-action 'none'; frame-ancestors 'none'")
+STT_CACHE_CONTROL = "private, max-age=31536000, immutable"     # versioned URLs, see device_stt
 
 LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>AI tutor</title>
@@ -711,8 +762,11 @@ class Handler(BaseHTTPRequestHandler):
         v = "".join(c for c in v.strip().lower()[:80] if c.isprintable())
         return v
 
-    def _security_headers(self, csp_extra: str = "") -> None:
-        self.send_header("Cache-Control", "no-store")
+    def _security_headers(self, csp_extra: str = "", cache: str = "no-store") -> None:
+        self.send_header("Cache-Control", cache)
+        if self.app.stt_assets:      # cross-origin isolation -> SharedArrayBuffer -> multi-threaded WASM
+            self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+            self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Frame-Options", "DENY")
@@ -786,6 +840,13 @@ class Handler(BaseHTTPRequestHandler):
         if self.command in ("GET", "HEAD"):
             if path in STATIC_ROUTES:
                 return self._static(STATIC_ROUTES[path])
+            if app.stt_assets:
+                if path in DEVICE_STT_ROUTES:
+                    return self._static(DEVICE_STT_ROUTES[path], csp=STT_WORKER_CSP if path == "/stt-worker.js" else "")
+                if path == "/api/stt":
+                    return self._json(200, app.stt_assets.info())
+                if path.startswith("/stt/"):
+                    return self._stt_asset(path)
             if path == "/manifest.webmanifest":
                 return self._manifest()
             if path == "/api/status":
@@ -818,6 +879,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._segment()
             if path == "/api/text-turn":
                 return self._turn(text=True)
+            if path == "/api/segment-text" and app.stt_assets:
+                return self._segment_text()
             if path == "/api/context-news":
                 if CONTEXT_DIR is None:      # feature off: nothing to ask about
                     return self._reject_and_close(404, "no context project configured (AI_TUTOR_CONTEXT_DIR)")
@@ -866,7 +929,34 @@ class Handler(BaseHTTPRequestHandler):
             pass
         app.schedule_restart()
 
-    def _static(self, name: str) -> None:
+    def _stt_asset(self, path: str) -> None:
+        found = self.app.stt_assets.lookup(path)
+        if not found:
+            return self._json(404, {"error": "not found"})
+        rel, source, length = found
+        script = rel.endswith((".js", ".mjs"))
+        try:
+            f = None if isinstance(source, bytes) else source.open("rb")
+        except OSError:
+            return self._json(404, {"error": "not found"})
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", device_stt.CONTENT_TYPES.get(Path(rel).suffix, "application/octet-stream"))
+            self.send_header("Content-Length", str(length))
+            # the big files are kept by the page in Cache Storage: no second copy in the HTTP cache
+            self._security_headers(STT_WORKER_CSP if script else "", STT_CACHE_CONTROL if script else "no-store")
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            if f is None:
+                self.wfile.write(source)
+            else:
+                shutil.copyfileobj(f, self.wfile, 64 * 1024)
+        finally:
+            if f:
+                f.close()
+
+    def _static(self, name: str, csp: str = "") -> None:
         f = STATIC_DIR / name
         try:
             data = f.read_bytes()
@@ -878,7 +968,8 @@ class Handler(BaseHTTPRequestHandler):
             data = data.replace(b"__ICON__", b64.encode())
             data = data.replace(b"__TUTOR__", html.escape(TUTOR_NAME, quote=True).encode())
             data = data.replace(b"__CONTEXT__", b"1" if CONTEXT_DIR is not None else b"0")
-        self._send(200, data, CONTENT_TYPES.get(f.suffix, "application/octet-stream"))
+            data = data.replace(b"__STT__", b"1" if self.app.stt_assets else b"0")
+        self._send(200, data, CONTENT_TYPES.get(f.suffix, "application/octet-stream"), csp=csp)
 
     def _manifest(self) -> None:
         icons = []
@@ -1028,8 +1119,9 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.close_connection = True
             try:
-                self._run_turn(body, mode, t_in, voice_id, fixed_text=CONTEXT_NEWS_TEXT if news else user_text, model=model,
-                               meta=meta, effort=effort)
+                with telemetry.span("ai_tutor.turn"):
+                    self._run_turn(body, mode, t_in, voice_id, fixed_text=CONTEXT_NEWS_TEXT if news else user_text,
+                                   model=model, meta=meta, effort=effort)
                 self.wfile.write(b"0\r\n\r\n")
             except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
                 log("client went away mid-turn")
@@ -1040,7 +1132,8 @@ class Handler(BaseHTTPRequestHandler):
         """POST /api/segment: ONE finished audio segment of an utterance that is still going on -> JSON
         {"text", "dropped", "stt_ms", "audio_s"}. Runs on the shared single STT thread while the learner keeps talking, does
         not touch the agent and does not take the turn lock. Same body formats as /api/turn (ffmpeg decodes anything).
-        Header X-Seg-Voiced-Ms (how long the page's VAD heard voice in this segment) only feeds the hallucination guard."""
+        Header X-Seg-Voiced-Ms (how long the page's VAD heard voice in this segment) only feeds the hallucination guard.
+        Header X-Stt-Fallback: 1 (on-device recognition tried and gave up) only labels the log and telemetry."""
         app = self.app
         if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
             return self._reject_and_close(411, "Content-Length required")
@@ -1064,16 +1157,16 @@ class Handler(BaseHTTPRequestHandler):
             if self._client_gone():       # the learner hung up / cleared while the upload was running: skip the STT work
                 self.close_connection = True
                 return
-            try:
-                voiced_ms = float(self.headers.get("X-Seg-Voiced-Ms") or "")
-            except ValueError:
-                voiced_ms = None
+            voiced_ms = self._voiced_ms()
+            location = "fallback" if app.stt_assets and self.headers.get("X-Stt-Fallback") == "1" else "server"
             t0 = time.time()
             with tempfile.TemporaryDirectory(prefix="ai-tutor-seg-") as td:
                 src = Path(td) / "segment.bin"
                 src.write_bytes(body)
                 try:
-                    st = app.stt(src)
+                    with telemetry.span("ai_tutor.segment", location=location) as sp:
+                        st = app.stt(src)
+                        sp.set(audio_s=st.get("seconds"))
                 except stt.VoiceError as e:
                     return self._json(422, {"error": str(e)})
                 except Exception as e:  # noqa: BLE001
@@ -1082,13 +1175,52 @@ class Handler(BaseHTTPRequestHandler):
             stt_ms = round((time.time() - t0) * 1000)
             text = (st.get("text") or "").strip()
             reason = segment_junk_reason(text, voiced_ms, st.get("rms"), st.get("no_speech_prob"))
-            # numbers only: never the transcript
-            log("segment idx={} audio_s={} stt_ms={} chars={} dropped={}".format(
-                (self.headers.get("X-Seg") or "-")[:6], round(st.get("seconds", 0), 1), stt_ms, len(text), reason or "-"))
-            self._json(200, {"text": "" if reason else text, "dropped": reason or "", "stt_ms": stt_ms,
-                             "audio_s": round(st.get("seconds", 0), 2)})
+            self._segment_reply(text, reason, stt_ms, st.get("seconds", 0), location if app.stt_assets else None)
         finally:
             app.segment_slots.release()
+
+    def _voiced_ms(self) -> float | None:
+        try:
+            return float(self.headers.get("X-Seg-Voiced-Ms") or "")
+        except ValueError:
+            return None
+
+    def _segment_reply(self, text: str, reason: str | None, stt_ms: int, audio_s: float, location: str | None) -> None:
+        # numbers only: never the transcript
+        log("segment idx={} audio_s={} stt_ms={} chars={} dropped={}{}".format(
+            (self.headers.get("X-Seg") or "-")[:6], round(audio_s, 1), stt_ms, len(text), reason or "-",
+            f" stt={location}" if location else ""))
+        self._json(200, {"text": "" if reason else text, "dropped": reason or "", "stt_ms": stt_ms,
+                         "audio_s": round(audio_s, 2)})
+
+    def _segment_text(self) -> None:
+        """POST /api/segment-text: the transcript of ONE segment that the browser recognised itself (only with on-device
+        recognition on). Same reply as /api/segment. It shares that route's rate limit; no STT slot (there is no STT)."""
+        app = self.app
+        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            return self._reject_and_close(411, "Content-Length required")
+        try:
+            n = int(self.headers.get("Content-Length") or "")
+        except ValueError:
+            return self._reject_and_close(411, "Content-Length required")
+        if n <= 0:
+            return self._reject_and_close(400, "empty body")
+        if n > MAX_TEXT_BODY:
+            return self._reject_and_close(413, f"body too large (limit {MAX_TEXT_BODY} bytes)")
+        if not app.segment_allowed():
+            return self._reject_and_close(429, "too many segments, slow down")
+        body = self._read_exact(n)
+        if body is None:
+            self.close_connection = True
+            return
+        try:
+            text, num = parse_segment_text(body)
+        except TextTurnError as e:
+            return self._reject_and_close(e.code, e.message)
+        reason = segment_junk_reason(text, self._voiced_ms(), num["rms"])
+        with telemetry.span("ai_tutor.segment", location="device") as sp:      # duration as measured by the browser
+            sp.set(duration_s=num["stt_ms"] / 1000, audio_s=num["audio_s"])
+        self._segment_reply(text, reason, num["stt_ms"], num["audio_s"], "device")
 
     def _client_gone(self) -> bool:
         """True when the browser closed the connection (hang-up / barge-in abort)."""
@@ -1154,6 +1286,7 @@ class Handler(BaseHTTPRequestHandler):
         agent_wait = 0.0
         info: dict = {}
         last_ping = [time.time()]
+        voice_fallback: str | None = None    # why the voice worker could not speak a sentence (log only)
 
         def ping() -> None:
             if self._client_gone():
@@ -1162,6 +1295,7 @@ class Handler(BaseHTTPRequestHandler):
                 last_ping[0] = time.time()
                 self._emit({"type": "ping"})
 
+        agent_span = telemetry.start("ai_tutor.agent", model=model, effort=resolve_effort(effort), mode=mode)
         try:
             chunks = iter(app.run_agent(text, mode, ping, model, info, effort))
             while True:
@@ -1175,38 +1309,55 @@ class Handler(BaseHTTPRequestHandler):
                 is_first_chunk = first_text is None
                 if first_text is None:
                     first_text = time.time() - t_agent
+                planned: list[tuple[str, dict | None]] = []        # (sentence, None = shown but not spoken)
                 for sentence in speakable_sentences(chunk, voice, first=is_first_chunk):
                     reply_chars += len(sentence)
                     can_speak = spoken_chars < MAX_SPOKEN_CHARS and not speech_text.looks_non_english(sentence)
-                    if not can_speak:
-                        self._emit({"type": "reply", "seq": seq, "text": sentence, "spoken": False})
+                    if can_speak:
+                        spoken_chars += len(sentence)
+                    # "first": nothing of this reply is playing yet, so it goes first in the queue for a machine
+                    first = first_audio is None and not any(i is not None for _, i in planned)
+                    planned.append((sentence, {"first": first} if can_speak else None))
+                # with a voice worker, two sentences are synthesised at a time; they are always sent in order
+                calls = [functools.partial(app.speak, sentence, voice.id if voice else None, tts_info)
+                         for sentence, tts_info in planned if tts_info is not None]
+                t_tts = time.time()
+                with contextlib.closing(tts.run_in_order(calls, tts.lanes(voice) if voice else 1)) as spoken:
+                    for sentence, tts_info in planned:
+                        result = None
+                        if tts_info is not None:
+                            try:
+                                result = next(spoken).result()
+                            except VoiceError as e:
+                                log(f"tts failed: {e}")
+                        if result is None:
+                            self._emit({"type": "reply", "seq": seq, "text": sentence, "spoken": False})
+                            seq += 1
+                            continue
+                        wav, dur = result
+                        voice_fallback = voice_fallback or tts_info.get("fallback")
+                        self._emit({"type": "reply", "seq": seq, "text": sentence, "spoken": True})
+                        self._emit({
+                            "type": "audio", "seq": seq, "mime": "audio/wav",
+                            "duration": round(dur, 2), "data": base64.b64encode(wav).decode(),
+                        })
+                        if first_audio is None:
+                            first_audio = time.time() - t_in
+                            tts_first_s = time.time() - t_tts
                         seq += 1
-                        continue
-                    t_tts = time.time()
-                    try:
-                        wav, dur = app.speak(sentence, voice.id if voice else None)
-                    except VoiceError as e:
-                        self._emit({"type": "reply", "seq": seq, "text": sentence, "spoken": False})
-                        log(f"tts failed: {e}")
-                        seq += 1
-                        continue
-                    spoken_chars += len(sentence)
-                    self._emit({"type": "reply", "seq": seq, "text": sentence, "spoken": True})
-                    self._emit({
-                        "type": "audio", "seq": seq, "mime": "audio/wav",
-                        "duration": round(dur, 2), "data": base64.b64encode(wav).decode(),
-                    })
-                    if first_audio is None:
-                        first_audio = time.time() - t_in
-                        tts_first_s = time.time() - t_tts
-                    seq += 1
         except AgentError as e:
+            agent_span.fail(type(e).__name__)
             return self._emit({"type": "error", "message": str(e)})
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             raise
         except Exception as e:  # noqa: BLE001
+            agent_span.fail(type(e).__name__)
             log(f"agent crashed: {type(e).__name__}: {e}")
             return self._emit({"type": "error", "message": "the agent failed"})
+        finally:
+            # duration = time spent waiting for the agent (the synthesis in between is not counted)
+            agent_span.set(duration_s=round(agent_wait, 4), first_text_s=first_text)
+            agent_span.end()
         timings["agent_first_text_s"] = round(first_text, 2) if first_text is not None else None
         timings["first_audio_s"] = round(first_audio, 2) if first_audio is not None else None
         timings["total_s"] = round(time.time() - t_in, 2)
@@ -1243,7 +1394,8 @@ class Handler(BaseHTTPRequestHandler):
             "first_audio_ms={} total_ms={} sentences={} reply_chars={}{}{}".format(
                 used, timings["effort"], mode, timings.get("stt_ms", "-"), timings["agent_first_text_ms"], timings["agent_total_ms"],
                 timings["tts_first_ms"], timings["first_audio_ms"], round(1000 * timings["total_s"]), seq, reply_chars,
-                " fallback=1" if info.get("fallback") else "", phrase_log))
+                (" fallback=1" if info.get("fallback") else "")
+                + (f" voice_fallback={voice_fallback}" if voice_fallback else ""), phrase_log))
 
 
 def make_server(app: App, port: int) -> ReusableServer:
@@ -1274,6 +1426,26 @@ def preflight() -> tuple[bool, list[str]]:
     row(ok, f"speech recognition (faster-whisper {stt.STT_MODEL}): {why}")
     ok, why = tts.available()
     row(ok, f"speech synthesis, default voice: {why}")
+    if config.WORKER_URL:
+        try:
+            lines.append("info voice worker: reachable, Supertonic sentences are shared with it" if tts.remote().health()
+                         else "warn voice worker is not reachable right now: this machine speaks everything")
+        except VoiceError as e:
+            row(False, f"voice worker: {e}")
+        if ok and not why.startswith("supertonic:"):
+            lines.append("warn AI_TUTOR_WORKER_URL is set but the default voice is not Supertonic, the only engine the "
+                         "worker speaks (AI_TUTOR_TTS=supertonic:F1)")
+    if config.DEVICE_STT:
+        try:
+            a = device_stt.load()
+            row(True, f"on-device speech recognition: on ({a.info()['total_bytes'] / 1e6:.0f} MB first download per browser)")
+        except device_stt.Unavailable as e:
+            row(False, f"on-device speech recognition: {e}")
+    else:
+        lines.append("info on-device speech recognition: off (AI_TUTOR_DEVICE_STT)")
+    if config.TELEMETRY != "off":
+        lines.append(f"info telemetry: {config.TELEMETRY}" + (
+            f" -> {config.TELEMETRY_FILE}" if config.TELEMETRY == "jsonl" else ""))
     row(bool(tts.available_voices()), "installed voices: " + (", ".join(v.id for v in tts.available_voices()) or "none"))
     fb = tts.FALLBACK_ID
     if fb not in {v.id for v in tts.CATALOG}:
@@ -1488,7 +1660,13 @@ def main(argv: list[str] | None = None) -> int:
             print(note, file=sys.stderr)
     if config.EFFORT_PROBLEM:
         print("warn " + config.EFFORT_PROBLEM, file=sys.stderr)
-    app = App(token, state_dir, token_path=token_path)
+    stt_assets = None
+    if config.DEVICE_STT:
+        try:
+            stt_assets = device_stt.load()
+        except device_stt.Unavailable as e:      # the server recognition still works, so start anyway
+            print(f"warn on-device speech recognition is off: {e}", file=sys.stderr)
+    app = App(token, state_dir, token_path=token_path, stt_assets=stt_assets)
     try:
         srv = make_server(app, args.port)
     except OSError as e:

@@ -13,3 +13,13 @@ uv pip compile requirements.in --generate-hashes --python-version "${PYTHON_VERS
 } > requirements.txt.new
 mv requirements.txt.new requirements.txt
 echo "requirements.txt regenerated ($(grep -c -- '--hash=' requirements.txt) hashes)"
+
+# optional features (supertonic, opentelemetry): same versions as above for every shared package
+uv pip compile requirements-optional.in --constraints requirements.in --generate-hashes \
+  --python-version "${PYTHON_VERSION:-3.10}" --no-header -o "$tmp"
+{
+  echo "# Hash-pinned optional features. GENERATED from requirements-optional.in by scripts/compile-requirements.sh; do not edit."
+  echo "# Install AFTER requirements.txt: uv pip install --require-hashes -r requirements-optional.txt"
+  cat "$tmp"
+} > requirements-optional.txt
+echo "requirements-optional.txt regenerated ($(grep -c -- '--hash=' requirements-optional.txt) hashes)"

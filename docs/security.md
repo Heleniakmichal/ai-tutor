@@ -153,18 +153,62 @@ read-only) is the stronger fix and is not part of this project.
   ~40 packages) and `scripts/setup.sh` installs it with `--require-hashes` (a wrong hash or a requirement without a hash is refused;
   tried). The project is installed with `--no-deps --no-build-isolation`, so its build backend is the pinned, hashed `setuptools`.
   To update: edit `requirements.in`, run `scripts/compile-requirements.sh`, review the diff.
+  The optional packages (Supertonic, OpenTelemetry) are pinned the same way in `requirements-optional.txt`.
 * **Provenance of unusual packages.** `httpx2` and `httpcore2` look like typosquats of `httpx` / `httpcore` but are not: PyPI lists
   **Tom Christie** (the author of httpx) as author, the project is `github.com/pydantic/httpx2` ("The next generation HTTP client",
   BSD-3-Clause, 29 releases since 2026-05), `httpx2` requires `httpcore2==<same version>`, and **`huggingface-hub` 2.7.0 declares
   `httpx2<3,>=2.0.0`** (checked in its PyPI metadata and in the installed `Requires-Dist`); that is how they enter this project (via
   `faster-whisper` and `tokenizers` -> `huggingface-hub`). Do not remove them while `huggingface-hub` 2.x is used.
 
+## Speech recognition in the browser (off by default)
+
+`AI_TUTOR_DEVICE_STT=1`, see [ADR 0001](adr/0001-on-device-speech-recognition.md).
+
+* **The transcript from the browser is untrusted input.** `POST /api/segment-text` needs the same sign-in and same-origin
+  check as audio, shares the segment rate limit, is limited to 32 KB and 4000 characters, is cleaned (control characters) and
+  goes through the same junk guard as server recognition. The numbers with it (times, loudness) are clamped and only feed
+  that guard, the log and telemetry. It gives a signed-in user nothing that typing into `/api/text-turn` did not.
+* **Third-party code runs in the page's origin:** Transformers.js and ONNX Runtime Web, self-hosted, pinned by version and
+  SHA-256 in `scripts/models.manifest.json`, never loaded from a CDN. The server hashes them again at start and refuses to
+  serve altered files. One change is made while serving: the runtime import is pointed at the CPU-only build.
+* **CSP:** the page's policy is unchanged. Only the worker script and the library scripts it loads allow
+  `'wasm-unsafe-eval'` (WebAssembly, not JavaScript `eval`), with `connect-src 'self'`.
+* **Headers:** with the feature on, every response carries `Cross-Origin-Opener-Policy: same-origin` and
+  `Cross-Origin-Embedder-Policy: require-corp` (needed for multi-threaded WASM).
+* The `/stt/...` files need the sign-in like everything else; the URL can only name a file of the manifest.
+
+## Voice worker (a second machine, off by default)
+
+`python -m ai_tutor.tts_worker` synthesises speech for an ai-tutor server on another machine. It runs no agent and serves no
+files.
+
+* Binds **127.0.0.1** unless `AI_TUTOR_WORKER_HOST` says otherwise (it warns then). It speaks **plain HTTP**: publish it with
+  `tailscale serve` (HTTPS, tailnet only) or bind it to an address of an encrypted private network. Never `funnel`, never a
+  public address: the secret and the reply text would cross it readably.
+* Every request needs `Authorization: Bearer <secret>` (compared in constant time). The secret has at least 32 characters and
+  comes from `AI_TUTOR_WORKER_SECRET` or a file (`AI_TUTOR_WORKER_SECRET_FILE`, keep it `chmod 600`). It is never logged, and
+  the app removes `AI_TUTOR_WORKER_SECRET` from the environment of the agent process. There is no lockout: the secret has to be
+  random. Rotate it by changing both sides and restarting.
+* Limits: 4 KB body, 600 characters, installed Supertonic voices from the catalogue only, steps and speed within the app's ranges, a bounded queue (`503` beyond it), 16 connections.
+* The app trusts the worker only for audio: the answer is size-capped and must parse as WAV.
+
+## Telemetry (off by default)
+
+`AI_TUTOR_TELEMETRY=jsonl|console` writes OpenTelemetry spans and metrics locally (the file is created `0600`). Recorded:
+engine, model, which machine spoke, fallback reason, durations, queue wait, audio seconds, error class. Never recorded: what was said, reply
+text, audio, exception messages. Nothing is exported over the network.
+
 ## What leaves the machine
 
-* **Never:** audio (neither yours nor the synthesised voice), the token, the models.
+* **Never:** your audio, the token, the models.
+* **With recognition in the browser** the audio stays on the phone and only text reaches your computer; a part the phone
+  cannot recognise is still sent to your computer as audio, where it is held in a temporary file only while it is recognised.
+* **Only with a voice worker, to your own second machine:** the reply text (one sentence per request); the synthesised audio comes
+  back. In every other setup the synthesised voice never leaves the machine either.
 * **To your model provider (via OpenCode):** the text transcript of each utterance, the tutor prompt, the tutor's replies, and any file
   text the agent reads from the context project.
-* **Not collected:** no analytics, no CDN, no telemetry in this repo. Logs hold timings and model names only.
+* **Not collected:** no analytics, no CDN, nothing is reported to anyone (the optional telemetry above stays in a local file).
+  Logs hold timings and model names only.
 
 ## Hardening checklist
 

@@ -22,7 +22,10 @@ Polish version / wersja polska: [README.pl.md](README.pl.md)
 ```
 
 **Privacy in one sentence: your audio never leaves your machine.** Speech-to-text and text-to-speech are local; only the
-*text* of what you said and the tutor's text reply are sent to the model provider through OpenCode. No analytics, no CDN assets.
+*text* of what you said and the tutor's text reply are sent to the model provider through OpenCode. (Exception you have to
+switch on: with a [second machine as voice worker](#supertonic-voice-worker-telemetry-and-load-test) the reply text also goes to it.)
+With [recognition on the phone](#speech-recognition-on-the-phone) (also off by default) your audio mostly does not even leave the phone.
+The tutor's voice is machine-generated. No analytics, no CDN assets.
 
 More: [architecture](docs/architecture.md) · [security model](docs/security.md) · [Tailscale details](docs/tailscale-serve.md) ·
 [operations: start / restart / stop](#operations-start-restart-stop) · [troubleshooting](docs/troubleshooting.md) · [benchmark (Sonnet vs Haiku)](docs/benchmark.md) · [third-party licences](THIRD_PARTY_NOTICES.md)
@@ -279,6 +282,80 @@ real environment variables win). The old prototype names still work as fallbacks
 | `AI_TUTOR_THREADS` (`AL_VOICE_THREADS`) | `4` | CPU threads for Whisper and Kokoro |
 | `AI_TUTOR_BEAM` (`AL_VOICE_BEAM`) | `5` | Whisper beam size |
 | `AI_TUTOR_VENV`, `AI_TUTOR_PYTHON_VERSION` | `./.venv`, `3.10` | used by the `scripts/*.sh` helpers |
+| `AI_TUTOR_DEVICE_STT` | `0` | `1` = offer [speech recognition on the phone](#speech-recognition-on-the-phone) |
+| `AI_TUTOR_SUPERTONIC_STEPS` | `8` | Supertonic synthesis steps (fewer = faster, rougher) |
+| `AI_TUTOR_WORKER_URL` | *(unset)* | second machine for more Supertonic capacity: address of the voice worker, `https://host[:port]` or `http://host:port` |
+| `AI_TUTOR_WORKER_SECRET` / `AI_TUTOR_WORKER_SECRET_FILE` | *(unset)* | shared secret (32+ characters) of the app and the worker |
+| `AI_TUTOR_WORKER_TIMEOUT` / `AI_TUTOR_WORKER_COOLDOWN` | `8` / `30` | seconds per sentence before it is spoken locally / seconds a failed worker is left alone |
+| `AI_TUTOR_WORKER_HOST` / `AI_TUTOR_WORKER_PORT` / `AI_TUTOR_WORKER_QUEUE` | `127.0.0.1` / `8766` / `4` | worker side: bind address, port, requests held at once (more get `503`) |
+| `AI_TUTOR_TELEMETRY` / `AI_TUTOR_TELEMETRY_FILE` | `off` / `<state>/telemetry.jsonl` | `jsonl` or `console`: OpenTelemetry spans and metrics |
+
+### Speech recognition on the phone
+
+Optional and off by default ([ADR 0001](docs/adr/0001-on-device-speech-recognition.md)): the browser recognises your speech
+with Moonshine base on its CPU and sends only the text. The server still needs Whisper: it takes every part the device
+cannot do.
+
+```bash
+.venv/bin/python scripts/download_models.py --with stt-browser     # once, ~143 MB, checksum-verified
+# .env: AI_TUTOR_DEVICE_STT=1        then restart the server; `python -m ai_tutor --check` shows whether it is on
+```
+
+On the phone, open the page as usual (it must be HTTPS, as with `tailscale serve`; `http://127.0.0.1` also works on the
+computer itself):
+
+1. A box asks **Recognise your speech on this device?** **Download and test** fetches about 143 MB from your own server (127 MB
+   speech model, the rest the runtime; better on Wi-Fi, keep the page open) and runs a short speed test.
+   **No, use the server** changes nothing about how the app works; you can switch later.
+2. The line under the header says **Speech recognition: on this device** or **on the server** (with the reason).
+3. A device that needs more than `DEVICE_TEST_MAX_MS` (4 s, `web/stt-client.js`) for the test stays on the server; **Test this
+   device again** repeats it. The result is remembered in the browser.
+4. A single part goes to the server when the device hears nothing in it, errors or takes too long. After two failures in a
+   row the server takes over until you reload the page.
+
+Accuracy can be lower than the server's. Measured word errors and times are in the ADR.
+
+### Supertonic, voice worker, telemetry and load test
+
+All optional; nothing here is on by default ([ADR 0003](docs/adr/0003-single-voice-supertonic.md)).
+
+```bash
+# once: the optional packages (hash-pinned) and the Supertonic 3 model files (~400 MB, checksum-verified)
+uv pip install --python .venv/bin/python --require-hashes -r requirements-optional.txt
+.venv/bin/python scripts/download_models.py --with supertonic-3
+# .env: AI_TUTOR_TTS=supertonic:F1   (on a small server also AI_TUTOR_THREADS = its number of CPUs)
+```
+
+* **Voice worker (more capacity, same voice):** a second machine that synthesises Supertonic. Install the same optional
+  packages and model there, then:
+
+  ```bash
+  # both machines: the same secret, e.g. in a file only you can read
+  (umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > ~/.ai-tutor-worker-key)
+  # worker machine (.env): AI_TUTOR_WORKER_SECRET_FILE=~/.ai-tutor-worker-key
+  .venv/bin/python -m ai_tutor.tts_worker          # 127.0.0.1:8766
+  # app machine (.env): AI_TUTOR_WORKER_URL=...  AI_TUTOR_WORKER_SECRET_FILE=~/.ai-tutor-worker-key
+  ```
+  The app uses **both machines at once**: each sentence goes to whichever is free (the quicker one if both are), two
+  sentences of a reply are synthesised at a time and they are always played in order. When sentences have to wait, the
+  first sentence of a reply goes before the others (under heavy load that trades longer pauses for an earlier start). The voice, steps and speed are
+  the app's. If the worker is unreachable, slower than `AI_TUTOR_WORKER_TIMEOUT` or errors, the app speaks the
+  sentence itself and does not ask the worker again for `AI_TUTOR_WORKER_COOLDOWN` seconds (then by one sentence). The
+  listener is not told; the log and telemetry record why. `--check` reports whether the worker is reachable.
+
+  The worker listens on loopback only. To reach it from another machine either publish it inside your tailnet
+  (`tailscale serve --bg --https=8766 8766` on the worker, never `funnel`) or set `AI_TUTOR_WORKER_HOST` to its private
+  VPN address.
+* **Telemetry:** `AI_TUTOR_TELEMETRY=jsonl` writes OpenTelemetry spans (`ai_tutor.turn`, `.stt`, `.agent`, `.tts`: engine,
+  which machine, fallback and why, queue wait, duration, audio seconds) and metrics as one JSON object per line,
+  readable with `jq`. `console` prints them on stderr. Nothing is sent anywhere and no text or audio is recorded. There
+  is no OTLP exporter yet. The file is not rotated.
+* **Load test** (no LLM calls, no web server), run with the same environment as the app:
+  `python scripts/loadtest.py --every 60 --users 2,4,6,8` = each user asks for a ~250 character reply about once a
+  minute; reports p50/p95 time to first audio, silence between sentences and what each machine synthesised, and the
+  largest user count with p95 first audio within `--target` (3 s). Without `--every`, all users ask again at once
+  (replies per minute). `--stt --stt-model base.en` also loads the server speech recognition.
+  The web server still runs **one turn at a time**, so it measures what the speech engines could serve.
 
 Voices you can pick (when installed): Kokoro `af_heart`, `af_bella`, `af_nicole`, `bf_emma`, `am_michael`, `am_fenrir`, `bm_george`; Piper
 `en_US-lessac-medium`, `en_US-lessac-high`, `en_GB-cori-high`, `en_GB-alba-medium` (extra voices: `scripts/setup.sh --with-voice piper:en_GB-alba-medium`).
@@ -363,7 +440,7 @@ Run `.venv/bin/python -m ai_tutor --check` first. Full table: [docs/troubleshoot
 ## 6. Tests
 
 ```bash
-.venv/bin/python -m unittest discover -s tests            # ~146 tests, ~20 s; real-engine tests skip without models
+.venv/bin/python -m unittest discover -s tests            # ~330 tests, ~45 s; real-engine tests skip without models / optional packages
 .venv/bin/python -m unittest tests/test_server.py -v      # one file
 # against a running server, real agent, one model turn (costs a turn on your subscription):
 AI_TUTOR_PORT=8766 AI_TUTOR_STATE_DIR=/tmp/tutor-test .venv/bin/python -m ai_tutor &

@@ -32,7 +32,27 @@ summary, not legal advice - read the linked licences if you plan to redistribute
 | av 17.1.0 | BSD-3-Clause | PyAV; its wheel bundles FFmpeg shared libraries under their own licences (see the package's `licenses/` and `sboms/`) |
 | numpy 2.2.6 and the other pure-Python helpers | BSD-3-Clause / MIT / Apache-2.0 / similar | see each package's metadata |
 
-The browser page (`web/`) uses **no** third-party code, fonts or CDN assets.
+The browser page (`web/`) uses **no** third-party code, fonts or CDN assets, except when recognition in the browser is
+switched on (`AI_TUTOR_DEVICE_STT=1`). Then your own server also serves these files, fetched by
+`scripts/download_models.py --with stt-browser` and not part of this repository:
+
+| File set `stt-browser` (pinned) | Licence | Role |
+|---|---|---|
+| Transformers.js 4.4.0 (`@huggingface/transformers`, includes its tokenizer and template helpers) | Apache-2.0 | runs the model in the browser |
+| ONNX Runtime Web 1.31.1 (`onnxruntime-web`, CPU/WASM build) | MIT | inference engine |
+| Moonshine base, ONNX conversion (https://huggingface.co/onnx-community/moonshine-base-ONNX) | MIT | speech-to-text model (Useful Sensors) |
+
+Optional packages (`requirements-optional.txt`, not installed by `setup.sh`):
+
+| Package (pinned) | Licence | Role / note |
+|---|---|---|
+| supertonic 1.3.1 | MIT (code) | Supertonic 3 runtime (https://github.com/supertone-inc/supertonic-py) |
+| soundfile 0.14.0 | BSD-3-Clause | dependency of supertonic; its wheel bundles libsndfile (**LGPL-2.1**) |
+| opentelemetry-sdk / -api / -semantic-conventions | Apache-2.0 | telemetry |
+
+The Supertonic 3 **model** (`scripts/download_models.py --with supertonic-3`, https://huggingface.co/Supertone/supertonic-3) is
+under **BigScience Open RAIL-M**: commercial use is allowed with use restrictions (listed in its `LICENSE`, downloaded next to
+the model), and people who hear the speech must be told it is machine-generated. Read it before offering the voice to others.
 
 ## Models and voices (downloaded by `scripts/download_models.py`, not in git)
 

@@ -16,10 +16,12 @@ import tempfile
 import threading
 import time
 import wave
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import config
+from . import telemetry
 
 # CTranslate2/OpenMP spin-waits after inference. Combined with a new Python thread per request (each gets its
 # own OpenMP team) that starved the CPU more with every message. Passive waiting + one long-lived
@@ -35,7 +37,36 @@ FFMPEG_TIMEOUT = 90
 
 _whisper = None
 _whisper_lock = threading.Lock()
-_tts_run_lock = threading.Lock()  # one TTS synthesis at a time (CPU bound); used by ai_tutor.tts
+
+
+class FifoLock:
+    """A lock that serves waiters in arrival order. threading.Lock does not: a thread that releases and re-acquires at
+    once (one reply, sentence after sentence) can starve everybody else who is waiting."""
+
+    def __init__(self):
+        self._guard = threading.Lock()
+        self._waiters: deque[threading.Event] = deque()
+        self._held = False
+
+    def __enter__(self):
+        with self._guard:
+            if not self._held:
+                self._held = True
+                return self
+            turn = threading.Event()
+            self._waiters.append(turn)
+        turn.wait()                       # __exit__ hands the lock over: it stays held
+        return self
+
+    def __exit__(self, *exc):
+        with self._guard:
+            if self._waiters:
+                self._waiters.popleft().set()
+            else:
+                self._held = False
+
+
+_tts_run_lock = FifoLock()  # one TTS synthesis at a time (CPU bound); used by ai_tutor.tts
 # All Whisper loading + inference happens on this ONE thread (see note above).
 _stt_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tutor-stt")
 
@@ -129,6 +160,13 @@ def transcribe(src: Path) -> dict:
     """Transcribe an audio file (English). Returns text, audio seconds, timings.
 
     Raises VoiceError with a user-safe message on failure."""
+    with telemetry.span("ai_tutor.stt", engine="faster-whisper", model=STT_MODEL) as sp:
+        out = _transcribe(src)
+        sp.set(audio_s=out["seconds"], queue_wait_s=out.get("queue_s"))
+        return out
+
+
+def _transcribe(src: Path) -> dict:
     with tempfile.TemporaryDirectory(prefix="ai-tutor-stt-") as td:
         wav = Path(td) / "in.wav"
         t0 = time.time()
@@ -142,7 +180,10 @@ def transcribe(src: Path) -> dict:
             return {"text": "", "seconds": seconds, "convert_s": t_conv, "stt_s": 0.0}
         t1 = time.time()
 
+        queued: list[float] = []
+
         def infer() -> tuple[str, dict]:
+            queued.append(time.time() - t1)          # time spent waiting for the one inference thread
             model = _get_whisper()
             segments, _info = model.transcribe(
                 audio,
@@ -169,7 +210,7 @@ def transcribe(src: Path) -> dict:
             raise VoiceError(f"speech recognition failed: {e}") from e
         rms = float((audio.astype("float64") ** 2).mean() ** 0.5) if len(audio) else 0.0
         return {"text": text, "seconds": seconds, "convert_s": t_conv, "stt_s": time.time() - t1,
-                "rms": rms, **extra}
+                "rms": rms, "queue_s": queued[0], **extra}
 
 
 def stt_available() -> tuple[bool, str]:

@@ -1,0 +1,6 @@
+# Optional features. INPUT of the hash-pinned requirements-optional.txt (scripts/compile-requirements.sh), which is
+# resolved against requirements.in so that shared packages keep the same versions.
+#   supertonic      the Supertonic 3 voice (also what a voice worker speaks)
+#   opentelemetry   spans and metrics (AI_TUTOR_TELEMETRY)
+supertonic==1.3.1
+opentelemetry-sdk==1.46.2
