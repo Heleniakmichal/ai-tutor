@@ -60,7 +60,7 @@ Więcej: [architektura](docs/architecture.md) · [model bezpieczeństwa](docs/se
 - [ ] **Uprawnienie do mikrofonu** dla Chrome (zezwól, gdy zapyta; albo Ustawienia -> Aplikacje -> Chrome -> Uprawnienia)
 - [ ] Bateria: Ustawienia -> Aplikacje -> Zarządzaj aplikacjami -> **Chrome** i **Tailscale** -> Oszczędzanie baterii -> **Bez ograniczeń** (oraz zezwól Tailscale na Autostart)
 - [ ] Opcjonalnie: menu Chrome -> **Dodaj do ekranu głównego**
-- [ ] Przeglądarki na Androidzie zwykle wyciszają mikrofon po wygaszeniu ekranu: do kieszeni lub na stół użyj przycisku **Black screen** (czarny, zablokowany ekran; odblokowanie: przytrzymaj kółko na środku ok. 1,5 s) zamiast przycisku zasilania. Jeśli mikrofon zamilknie przy ukrytej stronie, aplikacja powie o tym po angielsku (**Pauza** w powiadomieniu rozłącza)
+- [ ] Przeglądarki na Androidzie zwykle wyciszają mikrofon po wygaszeniu ekranu: do kieszeni lub na stół użyj przycisku **Block the screen** (czarny, zablokowany ekran; odblokowanie: przytrzymaj kółko na środku ok. 1,5 s) zamiast przycisku zasilania. Jeśli mikrofon zamilknie przy ukrytej stronie, aplikacja powie o tym po angielsku (**Pauza** w powiadomieniu rozłącza)
 
 ### Opcjonalnie
 
@@ -348,7 +348,7 @@ Najpierw uruchom `.venv/bin/python -m ai_tutor --check`. Pełna tabela: [docs/tr
 * **Wolna pierwsza tura** -> modele ładują się przy pierwszym użyciu (serwer ładuje je zawczasu przy starcie); kolejne tury to ok. 5 s do pierwszego dźwięku.
 * **Moja fraza końcowa nie jest rozpoznawana** -> spójrz na przerywaną bańkę: pokazuje, co usłyszał Whisper. `small.en` może przekręcić krótką frazę przy Twoim akcencie; wybierz dłuższą, wyraźniejszą frazę (`AI_TUTOR_END_PHRASE=I have finished my turn now`), dotknij **Send** albo poczekaj na 10 s limit czasu. Szczegóły: [troubleshooting](docs/troubleshooting.md#my-end-phrase-is-not-recognised).
 * **Słowa nierozpoznane** -> model mowy jest wyłącznie angielski (`small.en`); **polskie słowa są rozpoznawane słabo** (wychodzą jako angielsko brzmiące domysły).
-* **Rozmowa urywa się po zablokowaniu ekranu** -> użyj przycisku **Black screen** zamiast przycisku zasilania; dla Chrome/Tailscale ustaw też baterię „Bez ograniczeń”. W logu serwera widać, co się działo: `journalctl --user -u ai-tutor | grep 'call visibility'`.
+* **Rozmowa urywa się po zablokowaniu ekranu** -> użyj przycisku **Block the screen** zamiast przycisku zasilania; dla Chrome/Tailscale ustaw też baterię „Bez ograniczeń”. W logu serwera widać, co się działo: `journalctl --user -u ai-tutor | grep 'call visibility'`.
 * **Wisi na „Thinking...” / 502 / nic nie odpowiada** -> patrz [Obsługa](#obsługa-start-restart-stop) (przycisk Restart, `systemctl --user restart ai-tutor`).
 
 ## 5. Bezpieczeństwo (skrót)
