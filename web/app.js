@@ -1127,14 +1127,18 @@
       var onDevice = !!local && local.location === 'device';
       var headers = { 'Content-Type': blob.type || 'audio/webm', 'X-Seg': String(idx), 'X-Seg-Voiced-Ms': String(Math.round(voiced)) };
       if (onDevice) headers['Content-Type'] = 'application/json';
-      else if (local && local.location === 'fallback') headers['X-Stt-Fallback'] = '1';
+      else if (local && local.location === 'fallback') {
+        headers['X-Stt-Fallback'] = '1';
+        headers['X-Stt-Why'] = local.why;            // a fixed code and a flag, for the server's log
+        headers['X-Stt-Hidden'] = local.hidden ? '1' : '0';
+      }
       var r = await fetch(onDevice ? '/api/segment-text' : '/api/segment', {
         method: 'POST', credentials: 'same-origin', signal: ctl.signal, headers: headers,
         body: onDevice ? JSON.stringify({ text: local.text, stt_ms: local.ms, audio_s: local.audioS, rms: local.rms }) : blob
       });
       if (gen !== st.accGen) return;
       // the server no longer takes transcripts (restarted with the feature off): send the audio after all
-      if (onDevice && !r.ok && r.status !== 401 && r.status !== 429) return postSegment(blob, idx, voiced, gen, { location: 'fallback' });
+      if (onDevice && !r.ok && r.status !== 401 && r.status !== 429) return postSegment(blob, idx, voiced, gen, { location: 'fallback', why: 'text_rejected', hidden: document.hidden });
       if (r.status === 401) { signedOut(); return; }
       if (!r.ok) {
         var msg = 'Server said ' + r.status;

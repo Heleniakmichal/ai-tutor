@@ -283,23 +283,27 @@
       if (buf.numberOfChannels > 1) for (i = 0; i < out.length; i++) out[i] /= buf.numberOfChannels;
       return out;
     }
+    // why the server takes a segment: a short fixed code for its log (server.STT_FALLBACK_REASONS), never any text
+    function fallback(why) { return { location: 'fallback', why: why, hidden: !!document.hidden }; }
+    function notReady() { return fallback(phase === 'broken' ? 'broken' : 'not_ready'); }
     function last(where) {
       if (phase === 'ready') el.status.textContent = 'Speech recognition: on this device' +
         (where === 'fallback' ? ' (the last part was recognised on the server)' : '');
     }
     async function job(blob, isStale) {
       if (isStale()) return { location: 'stale' };
-      if (phase !== 'ready' || (hiddenSlow && document.hidden)) return { location: 'fallback' };
+      if (phase !== 'ready') return notReady();
+      if (hiddenSlow && document.hidden) return fallback('hidden_slow');
       var mine = session, pcm, speech;
       try { pcm = await decode(blob); speech = trimLeadingSilence(pcm); }
-      catch (e) { console.warn('on-device recognition: cannot decode the recording', e); return { location: 'fallback' }; }
-      if (!speech) return { location: 'fallback' };
+      catch (e) { console.warn('on-device recognition: cannot decode the recording', e); return fallback('decode'); }
+      if (!speech) return fallback('no_speech');
       var audioS = pcm.length / RATE, rms = rmsOf(pcm), copy = speech.slice(), seconds = copy.length / RATE;
       try {
         var r = await call({ type: 'run', audio: copy, maxTokens: maxTokens(seconds) }, jobTimeoutMs(seconds), null, [copy.buffer]);
         failures = 0;
         console.log('on-device recognition:', Math.round(r.ms), 'ms for', seconds.toFixed(1), 's');   // never the text
-        if (!usableText(r.text)) return { location: 'fallback' };
+        if (!usableText(r.text)) return fallback('no_text');
         return { location: 'device', text: r.text, ms: Math.round(r.ms), audioS: +audioS.toFixed(2), rms: +rms.toFixed(5) };
       } catch (e) {
         console.warn('on-device recognition failed:', e.message);
@@ -309,7 +313,7 @@
           if (++failures >= MAX_FAILURES) { dropWorker(); show('broken', 'this device was too slow or failed'); }
           else restart();
         }
-        return { location: 'fallback' };
+        return fallback(e.message === 'timeout' ? 'timeout' : 'worker');
       }
     }
     function restart() {                 // a stuck or crashed worker: a fresh one, loaded from the cache
@@ -326,16 +330,16 @@
         pace();
         if (inCall) interrupt(); else wake();
       },
-      /* -> {location:'device', text, ms, audioS, rms} | {location:'fallback'|'server'|'stale'} */
+      /* -> {location:'device', text, ms, audioS, rms} | {location:'fallback', why, hidden} | {location:'server'|'stale'} */
       recognize: function (blob, isStale) {
         // after a failure on this device (broken, or the worker is restarting) the server is a fallback
-        if (phase !== 'ready') return Promise.resolve({ location: phase === 'broken' || failures ? 'fallback' : 'server' });
-        if (queued >= MAX_QUEUE) { last('fallback'); return Promise.resolve({ location: 'fallback' }); }
+        if (phase !== 'ready') return Promise.resolve(phase === 'broken' || failures ? notReady() : { location: 'server' });
+        if (queued >= MAX_QUEUE) { last('fallback'); return Promise.resolve(fallback('queue_full')); }
         queued++;
         var out = queue.then(function () { return job(blob, isStale); });
         queue = out.catch(function () {}).then(function () { queued--; });
         return out.then(function (r) { last(r.location); return r; },
-                        function () { last('fallback'); return { location: 'fallback' }; });
+                        function () { last('fallback'); return fallback('worker'); });
       }
     };
   }

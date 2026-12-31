@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -170,6 +171,7 @@ class FeatureOffTests(ServerCase):
             st, _, _ = self.req("POST", "/api/segment", b"audio", self.bearer({"X-Stt-Fallback": "1"}))
         self.assertEqual(st, 200)
         self.assertNotIn("stt=", out.getvalue())
+        self.assertNotIn("why=", out.getvalue())
 
 
 class FeatureOnTests(ServerCase):
@@ -256,6 +258,46 @@ class FeatureOnTests(ServerCase):
         self.assertEqual(self.send({"text": "a" * (vcs.MAX_TEXT_CHARS + 1)})[0], 413)
         self.assertEqual(self.send(None, raw=b" " * (vcs.MAX_TEXT_BODY + 1))[0], 413)
 
+    def segment_line(self, headers):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            st, _, _ = self.req("POST", "/api/segment", b"audio", self.bearer(headers))
+        self.assertEqual(st, 200)
+        lines = [line for line in err.getvalue().splitlines() if "segment idx=" in line]
+        self.assertEqual(len(lines), 1, err.getvalue())
+        return lines[0]
+
+    def test_the_reason_of_a_fallback_is_logged(self):
+        for why in sorted(vcs.STT_FALLBACK_REASONS):
+            for hidden in ("0", "1"):
+                self.app._segments.clear()
+                line = self.segment_line({"X-Stt-Fallback": "1", "X-Stt-Why": why, "X-Stt-Hidden": hidden})
+                self.assertTrue(line.endswith(f" stt=fallback why={why} hidden={hidden}"), line)
+
+    def test_only_fixed_words_of_the_reason_reach_the_log(self):
+        line = self.segment_line({"X-Stt-Fallback": "1", "X-Stt-Why": "SECRET words", "X-Stt-Hidden": "SECRET"})
+        self.assertTrue(line.endswith(" stt=fallback why=unknown hidden=-"), line)
+        self.assertNotIn("SECRET", line)
+        for why in ("x" * 4000, "Timeout", "timeout dropped=-", ""):
+            self.assertIn(" why=unknown ", self.segment_line({"X-Stt-Fallback": "1", "X-Stt-Why": why}))
+        # a page loaded before this change sends no reason
+        self.assertTrue(self.segment_line({"X-Stt-Fallback": "1"}).endswith(" why=unknown hidden=-"))
+
+    def test_no_reason_without_a_fallback(self):
+        line = self.segment_line({"X-Stt-Why": "timeout", "X-Stt-Hidden": "1"})
+        self.assertTrue(line.endswith(" stt=server"), line)
+
+    def test_every_code_the_page_sends_is_known_to_the_server(self):
+        client = (ROOT / "web" / "stt-client.js").read_text(encoding="utf-8")
+        app = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+        sent = set(re.findall(r"why: '(\w+)'", app))
+        for argument in re.findall(r"\bfallback\(([^()\n]+)\)", client):       # 'code' or test ? 'code' : 'code'
+            sent |= set(re.findall(r"(?:^|[?:]\s*)'(\w+)'", argument))
+        self.assertEqual(sent, set(vcs.STT_FALLBACK_REASONS))
+        self.assertNotIn("location: 'fallback' }", client)        # every fallback says why
+        for header in ("X-Stt-Fallback", "X-Stt-Why", "X-Stt-Hidden"):
+            self.assertIn(f"headers['{header}']", app)
+
     def test_auth_origin_and_the_shared_rate_limit(self):
         body = b'{"text":"hello there"}'
         self.assertEqual(self.req("POST", "/api/segment-text", body)[0], 401)
@@ -283,6 +325,15 @@ class FeatureOnTests(ServerCase):
         seg = [s["attributes"] for s in spans if s.get("name") == "ai_tutor.segment"]
         self.assertEqual([a["ai_tutor.location"] for a in seg], ["device", "fallback", "server"])
         self.assertEqual(seg[0]["ai_tutor.duration_s"], 1.5)
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class ClientFallbackTests(unittest.TestCase):
+    def test_every_fallback_says_why_and_whether_the_page_was_hidden(self):
+        r = subprocess.run([shutil.which("node"), str(ROOT / "tests" / "stt_fallback_test.js")], capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("stt fallback ok", r.stdout)
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")

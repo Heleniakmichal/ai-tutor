@@ -135,6 +135,9 @@ SEGMENTS_PER_MINUTE = 90                # a person cannot produce more than ~40 
 VISIBILITY_PER_MINUTE = 60              # per switch of a running call away / back, and every 15 s while hidden
 MAX_VISIBILITY_BODY = 1024
 MAX_SEGMENTS_INFLIGHT = 4               # queued + running segment STT jobs (one shared Whisper thread)
+# why the page sent a segment's audio although it can recognise speech itself (web/stt-client.js, app.js); log only
+STT_FALLBACK_REASONS = frozenset(("not_ready", "broken", "hidden_slow", "decode", "no_speech", "no_text", "timeout",
+                                  "worker", "queue_full", "text_rejected"))
 MAX_TEXT_CHARS = 4000                   # accumulated text of one turn
 MAX_TEXT_BODY = 32 * 1024               # JSON body of /api/text-turn (text + a few numbers)
 END_PHRASE_DEFAULT = config.END_PHRASE_DEFAULT
@@ -1526,7 +1529,8 @@ class Handler(BaseHTTPRequestHandler):
         {"text", "dropped", "stt_ms", "audio_s"}. Runs on the shared single STT thread while the learner keeps talking, does
         not touch the agent and does not take the turn lock. Same body formats as /api/turn (ffmpeg decodes anything).
         Header X-Seg-Voiced-Ms (how long the page's VAD heard voice in this segment) only feeds the hallucination guard.
-        Header X-Stt-Fallback: 1 (on-device recognition tried and gave up) only labels the log and telemetry."""
+        Header X-Stt-Fallback: 1 (on-device recognition tried and gave up) only labels the log and telemetry; with it,
+        X-Stt-Why (one of STT_FALLBACK_REASONS) and X-Stt-Hidden (the page was hidden then) go into the log line."""
         app = self.app
         if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
             return self._reject_and_close(411, "Content-Length required")
@@ -1568,7 +1572,8 @@ class Handler(BaseHTTPRequestHandler):
             stt_ms = round((time.time() - t0) * 1000)
             text = (st.get("text") or "").strip()
             reason = segment_junk_reason(text, voiced_ms, st.get("rms"), st.get("no_speech_prob"))
-            self._segment_reply(text, reason, stt_ms, st.get("seconds", 0), location if app.stt_assets else None)
+            self._segment_reply(text, reason, stt_ms, st.get("seconds", 0), location if app.stt_assets else None,
+                                self._fallback_why() if location == "fallback" else "")
         finally:
             app.segment_slots.release()
 
@@ -1578,11 +1583,19 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return None
 
-    def _segment_reply(self, text: str, reason: str | None, stt_ms: int, audio_s: float, location: str | None) -> None:
+    def _fallback_why(self) -> str:
+        """The page's reason for a fallback, for the log. The headers are untrusted: only fixed words get through."""
+        why = self.headers.get("X-Stt-Why")
+        hidden = self.headers.get("X-Stt-Hidden")
+        return " why={} hidden={}".format(why if why in STT_FALLBACK_REASONS else "unknown",
+                                          hidden if hidden in ("0", "1") else "-")
+
+    def _segment_reply(self, text: str, reason: str | None, stt_ms: int, audio_s: float, location: str | None,
+                       why: str = "") -> None:
         # numbers only: never the transcript
-        log("segment idx={} audio_s={} stt_ms={} chars={} dropped={}{}".format(
+        log("segment idx={} audio_s={} stt_ms={} chars={} dropped={}{}{}".format(
             (self.headers.get("X-Seg") or "-")[:6], round(audio_s, 1), stt_ms, len(text), reason or "-",
-            f" stt={location}" if location else ""))
+            f" stt={location}" if location else "", why))
         self._json(200, {"text": "" if reason else text, "dropped": reason or "", "stt_ms": stt_ms,
                          "audio_s": round(audio_s, 2)})
 
