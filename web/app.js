@@ -39,6 +39,7 @@
     state: 'idle', muted: false, ctx: null, stream: null, analyser: null, buf: null, bytes: null,
     vadTimer: null, lastTick: 0, lastFrame: 0, micSrc: null, micNode: null, clockTimer: null, callStart: 0,
     hidden: null,                            // during a call with the page hidden: what happened meanwhile (numbers)
+    warnBuf: null, warning: null, wakeAsked: false,     // the spoken "I can't hear you" (ready / playing)
     rec: null, recChunks: [], recStart: 0, recMime: Vad.pickRecorderMime(window.MediaRecorder), hearStart: 0,
     turnId: 0, abort: null, streamDone: true, pending: 0, playChain: Promise.resolve(), nextTime: 0,
     sources: new Set(), alBubble: null, wake: null, turnModel: '', turnEffort: '', restarting: false,
@@ -95,7 +96,7 @@
       node.port.onmessage = function (e) {
         if (st.ctx !== ctx) return;
         st.lastFrame = performance.now();
-        tick(e.data.rms, e.data.ms);
+        tick(e.data.rms, e.data.ms, true);
       };
       st.micNode = node;
     }).catch(function (e) { console.warn('no audio clock:', e.message); });
@@ -148,24 +149,61 @@
     try { ms.metadata = null; ms.playbackState = 'none'; } catch (e) { /* optional */ }
   }
 
-  // ---------------------------------------------------------------- what happened while hidden (one server log line)
+  // ---------------------------------------------------------------- what happened while hidden (server log lines)
+  // Numbers about what reached the page from the microphone, so that a real phone can tell where the signal gets lost.
+  // Counted twice: `win` since the last line (a line every BEAT_MS while hidden, also useful if the page dies), `total`
+  // since the page was hidden (the line on the way back or at hang-up).
+  var BEAT_MS = 15000;
+  var NEAR_ZERO_RMS = 0.001;        // -60 dBFS; a real microphone in a quiet room is usually above this
+  function emptyStats() {
+    return { ticks: 0, gap: 0, segs: 0, frames: 0, sum: 0, peak: 0, zero: 0, near: 0, voiced: 0, listen: 0, mutes: 0,
+             bytes: 0, ctx: '', mic: '' };
+  }
+  function hiddenEach(fn) { if (st.hidden) { fn(st.hidden.win); fn(st.hidden.total); } }
+  function hiddenAdd(key, n) { hiddenEach(function (s) { s[key] += n; }); }
   function micState() {
     var t = st.stream && st.stream.getAudioTracks()[0];
     return !t || t.readyState === 'ended' ? 'ended' : t.muted ? 'muted' : 'live';
   }
-  function noteStates() {           // remember trouble that may be over by the time the page is looked at again
-    if (!st.hidden) return;
-    if (st.ctx && st.ctx.state !== 'running') st.hidden.ctx = st.ctx.state;
-    if (micState() !== 'live') st.hidden.mic = micState();
+  function noteStates() {           // remember trouble that may be over by the time the next line is written
+    var ctx = st.ctx && st.ctx.state !== 'running' ? st.ctx.state : '', mic = micState() !== 'live' ? micState() : '';
+    hiddenEach(function (s) { s.ctx = ctx || s.ctx; s.mic = mic || s.mic; });
   }
-  function reportVisibility(hidden, ended) {
+  function noteMute() {             // the system took the microphone away from the track
+    noteStates();
+    hiddenEach(function (s) { s.mutes++; s.mic = 'muted'; });
+    if (st.hidden && !st.hidden.muteSent) { st.hidden.muteSent = true; reportVisibility('mute'); }   // once per window
+  }
+  /* one step of the loop while hidden; `heard`: rms is a measurement of the microphone, not a stand-in */
+  function countHidden(rms, gap, heard) {
+    hiddenEach(function (s) {
+      s.ticks++; s.gap = Math.max(s.gap, gap);
+      if (!heard) return;
+      s.frames++; s.sum += rms; s.peak = Math.max(s.peak, rms);
+      if (rms === 0) s.zero++;
+      if (rms < NEAR_ZERO_RMS) s.near++;            // exact zeros included
+    });
+    var now = performance.now();
+    if (now - st.hidden.beatAt < BEAT_MS) return;
+    reportVisibility('beat');
+    st.hidden.win = emptyStats(); st.hidden.beatAt = now; st.hidden.muteSent = false;
+    noteStates();
+  }
+  /* ev: 'hidden' | 'beat' | 'mute' | 'warn' (the window so far) | 'visible' | 'end' (hung up while hidden): the whole time */
+  function reportVisibility(ev) {
     var h = st.hidden, now = performance.now();
     if (!h) return;
+    var whole = ev === 'visible' || ev === 'end', s = whole ? h.total : h.win;
+    var track = st.stream && st.stream.getAudioTracks()[0];
+    var percent = function (n) { return s.frames ? Math.floor(100 * n / s.frames) : 0; };
     var body = {
-      hidden: hidden ? 1 : 0, ended: ended ? 1 : 0, hidden_s: Math.round((now - h.since) / 1000), ticks: h.ticks,
-      gap_ms: Math.round(h.ticks || !hidden ? Math.max(h.gap, now - st.lastTick) : 0), segs: h.segs,
-      ctx: h.ctx || (st.ctx ? st.ctx.state : 'closed'), mic: h.mic || micState(),
-      audio_clock: st.lastFrame && now - st.lastFrame < 2000 ? 1 : 0
+      ev: ev, hidden: ev === 'visible' ? 0 : 1, ended: ev === 'end' ? 1 : 0,
+      hidden_s: Math.round((now - h.since) / 1000), span_s: Math.round((now - (whole ? h.since : h.beatAt)) / 1000),
+      ticks: s.ticks, gap_ms: ev === 'hidden' ? 0 : Math.round(Math.max(s.gap, now - st.lastTick)), segs: s.segs,
+      ctx: s.ctx || (st.ctx ? st.ctx.state : 'closed'), mic: s.mic || micState(), muted: track && track.muted ? 1 : 0,
+      mutes: s.mutes, frames: s.frames, rms_max: +s.peak.toFixed(5), rms_mean: +(s.frames ? s.sum / s.frames : 0).toFixed(5),
+      zero_pct: percent(s.zero), near_pct: percent(s.near), listen_ms: Math.round(s.listen), voiced_ms: Math.round(s.voiced),
+      rec_bytes: s.bytes, audio_clock: st.lastFrame && now - st.lastFrame < 2000 ? 1 : 0
     };
     fetch('/api/call-visibility', { method: 'POST', credentials: 'same-origin', keepalive: true,
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(function () { /* a log line only */ });
@@ -392,6 +430,7 @@
     var moving = false;                             // set by the "Voice animation" switch
     var state = 'idle', raf = 0, last = 0, time = 2, level = 0, slow = 0, amp = REST.idle, alpha = ALPHA.idle;
     var w = 0, h = 0, maxScale = 2, scale = 1, amps = [];
+    var covered = false;                            // under the black screen: nothing is drawn at all
     var tick = 0, ticks = 0, period = 1000 / 60, gaps = [], seen = 0, late = 0;      // the display's frame rhythm
     var painter = glPainter(canvas, function () { draw(); });
     if (!painter) {
@@ -456,6 +495,7 @@
       draw();
     }
     function refresh() {                        // after a change of state / visibility / the animation switch
+      if (covered) { stop(); return; }
       if (!moving || document.hidden) {                 // nothing may move: one static picture
         stop(); level = slow = 0; amp = REST[state]; alpha = ALPHA[state]; draw(); return;
       }
@@ -474,7 +514,8 @@
     window.addEventListener('resize', resize);  // also covers a devicePixelRatio change
     document.addEventListener('visibilitychange', refresh);
     resize();
-    return { set: function (s) { state = s; refresh(); }, animate: function (on) { moving = on; refresh(); } };
+    return { set: function (s) { state = s; refresh(); }, animate: function (on) { moving = on; refresh(); },
+             cover: function (on) { covered = on; refresh(); } };
   }
   var ribbons = createRibbons($('wave'), $('grid'));
 
@@ -591,7 +632,7 @@
       notice('This browser cannot record audio (' + e.name + ').'); hangUp(); return;
     }
     var r = st.rec;
-    r.ondataavailable = function (e) { if (e.data && e.data.size) chunks.push(e.data); };
+    r.ondataavailable = function (e) { if (e.data && e.data.size) { chunks.push(e.data); hiddenAdd('bytes', e.data.size); } };
     r.start(250);
     st.recStart = performance.now();
   }
@@ -617,6 +658,163 @@
     });
   }
 
+  // ---------------------------------------------------------------- "Black screen": a locked, pure black cover
+  // Android browsers silence the microphone once the screen is off. So for the pocket or the table the screen stays on but
+  // shows pure black (an AMOLED panel then draws very little) and takes no input; the call goes on. Only holding the small
+  // circle in the middle opens it. It can never outlive the call (hangUp).
+  var HOLD_MS = 1500, HINT_MS = 2500;
+  var page = document.querySelector('main'), cover = $('blackout'), holdDot = $('blackHold'), blackBtn = $('blackBtn');
+  var themeMeta = document.querySelector('meta[name="theme-color"]'), themeColor = themeMeta && themeMeta.content;
+  var blk = { on: false, pointers: new Set(), holding: null, holdTimer: 0, hintTimer: 0, fullscreen: false,
+              swallowUntil: 0, leaving: false };
+
+  function keepAwake() {                // the screen wake lock of a call (the system drops it whenever the page is hidden)
+    if (!navigator.wakeLock || !st.stream || document.hidden || st.wakeAsked || (st.wake && !st.wake.released)) return;
+    st.wakeAsked = true;
+    navigator.wakeLock.request('screen').then(function (w) {
+      st.wakeAsked = false;
+      if (st.stream) st.wake = w; else w.release();
+    }, function () { st.wakeAsked = false; /* optional */ });
+  }
+  function enterFullscreen() {          // not everywhere (iPhone) and may be refused: the cover works without it
+    var root = document.documentElement;
+    if (document.fullscreenElement || !root.requestFullscreen) return;
+    try {
+      var p = root.requestFullscreen({ navigationUI: 'hide' });
+      if (p && p.then) p.then(function () { blk.fullscreen = true; if (!blk.on) leaveFullscreen(); }, function () {});
+    } catch (e) { /* refused */ }
+  }
+  function leaveFullscreen() {
+    if (blk.fullscreen && document.fullscreenElement) document.exitFullscreen().catch(function () {});
+    blk.fullscreen = false;
+  }
+  // Back button / gesture: two extra history entries are pushed by the tap that locks (entries made without a tap may be
+  // skipped by the browser), and going back from them is answered by going forward again. Unlocking takes both away.
+  function depth() { return (history.state && history.state.blackout) || 0; }
+  function unwind() { if (depth()) history.go(-depth()); }
+  window.addEventListener('popstate', function () { if (blk.on && depth() < 2) history.go(2 - depth()); });
+  window.addEventListener('pageshow', function () { if (!blk.on) unwind(); });        // reloaded while locked
+
+  function showHint() {
+    cover.classList.add('shown');
+    clearTimeout(blk.hintTimer);
+    blk.hintTimer = setTimeout(function () { if (blk.holding === null) cover.classList.remove('shown'); }, HINT_MS);
+  }
+  function lock() {
+    if (blk.on || !st.stream || !cover) return;
+    blk.on = true;
+    if (!depth()) { history.pushState({ blackout: 1 }, ''); history.pushState({ blackout: 2 }, ''); }
+    cover.hidden = false;
+    page.inert = true;                                      // nothing underneath can be focused or activated
+    cover.focus({ preventScroll: true });
+    document.documentElement.classList.add('covered');
+    if (themeMeta) themeMeta.content = '#000000';
+    ribbons.cover(true);
+    enterFullscreen(); keepAwake(); showHint();
+  }
+  function unlock() {
+    if (!blk.on) return;
+    blk.on = false;
+    endHold(); clearTimeout(blk.hintTimer); blk.pointers.clear();
+    cover.classList.remove('shown'); cover.hidden = true;
+    page.inert = false;
+    document.documentElement.classList.remove('covered');
+    if (themeMeta) themeMeta.content = themeColor;
+    ribbons.cover(false);
+    leaveFullscreen();
+    if (!blk.leaving) unwind();                             // (not while the page itself is being left)
+  }
+  function onDot(e, slack) {
+    var r = holdDot.getBoundingClientRect();
+    return Math.hypot(e.clientX - (r.left + r.width / 2), e.clientY - (r.top + r.height / 2)) <= (r.width / 2) * slack;
+  }
+  function endHold() {
+    clearTimeout(blk.holdTimer); blk.holding = null;
+    if (cover) cover.classList.remove('holding');
+  }
+  function startHold(e) {
+    blk.holding = e.pointerId;
+    cover.classList.add('holding');
+    blk.holdTimer = setTimeout(function () {
+      blk.swallowUntil = performance.now() + 600;           // the lifting finger must not press what appears under it
+      unlock();
+    }, HOLD_MS);
+  }
+  if (cover) {
+    cover.addEventListener('pointerdown', function (e) {
+      e.preventDefault();
+      if (e.isPrimary) blk.pointers.clear();                // the browser's word that no other finger is down
+      blk.pointers.add(e.pointerId);
+      showHint(); keepAwake();
+      // one finger only, on the circle: a second finger (a pocket) cancels
+      if (blk.pointers.size > 1) endHold();
+      else if (e.button === 0 && onDot(e, 1.15)) startHold(e);
+    });
+    cover.addEventListener('pointermove', function (e) { if (e.pointerId === blk.holding && !onDot(e, 1.35)) endHold(); });
+    ['pointerup', 'pointercancel'].forEach(function (type) {
+      cover.addEventListener(type, function (e) {
+        blk.pointers.delete(e.pointerId);
+        if (e.pointerId === blk.holding) endHold();
+        // the back gesture or Esc can end fullscreen (the cover stays): a touch brings it back
+        if (type === 'pointerup' && blk.on) enterFullscreen();
+      });
+    });
+    ['touchstart', 'touchmove', 'touchend', 'wheel', 'contextmenu', 'dblclick'].forEach(function (type) {
+      cover.addEventListener(type, function (e) { e.preventDefault(); e.stopPropagation(); }, { passive: false });
+    });
+    ['keydown', 'keypress', 'keyup', 'gesturestart', 'gesturechange'].forEach(function (type) {
+      window.addEventListener(type, function (e) { if (blk.on) { e.preventDefault(); e.stopImmediatePropagation(); } }, true);
+    });
+    window.addEventListener('click', function (e) {
+      if (blk.on || performance.now() < blk.swallowUntil) { e.preventDefault(); e.stopImmediatePropagation(); }
+    }, true);
+    if (blackBtn) blackBtn.onclick = lock;
+  }
+
+  // ---------------------------------------------------------------- the system silenced the microphone: say so
+  // With the screen off the user sees nothing, so the page says it: a ready-made recording (web/mic-warning.mp3, the
+  // project's own TTS, Supertonic F1), loaded at the start of the call and played once per time the page is hidden.
+  var WARNING_URL = '/mic-warning.mp3';
+  var MIC_DEAD_MS = 5000;           // this much digital silence (all zeros, or the track muted) while listening
+  function loadWarning(ctx) {
+    st.warnBuf = null;
+    fetch(WARNING_URL, { credentials: 'same-origin' })
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.arrayBuffer(); })
+      .then(function (bytes) { if (st.ctx !== ctx) return; return decode(bytes).then(function (buf) { if (st.ctx === ctx) st.warnBuf = buf; }); })
+      .catch(function (e) { console.warn('no spoken warning:', e.message); });
+  }
+  function watchMic(rms, dt, heard) {
+    var track = st.stream.getAudioTracks()[0];
+    var dead = (!!track && track.muted) || (heard && rms === 0);        // room noise is never exactly zero
+    var listening = (st.state === 'listening' || st.state === 'hearing') && !st.warning && !!st.warnBuf;
+    if (st.hidden.deadMic.push(dead, listening, dt)) { playWarning(); reportVisibility('warn'); }
+  }
+  // While it plays, the loop neither listens nor records: the warning is never taken for the user's speech.
+  function playWarning() {
+    var src = st.ctx.createBufferSource(), done = false;
+    function over() {
+      if (done) return;
+      done = true;
+      after(AFTER_PLAYBACK_MS, function () {
+        if (st.warning !== src) return;
+        st.warning = null;
+        if (st.stream && (st.state === 'listening' || st.state === 'hearing')) { vadListen.reset(); startRecorder(); }
+      });
+    }
+    st.warning = src;
+    discardRecorder(); vadListen.reset(); setState('listening');
+    src.buffer = st.warnBuf;
+    src.connect(st.outAnalyser || st.ctx.destination);
+    src.onended = over;
+    after(st.warnBuf.duration * 1000 + 1000, over);        // should 'ended' never come
+    resumeAudio();
+    src.start();
+  }
+  function stopWarning() {
+    var src = st.warning; st.warning = null;
+    if (src) { src.onended = null; try { src.stop(); } catch (e) { /* done */ } }
+  }
+
   // ---------------------------------------------------------------- listening loop
   function readRms() {
     var an = st.analyser, sum = 0, i, n;
@@ -635,17 +833,20 @@
     if (now - st.lastFrame < 200 || now - st.lastTick < TICK_MS - 5) return;    // worker and page timer both call this
     var running = st.ctx.state === 'running';
     if (!running) resumeAudio();
-    tick(running ? readRms() : 0, Math.min(200, now - st.lastTick));
+    tick(running ? readRms() : 0, Math.min(200, now - st.lastTick), running);
   }
-  function tick(rms, dt) {          // one step of the listening loop: `rms` of the last `dt` ms of the microphone
+  function tick(rms, dt, heard) {   // one step of the listening loop: `rms` of the last `dt` ms of the microphone
     var now = performance.now(), ev;
-    if (st.hidden) { st.hidden.ticks++; st.hidden.gap = Math.max(st.hidden.gap, now - st.lastTick); }
+    if (st.hidden) countHidden(rms, now - st.lastTick, heard && !st.muted);
     st.lastTick = now;
     if (st.muted || !st.stream) return;
+    if (st.hidden) watchMic(rms, dt, heard);
+    if (st.warning) return;         // the warning is playing: what the microphone picks up now is not the user
     if (st.state === 'listening' || st.state === 'hearing') {
+      hiddenAdd('listen', dt);
       ev = vadListen.push(rms, dt);
       if (vadListen.inSpeech && rms > vadListen.thresholds().stop) {   // voiced frame: feeds the silence timeout + segment stats
-        st.acc.noteVoice(now); st.segVoiced += dt;
+        st.acc.noteVoice(now); st.segVoiced += dt; hiddenAdd('voiced', dt);
       }
       if (ev === 'speech_start') { st.hearStart = now; st.segVoiced = 0; setState('hearing'); }
       else if (ev === 'speech_end') {          // pause: closes a SEGMENT, never the turn
@@ -743,7 +944,7 @@
     if (gen !== st.accGen || id0 !== st.turnId || !st.stream) return;
     if (!blob || blob.size < 1500) { evaluate(); return; }
     var idx = st.acc.addSegment(performance.now());
-    if (st.hidden) st.hidden.segs++;
+    hiddenAdd('segs', 1);
     if (stt) recognizeSegment(blob, idx, voiced, gen); else postSegment(blob, idx, voiced, gen);
     renderAcc();
   }
@@ -946,18 +1147,28 @@
     st.vadTimer = setInterval(poll, TICK_MS);
     startAudioClock(st.ctx, src);
     st.ctx.onstatechange = function () { noteStates(); resumeAudio(); };
-    st.stream.getAudioTracks().forEach(function (t) { t.onmute = t.onended = noteStates; });
+    st.stream.getAudioTracks().forEach(function (t) {
+      t.onmute = noteMute;
+      t.onended = function () {                            // the microphone is gone: never leave that behind a black screen
+        noteStates();
+        if (blk.on) { unlock(); notice('The microphone stopped. Hang up and call again.'); }
+      };
+    });
+    loadWarning(st.ctx);
+    if (blackBtn) blackBtn.hidden = false;
     el.call.textContent = 'Hang up'; el.call.classList.add('active');
     el.mute.disabled = false; el.mute.textContent = 'Mute'; el.mute.classList.remove('on');
     el.news.disabled = false; el.news.title = '';
     addMsg('sys', 'Connected. Just start talking. Model: ' + MODELS[el.model.value] + effortTag(el.effort.value) + ' · mode: ' + el.mode.value);
-    try { if (navigator.wakeLock) st.wake = await navigator.wakeLock.request('screen'); } catch (e) { /* optional */ }
+    keepAwake();
     resumeListening();
   }
   function hangUp() {
     st.turnId++;
     accDiscard();                                   // forget accumulated text, cancel segment uploads in flight
-    reportVisibility(true, true); st.hidden = null;   // only when hung up while hidden (notification, lost session)
+    reportVisibility('end'); st.hidden = null;      // only when hung up while hidden (notification, lost session)
+    unlock(); stopWarning(); st.warnBuf = null;     // the black screen never outlives the call
+    if (blackBtn) blackBtn.hidden = true;
     if (st.abort) { try { st.abort.abort(); } catch (e) { /* ignore */ } st.abort = null; }
     stopPlayback(); discardRecorder();
     if (st.outAnalyser) { st.outAnalyser.disconnect(); st.outAnalyser = null; }
@@ -1041,21 +1252,25 @@
   };
   document.addEventListener('visibilitychange', function () {
     if (st.stream && document.visibilityState === 'hidden') {
-      st.hidden = { since: performance.now(), ticks: 0, gap: 0, segs: 0, ctx: '', mic: '' };
-      noteStates(); reportVisibility(true); resumeAudio();
+      var since = performance.now();
+      st.hidden = { since: since, beatAt: since, muteSent: false, win: emptyStats(), total: emptyStats(),
+                    deadMic: Vad.createDeadMicWatch(MIC_DEAD_MS) };
+      noteStates(); reportVisibility('hidden'); resumeAudio();
+      endHold();                                    // a half-done hold never completes with the screen off
     }
     if (document.visibilityState !== 'visible' || !st.ctx) return;
-    noteStates(); reportVisibility(false); st.hidden = null;
+    noteStates(); reportVisibility('visible'); st.hidden = null;
     resumeAudio();
     if (keeper && keeper.paused) playKeeper();      // another player took over for a while
     if (st.stream && st.stream.getAudioTracks().every(function (t) { return t.readyState === 'ended'; })) {
       notice('The microphone stopped while the page was in the background. Hang up and call again.');
     }
-    // the system releases the lock whenever the page is hidden, so take it again
-    if ((!st.wake || st.wake.released) && st.stream && navigator.wakeLock) {
-      navigator.wakeLock.request('screen').then(function (w) { st.wake = w; }, function () { /* optional */ });
-    }
+    keepAwake();    // the system releases the lock whenever the page is hidden, so take it again
   });
-  window.addEventListener('pagehide', function () { if (st.state !== 'idle') hangUp(); });
+  window.addEventListener('pagehide', function () {
+    blk.leaving = true;                             // unlocking here must not move through the history
+    if (st.state !== 'idle') hangUp();
+    blk.leaving = false;
+  });
   setState('idle');
 })();

@@ -150,7 +150,7 @@ class AuthTests(ServerCase):
         self.assertIn("frame-ancestors 'none'", r.getheader("Content-Security-Policy"))
 
     def test_static_files_served_when_authed(self):
-        for p in ("/", "/app.js", "/vad.js", "/turn.js", "/call-clock.js", "/style.css", "/icon-192.png", "/icon-512.png", "/manifest.webmanifest"):
+        for p in ("/", "/app.js", "/vad.js", "/turn.js", "/call-clock.js", "/mic-warning.mp3", "/style.css", "/icon-192.png", "/icon-512.png", "/manifest.webmanifest"):
             with self.subTest(p=p):
                 st, _, data = self.req("GET", p, headers=self.bearer())
                 self.assertEqual(st, 200)
@@ -1635,8 +1635,9 @@ class TextTurnTests(ServerCase):
 class CallVisibilityTests(ServerCase):
     """POST /api/call-visibility: one log line about a running call while the page was hidden."""
 
-    REPORT = {"hidden": 0, "ended": 0, "hidden_s": 50, "ticks": 1564, "gap_ms": 34, "segs": 5,
-              "ctx": "running", "mic": "live", "audio_clock": 1}
+    REPORT = {"ev": "beat", "hidden": 1, "ended": 0, "hidden_s": 45, "span_s": 15, "ticks": 469, "gap_ms": 34, "segs": 0,
+              "ctx": "running", "mic": "live", "muted": 1, "mutes": 2, "frames": 469, "rms_max": 0.04123, "rms_mean": 0,
+              "zero_pct": 98, "near_pct": 99, "listen_ms": 15000, "voiced_ms": 90, "rec_bytes": 7421, "audio_clock": 1}
 
     def setUp(self):
         super().setUp()
@@ -1658,8 +1659,23 @@ class CallVisibilityTests(ServerCase):
         status, lines = self.post(json.dumps(self.REPORT))
         self.assertEqual(status, 200)
         self.assertEqual(len(lines), 1)
-        self.assertTrue(lines[0].endswith("call visibility hidden=0 hidden_s=50 ticks=1564 gap_ms=34 segs=5 ctx=running "
-                                          "mic=live audio_clock=1 ended=0"), lines[0])
+        self.assertTrue(lines[0].endswith(
+            "call visibility ev=beat hidden=1 hidden_s=45 span_s=15 ticks=469 gap_ms=34 segs=0 ctx=running mic=live muted=1 "
+            "mutes=2 frames=469 rms_max=0.04123 rms_mean=0.00000 zero_pct=98 near_pct=99 listen_ms=15000 voiced_ms=90 "
+            "rec_bytes=7421 audio_clock=1 ended=0"), lines[0])
+
+    def test_the_longest_report_fits_and_levels_are_clamped(self):
+        big = {k: (10 ** 7 if isinstance(v, int) else v) for k, v in self.REPORT.items()}
+        big.update(ev="visible", ctx="interrupted", mic="muted", rms_max=7, rms_mean=0.12345)
+        self.assertLess(len(json.dumps(big)), 512)      # also fits a server that still has the smaller limit
+        status, lines = self.post(json.dumps(big))
+        self.assertEqual(status, 200)
+        self.assertIn("rms_max=1.00000 rms_mean=0.12345 ", lines[0])
+
+    def test_the_spoken_warning_is_logged(self):
+        status, lines = self.post(json.dumps(dict(self.REPORT, ev="warn")))
+        self.assertEqual(status, 200)
+        self.assertIn("call visibility ev=warn hidden=1 ", lines[0])
 
     def test_only_numbers_and_listed_words_reach_the_log(self):
         bad = dict(self.REPORT, ctx="running\nturn model=forged", mic=["x"], ticks=-5, gap_ms=10 ** 30, note="secret words")
@@ -1672,7 +1688,8 @@ class CallVisibilityTests(ServerCase):
         self.assertNotIn("secret", lines[0])
 
     def test_refuses_junk_big_bodies_and_floods(self):
-        for body in ("not json", "[1]", json.dumps(dict(self.REPORT, ticks="many")), '{"ticks": Infinity}'):
+        for body in ("not json", "[1]", json.dumps(dict(self.REPORT, ticks="many")), '{"ticks": Infinity}',
+                     '{"rms_max": NaN}', '{"rms_mean": "0.5"}'):
             with self.subTest(body=body):
                 self.assertEqual(self.post(body), (400, []))
         self.assertEqual(self.post("x" * (vcs.MAX_VISIBILITY_BODY + 1))[0], 413)
@@ -1728,6 +1745,52 @@ setTimeout(() => {
         self.assertIn("new Worker(CLOCK_URL)", js)
         self.assertNotRegex(js, r"setInterval\(tick")
         self.assertIn("/api/call-visibility", js)
+
+
+class BlackScreenAndWarningTests(unittest.TestCase):
+    """The locked black screen and the spoken "I can't hear you" (their behaviour in a browser is not covered here)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        cls.js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+
+    def test_button_only_during_a_call_and_cover_outside_the_page(self):
+        self.assertRegex(self.html, r'<button id="blackBtn" class="btn black" hidden[^>]*>Black screen</button>')
+        self.assertGreater(self.html.index('id="blackout"'), self.html.index("</main>"))   # main is made inert
+        self.assertRegex(self.html, r'id="blackout"[^>]*hidden>')
+
+    def test_the_cover_never_outlives_the_call(self):
+        hang_up = self.js[self.js.index("  function hangUp() {"):self.js.index("  function toggleMute() {")]
+        self.assertIn("unlock(); stopWarning();", hang_up)
+        self.assertIn("blackBtn.hidden = true", hang_up)
+
+    def test_warning_file_is_an_mp3(self):
+        data = (ROOT / "web" / "mic-warning.mp3").read_bytes()
+        self.assertTrue(data[:3] == b"ID3" or data[:2] in (b"\xff\xfb", b"\xff\xf3"), data[:4])
+        self.assertLess(len(data), 100_000)
+
+    def test_dead_microphone_rule(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        js = """
+const assert = require('assert'); const Vad = require(process.argv[1]);
+const run = (w, dead, listening, ms) => { let n = 0; for (let t = 0; t < ms; t += 32) n += w.push(dead, listening, 32); return n; };
+let w = Vad.createDeadMicWatch(5000);
+assert.strictEqual(run(w, true, true, 4900), 0);
+assert.strictEqual(run(w, true, true, 200), 1);              // after 5 s of nothing
+assert.strictEqual(run(w, true, true, 60000), 0);            // once only
+w = Vad.createDeadMicWatch(5000);
+for (let i = 0; i < 10; i++) { assert.strictEqual(run(w, true, true, 4900), 0); assert.strictEqual(w.push(false, true, 32), false); }  // a sample of signal restarts
+assert.strictEqual(run(w, false, true, 60000), 0);           // a quiet room is not digital silence
+assert.strictEqual(run(w, true, false, 60000), 0);           // the tutor is thinking or speaking
+assert.strictEqual(run(w, true, true, 4000), 0);
+w.push(true, false, 32);
+assert.strictEqual(run(w, true, true, 4000), 0);             // interrupted: counted from zero again
+"""
+        r = subprocess.run([node, "-e", js, str(ROOT / "web" / "vad.js")], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 class EndPhraseFrontendTests(unittest.TestCase):

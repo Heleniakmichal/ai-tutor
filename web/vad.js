@@ -54,6 +54,20 @@
     };
   }
 
+  /* Has the system silenced the microphone (not: is the room quiet)? push(dead, listening, dtMs) -> true ONCE, after `ms`
+   * of unbroken digital silence while the page is supposed to be listening. A new watch = a new chance. */
+  function createDeadMicWatch(ms) {
+    var run = 0, fired = false;
+    return {
+      push: function (dead, listening, dt) {
+        run = dead && listening ? run + dt : 0;
+        if (fired || run < ms) return false;
+        fired = true;
+        return true;
+      }
+    };
+  }
+
   /* Incremental NDJSON parser: feed(textChunk) -> array of parsed objects. */
   function createLineParser() {
     var buf = '';
@@ -86,5 +100,6 @@
     return '';
   }
 
-  return { createVad: createVad, createLineParser: createLineParser, pickRecorderMime: pickRecorderMime };
+  return { createVad: createVad, createDeadMicWatch: createDeadMicWatch, createLineParser: createLineParser,
+           pickRecorderMime: pickRecorderMime };
 });

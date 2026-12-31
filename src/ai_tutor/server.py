@@ -115,8 +115,8 @@ stt.MAX_INPUT_SECONDS = MAX_UTTERANCE_SECONDS  # enforced inside stt.transcribe
 # the end phrase (POST /api/text-turn), after a silence timeout, or via the Send button.
 MAX_SEGMENT_BYTES = 2 * 1024 * 1024     # one segment (the page cuts at 30 s; ~60 s of opus/aac is well below this)
 SEGMENTS_PER_MINUTE = 90                # a person cannot produce more than ~40 real segments a minute
-VISIBILITY_PER_MINUTE = 60              # one report per switch away from / back to a running call
-MAX_VISIBILITY_BODY = 512
+VISIBILITY_PER_MINUTE = 60              # per switch of a running call away / back, and every 15 s while hidden
+MAX_VISIBILITY_BODY = 1024
 MAX_SEGMENTS_INFLIGHT = 4               # queued + running segment STT jobs (one shared Whisper thread)
 MAX_TEXT_CHARS = 4000                   # accumulated text of one turn
 MAX_TEXT_BODY = 32 * 1024               # JSON body of /api/text-turn (text + a few numbers)
@@ -199,17 +199,25 @@ def clean_text(raw: str) -> str:
 
 
 def visibility_line(body: bytes) -> str:
-    """The log line for one /api/call-visibility report. Only clamped integers and listed words get into it."""
+    """The log line for one /api/call-visibility report. Only clamped numbers and listed words get into it."""
     try:
         d = json.loads(body)
         nums = {k: max(0, min(10 ** 7, int(d.get(k) or 0)))
-                for k in ("hidden", "ended", "hidden_s", "ticks", "gap_ms", "segs", "audio_clock")}
+                for k in ("hidden", "ended", "hidden_s", "span_s", "ticks", "gap_ms", "segs", "muted", "mutes", "frames",
+                          "zero_pct", "near_pct", "listen_ms", "voiced_ms", "rec_bytes", "audio_clock")}
+        # loudness of the microphone, 0..1; an older page sends none
+        levels = {k: _clamp_float(d.get(k, 0), 0.0, 1.0) for k in ("rms_max", "rms_mean")}
+        if None in levels.values():
+            raise ValueError
     except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
         raise TextTurnError(400, "not a visibility report") from None
-    words = {"ctx": ("running", "suspended", "interrupted", "closed"), "mic": ("live", "muted", "ended")}
+    words = {"ev": ("hidden", "beat", "mute", "warn", "visible", "end"),
+             "ctx": ("running", "suspended", "interrupted", "closed"), "mic": ("live", "muted", "ended")}
     states = {k: d.get(k) if d.get(k) in allowed else "?" for k, allowed in words.items()}
-    return ("call visibility hidden={hidden} hidden_s={hidden_s} ticks={ticks} gap_ms={gap_ms} segs={segs} "
-            "ctx={ctx} mic={mic} audio_clock={audio_clock} ended={ended}").format(**nums, **states)
+    return ("call visibility ev={ev} hidden={hidden} hidden_s={hidden_s} span_s={span_s} ticks={ticks} gap_ms={gap_ms} "
+            "segs={segs} ctx={ctx} mic={mic} muted={muted} mutes={mutes} frames={frames} rms_max={rms_max:.5f} "
+            "rms_mean={rms_mean:.5f} zero_pct={zero_pct} near_pct={near_pct} listen_ms={listen_ms} voiced_ms={voiced_ms} "
+            "rec_bytes={rec_bytes} audio_clock={audio_clock} ended={ended}").format(**nums, **levels, **states)
 
 
 def parse_segment_text(body: bytes) -> tuple[str, dict]:
@@ -647,6 +655,7 @@ CONTENT_TYPES = {
     ".png": "image/png",
     ".woff2": "font/woff2",
     ".svg": "image/svg+xml",
+    ".mp3": "audio/mpeg",
 }
 STATIC_ROUTES = {
     "/": "index.html",
@@ -655,6 +664,7 @@ STATIC_ROUTES = {
     "/vad.js": "vad.js",
     "/turn.js": "turn.js",
     "/call-clock.js": "call-clock.js",
+    "/mic-warning.mp3": "mic-warning.mp3",     # spoken by the page when the system silences the microphone
     "/sw.js": "sw.js",
     "/style.css": "style.css",
     "/icon-192.png": "icon-192.png",

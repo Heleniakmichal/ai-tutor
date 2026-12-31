@@ -72,8 +72,10 @@ the 43-character token. The token link keeps working; both give the same cookie.
 
 * The page's CSP allows `media-src blob:` for one thing: the silent audio the page builds itself, which gives a call its
   Android notification.
-* `POST /api/call-visibility` (same sign-in and same-origin rules, 512 bytes, 60/min) writes one log line when a running
-  call is hidden or shown again. Only clamped integers and state words from a fixed list reach the log.
+* `POST /api/call-visibility` (same sign-in and same-origin rules, 1 KB, 60/min) writes one log line when a running call
+  is hidden or shown again, every 15 s in between, when the system mutes the microphone and when the page plays its
+  "I can't hear you" warning: loudness levels, counts and
+  sizes, never audio or words. Only clamped numbers and state words from a fixed list reach the log.
 
 ## Resource limits
 

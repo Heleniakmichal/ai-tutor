@@ -62,7 +62,7 @@ More: [architecture](docs/architecture.md) · [security model](docs/security.md)
 - [ ] **Microphone permission** for Chrome (allow when asked; or Settings -> Apps -> Chrome -> Permissions)
 - [ ] Battery: Settings -> Apps -> Manage apps -> **Chrome** and **Tailscale** -> Battery saver -> **No restrictions** (and allow Autostart for Tailscale)
 - [ ] Optional: Chrome menu -> **Add to Home screen**
-- [ ] A call is built to go on with the [screen off or another app in front](#screen-off-or-another-app-during-a-call), but Android does not promise that to a web page: if yours stops, keep the screen on
+- [ ] Android browsers usually silence the microphone once the screen is off: for the pocket or the table use the [**Black screen**](#screen-off-or-another-app-during-a-call) button instead of the power button
 
 ### Optional
 
@@ -190,19 +190,35 @@ shows what it heard). Tips: [troubleshooting](docs/troubleshooting.md#my-end-phr
 
 ### Screen off or another app during a call
 
-The page keeps the screen on by itself during a call. You can still press the power button or switch apps:
+Android browsers silence a web page's microphone once the screen is off (an experimental browser flag can change that).
+The page keeps the screen on by itself during a call, so instead of the power button use:
+
+* **Black screen** (a button shown during a call): the page turns pure black (an AMOLED panel then draws little), goes
+  fullscreen where the browser allows it and ignores all touches, keys and the back button. The call goes on. To unlock,
+  press and hold the small circle in the middle for 1.5 s (touch the screen to see it). The end of the call removes the
+  cover by itself. It locks the page, not the phone: Home, the notification shade and the power button still work.
+
+If you press the power button or switch apps anyway:
 
 * The listening loop runs from the audio thread, not from page timers (which a hidden page gets about once a second), so
   pauses, the end phrase, the silence timeout and the spoken replies are meant to work as with the screen on.
 * On Android the call also shows as a media notification. **Pause there hangs up**, and so does the play/pause button of a
   headset.
-* **No guarantee.** Android, the battery saver (MIUI is strict) or the browser can still stop the page or mute the
-  microphone. This was tested in headless Chromium with a hidden tab, **not on a phone with the screen off**.
-* To see what your phone does, the server logs one line when a running call is hidden and one when you come back:
-  `journalctl --user -u ai-tutor | grep 'call visibility'`. On the way back: `hidden_s` = seconds away, `ticks` = steps of
-  the listening loop meanwhile (about 30 per second is healthy), `gap_ms` = longest stall, `segs` = parts of speech sent,
-  `ctx` / `mic` = the worst state of the audio engine / microphone, `audio_clock=1` = the loop ran from the audio thread,
-  `ended=1` = the call was hung up while hidden. No line on the way back means the page did not live to send it.
+* **No guarantee.** Android, the battery saver (MIUI is strict) or the browser can still stop the page or silence the
+  microphone. When the page is hidden and the microphone gives nothing but digital silence (or is muted by the system) for
+  5 s while the page is listening, it says so aloud, once each time the page is hidden: "I can't hear you with the screen
+  off. Please unlock your phone." (`web/mic-warning.mp3`, made with the project's own TTS).
+* To see what your phone does, the server logs lines about a hidden call:
+  `journalctl --user -u ai-tutor | grep 'call visibility'`. One when it is hidden (`ev=hidden`), one every 15 s (`ev=beat`,
+  about those 15 s), one if the system mutes the microphone (`ev=mute`), one when the spoken warning is played (`ev=warn`), and one on the way back or at hang-up
+  (`ev=visible` / `ev=end`, about the whole time). Numbers only, never words or audio:
+  * `rms_max`, `rms_mean`: how loud the microphone was (the page notices speech above about 0.02); `zero_pct`: share of
+    steps with pure digital silence; `near_pct`: share below 0.001, zeros included.
+  * `muted` / `mutes`: the system's mute on the microphone now / times it was switched on; `mic`, `ctx`: the worst state of
+    the microphone / audio engine.
+  * `voiced_ms` out of `listen_ms`: speech found while the page was listening; `segs`: parts of speech sent; `rec_bytes`:
+    size of what the recorder produced.
+  * `ticks` (about 30 per second is healthy), `gap_ms` (longest stall), `audio_clock=1` (the loop ran from the audio thread).
 
 ### Always-on notes
 
@@ -450,7 +466,7 @@ Run `.venv/bin/python -m ai_tutor --check` first. Full table: [docs/troubleshoot
 * **Slow first turn** -> models load on first use (the server pre-loads them at start); later turns need ~5 s to the first audio.
 * **My end phrase is not recognised** -> look at the dashed bubble: it shows what Whisper heard. `small.en` may mishear a short phrase with your accent; choose a longer, clearer phrase (`AI_TUTOR_END_PHRASE=I have finished my turn now`), tap **Send**, or wait for the 10 s timeout. Details: [troubleshooting](docs/troubleshooting.md#my-end-phrase-is-not-recognised).
 * **Words not recognised** -> the speech model is English-only (`small.en`); **Polish words are recognised poorly** (they come out as English-sounding guesses).
-* **Call stops when the screen locks** -> set the browser's and Tailscale's battery to "No restrictions"; if it still stops, keep the screen on. The `call visibility` log lines show what happened ([Screen off](#screen-off-or-another-app-during-a-call)).
+* **Call stops when the screen locks** -> use the **Black screen** button instead of the power button; also set the browser's and Tailscale's battery to "No restrictions". The `call visibility` log lines show what happened ([Screen off](#screen-off-or-another-app-during-a-call)).
 * **Hangs on "Thinking..." / 502 / nothing answers** -> see [Operations](#operations-start-restart-stop) (Restart button, `systemctl --user restart ai-tutor`).
 
 ## 5. Security notes (short)
@@ -491,7 +507,7 @@ checksum downloader, and the end-phrase endpoints (`/api/segment`, `/api/text-tu
 * **The end phrase depends on Whisper hearing it.** Tested with synthetic speech in headless Chromium, not with a real accent or microphone. If it is often missed, use a longer phrase, **Send**, or the 10 s timeout (see "How to end your turn").
 * **Not tested on a real phone by me.** What was exercised: headless Chromium with a fake microphone (login by fragment, call, VAD,
   upload, streaming, playback, mute, hang-up) and the server/agent end to end. The real Redmi/Xiaomi battery-menu wording, Mi Browser, MIUI/HyperOS background
-  limits, a call with the screen off, Bluetooth headsets and real-room echo are **unverified**.
+  limits, the Black screen and the spoken warning, Bluetooth headsets and real-room echo are **unverified**.
 * **iOS / Safari is untested.** The code accepts MP4/AAC and has iOS workarounds (audio unlock, separate cookie jar for home-screen apps -> paste the link
   into the login box), but it was never run on an iPhone.
 * **Barge-in ("Let me interrupt the tutor") is untested on real hardware** and without headphones the tutor can hear itself; the first ~0.3 s of the interrupting speech is lost.
