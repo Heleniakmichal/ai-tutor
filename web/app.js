@@ -30,7 +30,7 @@
   var el = {
     orb: $('orb'), opts: $('opts'), stateText: $('stateText'), log: $('log'), notice: $('notice'), timer: $('timer'),
     call: $('callBtn'), mute: $('muteBtn'), mode: $('mode'), model: $('model'), effort: $('effort'), restart: $('restartBtn'), voice: $('voice'), barge: $('barge'), reset: $('resetBtn'), news: $('newsBtn'),
-    accBar: $('accBar'), accHint: $('accHint'), send: $('sendBtn'), clear: $('clearBtn'), phrase: $('phrase'), anim: $('anim'), animNote: $('animNote'),
+    accBar: $('accBar'), accHint: $('accHint'), send: $('sendBtn'), clear: $('clearBtn'), phrase: $('phrase'), anim: $('anim'),
     logout: $('logoutBtn')
   };
 
@@ -520,18 +520,15 @@
   }
   var ribbons = createRibbons($('wave'), $('grid'));
 
-  // "Voice animation": follows the system's "reduce motion" setting until the user decides for this browser
-  var reducedMotion = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : { matches: false };
+  // "Voice animation": on unless the user switches it off in this browser (also when the system asks for reduced motion)
   var animChoice = loadStr('anim', '');             // '' = not chosen, '1' = on, '0' = off
   function applyAnimation() {
-    var on = animChoice ? animChoice === '1' : !reducedMotion.matches;
+    var on = animChoice !== '0';
     el.anim.checked = on;
-    el.animNote.hidden = !!animChoice || !reducedMotion.matches;
     el.orb.dataset.motion = on ? 'on' : 'off';
     ribbons.animate(on);
   }
   el.anim.onchange = function () { animChoice = el.anim.checked ? '1' : '0'; saveStr('anim', animChoice); applyAnimation(); };
-  if (reducedMotion.addEventListener) reducedMotion.addEventListener('change', applyAnimation);
   applyAnimation();
 
   // ---------------------------------------------------------------- layout
