@@ -1346,7 +1346,7 @@ class Handler(BaseHTTPRequestHandler):
             f = STATIC_DIR / name
             if f.is_file():
                 uri = "data:image/png;base64," + base64.b64encode(f.read_bytes()).decode()
-                icons.append({"src": uri, "sizes": size, "type": "image/png", "purpose": "any"})
+                icons.append({"src": uri, "sizes": size, "type": "image/png", "purpose": "any maskable"})
         manifest = {
             "name": f"{TUTOR_NAME} - AI tutor", "short_name": TUTOR_NAME[:12], "start_url": "/", "scope": "/",
             "display": "standalone", "background_color": "#090b10", "theme_color": "#090b10",
