@@ -77,7 +77,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import agent as agentmod
-from . import auth, config, device_stt, prompts, speech_text, stt, telemetry, tts
+from . import agent_policy, auth, config, device_stt, prompts, speech_text, stt, telemetry, tts
 from .agent import (AgentError, DEFAULT_EFFORT, DEFAULT_MODEL, EFFORTS, MODEL_LABELS, MODELS, SessionStore,  # noqa: F401
                     log, parse_effort, parse_model, resolve_effort, run_agent_stream, voice_agent_problem)
 from .prompts import MODES, DEFAULT_MODE, build_prompt, normalize_mode  # noqa: F401
@@ -413,7 +413,7 @@ class App:
 
     def __init__(self, token: str, state_dir: Path, stt=stt_file, tts=tts_wav, agent=None, token_path: Path | None = None,
                  password_path: Path | None = None, epoch_path: Path | None = None,
-                 stt_assets: device_stt.Assets | None = None):
+                 stt_assets: device_stt.Assets | None = None, session_alive=None):
         self.token = token
         self.stt_assets = stt_assets          # not None = the page may recognise speech on the device (docs/adr/0001)
         self.token_path = token_path          # when given, a rotated token file is picked up without a restart
@@ -432,6 +432,8 @@ class App:
         self._reload_auth_files(initial=True)
         self.state_dir = state_dir
         self.sessions = SessionStore(state_dir / "voice-call-session.json")
+        # (with an injected agent there is no OpenCode to ask)
+        self.session_alive = session_alive or (agentmod.session_alive if agent is None else lambda sid, cwd: True)
         self.stt = stt
         self.tts = tts
         try:  # test doubles / old engines may take just (text)
@@ -471,6 +473,28 @@ class App:
         if "effort" in params:
             kw["effort"] = effort
         return self.agent(text, mode, ping, **kw)
+
+    # -- the conversation (the page keeps the transcript, OpenCode keeps what the tutor remembers)
+    def _tag(self, label: str) -> str:
+        return hmac.new(self.cookie.encode(), label.encode(), hashlib.sha256).hexdigest()[:24]
+
+    def transcript_owner(self, login: str) -> str:
+        """Who the transcript stored in a browser belongs to: changes with the credential and with the tailnet login."""
+        return self._tag("transcript-owner|" + login)
+
+    def remembered_conversation(self, login: str) -> str:
+        """Id of the conversation the tutor really still remembers for this user, "" = none."""
+        cwd = str(agent_policy.workdir_for(CONTEXT_DIR))
+        conv, sid = self.sessions.remembered(self._tag("session-owner"), login, cwd)
+        if sid and not self.session_alive(sid, cwd):
+            log("the stored voice session no longer exists in OpenCode: starting a new one")
+            self.sessions.forget(sid)
+            return ""
+        return conv
+
+    def claim_conversation(self, login: str) -> str:
+        self.remembered_conversation(login)                 # drops a session that OpenCode no longer has
+        return self.sessions.claim(self._tag("session-owner"), login, str(agent_policy.workdir_for(CONTEXT_DIR)))
 
     # -- restart (POST /api/admin/restart)
     def restart_allowed(self) -> bool:
@@ -663,6 +687,7 @@ STATIC_ROUTES = {
     "/app.js": "app.js",
     "/vad.js": "vad.js",
     "/turn.js": "turn.js",
+    "/chat-store.js": "chat-store.js",
     "/call-clock.js": "call-clock.js",
     "/mic-warning.mp3": "mic-warning.mp3",     # spoken by the page when the system silences the microphone
     "/sw.js": "sw.js",
@@ -701,7 +726,8 @@ autocorrect="off" spellcheck="false" enterkeyhint="go" maxlength="256" placehold
 placeholder="paste link or access token" aria-label="Access token or link">
 <button id="b" type="submit">Sign in with token</button></form></details></main>
 <script nonce="%(n)s">
-(function(){var d=document,m=d.getElementById('m'),pw=d.body.getAttribute('data-pw')==='1',p=d.getElementById('p'),
+(function(){try{localStorage.removeItem('alcall.chat')}catch(e){}   // signed out: no conversation stays on the device
+var d=document,m=d.getElementById('m'),pw=d.body.getAttribute('data-pw')==='1',p=d.getElementById('p'),
 t=d.getElementById('t'),pb=d.getElementById('pb'),tb=d.getElementById('b'),alt=d.getElementById('alt'),timer=null;
 function say(s,err){m.textContent=s;m.className=err?'err':''}
 function tokenFrom(s){s=(s||'').trim();var i=s.indexOf('#t=');if(i>=0)s=s.slice(i+3);
@@ -819,6 +845,11 @@ class Handler(BaseHTTPRequestHandler):
         v = "".join(c for c in v.strip().lower()[:80] if c.isprintable())
         return v
 
+    def _login_tag(self) -> str:
+        """Pseudonym of the tailnet user ("" without the header): only tells users apart, it is not authentication."""
+        v = (self.headers.get("Tailscale-User-Login") or "").strip().lower()[:80]
+        return hashlib.sha256(("ai-tutor-login|" + v).encode()).hexdigest()[:16] if v else ""
+
     def _security_headers(self, csp_extra: str = "", cache: str = "no-store") -> None:
         self.send_header("Cache-Control", cache)
         if self.app.stt_assets:      # cross-origin isolation -> SharedArrayBuffer -> multi-threaded WASM
@@ -922,6 +953,10 @@ class Handler(BaseHTTPRequestHandler):
                     "max_utterance_s": MAX_UTTERANCE_SECONDS,
                     "end_phrase": app.end_phrase, "end_timeout_ms": app.end_timeout_ms,
                 })
+            if path == "/api/conversation":
+                login = self._login_tag()
+                conversation = app.remembered_conversation(login)
+                return self._json(200, {"user": app.transcript_owner(login), "conversation": conversation})
             if path == "/api/voices":
                 return self._json(200, {
                     "default": tts.default_voice().id,
@@ -953,6 +988,10 @@ class Handler(BaseHTTPRequestHandler):
                 app.sessions.clear()
                 self._drain_small_body()
                 return self._json(200, {"ok": True})
+            if path == "/api/logout":           # this browser forgets its cookie; the tutor forgets the conversation
+                app.sessions.clear()
+                self._drain_small_body()
+                return self._json(200, {"ok": True}, {"Set-Cookie": self._session_cookie("", 0)})
             if path == "/api/admin/restart":
                 return self._restart()
             return self._reject_and_close(404, "not found")
@@ -1085,12 +1124,13 @@ class Handler(BaseHTTPRequestHandler):
         app.note_auth_failure(hint)
         self._json(401, {"error": "unauthorized"})
 
+    def _session_cookie(self, value: str, max_age: int) -> str:
+        cookie = f"{COOKIE_NAME}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax"
+        return cookie if self._is_local_host() else cookie + "; Secure"
+
     def _login_ok(self, how: str) -> None:
-        cookie = f"{COOKIE_NAME}={self.app.cookie}; Path=/; Max-Age={COOKIE_MAX_AGE}; HttpOnly; SameSite=Lax"
-        if not self._is_local_host():
-            cookie += "; Secure"
         log(f"sign-in ok via {how}")
-        self._json(200, {"ok": True}, {"Set-Cookie": cookie})
+        self._json(200, {"ok": True}, {"Set-Cookie": self._session_cookie(self.app.cookie, COOKIE_MAX_AGE)})
 
     def _login_password(self, password: str, hint: str) -> None:
         """Password attempt. Decisions (see docs/security.md):
@@ -1360,7 +1400,8 @@ class Handler(BaseHTTPRequestHandler):
             text = (st.get("text") or "").strip()
             if len(re.sub(r"[^A-Za-z0-9]", "", text)) < 2:
                 return self._emit({"type": "empty"})
-        self._emit({"type": "transcript", "text": text, "model": model, "effort": resolve_effort(effort)})
+        self._emit({"type": "transcript", "text": text, "model": model, "effort": resolve_effort(effort),
+                    "conversation": app.claim_conversation(self._login_tag())})
         self._emit({"type": "state", "state": "thinking"})
 
         t_agent = time.time()

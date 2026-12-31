@@ -22,7 +22,8 @@ Polish version / wersja polska: [README.pl.md](README.pl.md)
 ```
 
 **Privacy in one sentence: your audio never leaves your machine.** Speech-to-text and text-to-speech are local; only the
-*text* of what you said and the tutor's text reply are sent to the model provider through OpenCode. (Exception you have to
+*text* of what you said and the tutor's text reply are sent to the model provider through OpenCode. The chat you see is
+kept in your browser ([reload](#reload-and-starting-over)); the conversation itself is in OpenCode's history on your computer. (Exception you have to
 switch on: with a [second machine as voice worker](#supertonic-voice-worker-telemetry-and-load-test) the reply text also goes to it.)
 A capable phone [recognises your speech itself](#speech-recognition-on-the-phone) (the default), so your audio mostly does not even leave it.
 The tutor's voice is machine-generated. No analytics, no CDN assets.
@@ -160,8 +161,24 @@ screen (about 900 px and up, or a phone held sideways) the conversation is on th
 | **Voice** | the installed Kokoro/Piper voices (default `kokoro:af_heart`); remembered per browser |
 | **Speed** | server-side: `AI_TUTOR_SPEED` (default 0.95; 1.0 = model default) |
 | **Let me interrupt the tutor** | speak over the tutor to stop it (use headphones; off by default; experimental) |
-| **New conversation** | starts a fresh OpenCode session |
+| **New conversation** | asks first, then removes the messages from the page and starts a fresh OpenCode session ([reload](#reload-and-starting-over)) |
+| **Sign out** | asks first, then signs this browser out, removes the stored messages and ends the conversation for the tutor |
 | **What's new in my project?** | only visible with a context project: the tutor looks at the folder and summarises recent changes |
+
+### Reload and starting over
+
+A reload, or closing and reopening the installed app, keeps the conversation: the messages come back and the tutor still
+remembers them. Nothing is sent or spoken again.
+
+* The **messages** are stored only in that browser (`localStorage`, the newest 200, about 100,000 characters). They are not
+  encrypted: whoever can use the unlocked phone can read them. Without storage (blocked, full) the app works as before and
+  a reload starts with an empty page.
+* The tutor's **memory** is the OpenCode session on the computer. It goes on across reloads and server restarts. When it
+  cannot (the session was deleted from OpenCode, the context folder changed, **New conversation** on another device), the
+  page says in the chat that the messages above are no longer remembered.
+* **New conversation** and **Sign out** remove the messages. So does the sign-in page (the sign-in expired, the password
+  was changed or the token rotated). Another tailnet user signing in on the same browser does not get them, nor the
+  tutor's memory of them. Two people who share one password on one browser can only be told apart by **Sign out**.
 
 ### How to end your turn (the end phrase)
 

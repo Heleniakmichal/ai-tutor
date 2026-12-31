@@ -45,7 +45,10 @@ The phone <-> computer hop is encrypted by Tailscale/HTTPS and only reachable in
    `X-Effort`: `default|low|medium|high`, else HTTP 400; empty = `AI_TUTOR_EFFORT`) is an OpenCode model *variant*: `claude-agent/sonnet#low`. An explicit effort
    replaces a variant already in the configured id; `default` adds nothing. The prompt is
    the tutor instructions (`ai_tutor/prompts.py`), the mode text, and `Learner: <transcript>`. One OpenCode session is created
-   on the first turn and reused (`state/voice-call-session.json`), so the tutor remembers the conversation.
+   on the first turn and reused (`state/voice-call-session.json`), so the tutor remembers the conversation. The page keeps the
+   visible transcript itself; `GET /api/conversation` (and the `transcript` event of a turn) tell it which conversation the
+   session still continues, so that it can say when older messages are no longer remembered
+   ([storage](security.md#where-the-conversation-is-stored)).
 5. Every `text` event of the agent is cleaned (`speech_text.spoken_summary`: no markdown/code/URLs/paths), numbers, dates,
    symbols are written out (`speech_text.prepare_for_speech`: "10:30" -> "ten thirty"), then split into sentences.
    The first chunk is capped at a clause boundary (~48 characters) so audio starts early.
@@ -88,7 +91,7 @@ Only the first ~800 characters of a reply are spoken; the rest stays text on the
 | `agent.py` | `opencode run` driver, model + effort allowlists, registry of running agent processes (aborted on a requested restart), session store, fallback to Sonnet on `provider.no-route`, fail-closed agent check |
 | `agent_policy.py` | renders/installs the read-only OpenCode agent from `agents/ai-tutor-voice.md.template` |
 
-Frontend (`web/`): `index.html`, `app.js` (call lifecycle, recorder, playback), `vad.js` (VAD + NDJSON parser, unit-tested with node), `turn.js` (end-phrase matcher + segment accumulator, unit-tested with node: `tests/turn_logic_test.js`),
+Frontend (`web/`): `index.html`, `app.js` (call lifecycle, recorder, playback), `chat-store.js` (the stored transcript), `vad.js` (VAD + NDJSON parser, unit-tested with node), `turn.js` (end-phrase matcher + segment accumulator, unit-tested with node: `tests/turn_logic_test.js`),
 `style.css`, icons. No external dependencies; the server injects the tutor name and the "context project on/off" flag into `index.html`.
 
 ## Modes

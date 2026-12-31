@@ -68,6 +68,23 @@ the 43-character token. The token link keeps working; both give the same cookie.
   the 12+ character passphrase and the throttle. Do not use this app with `tailscale funnel` while a password is enabled; treat a
   leaked password like a leaked token (`scripts/set-password.sh` again, or `--clear-password` + rotate the token).
 
+## Where the conversation is stored
+
+| Place | What | How it goes away |
+|---|---|---|
+| The browser's `localStorage` (`alcall.chat`) | the visible messages (newest 200, about 100,000 characters), a version, a conversation id, a tag of the sign-in, the server's conversation id. Not encrypted | **New conversation**, **Sign out**, the sign-in page, a different sign-in |
+| `state/voice-call-session.json` (chmod 600) | OpenCode session id and folder, a random conversation id, a tag of the credential and, behind `tailscale serve`, of the tailnet login. No text, no login name | **New conversation**, **Sign out** |
+| OpenCode's own database on the computer | the whole session history, as for any OpenCode session | only OpenCode removes it (`opencode session delete <id>`). **New conversation** and **Sign out** stop using a session, they do not delete it |
+
+* The server stores and logs no conversation text of its own.
+* A browser never gets a transcript that belongs to another sign-in: the page shows nothing before `GET /api/conversation`
+  has told whose it is (a tag that changes with the token, the password and the tailnet login), and the server does not
+  continue a session for another tag. This is a privacy guard, not authentication: there is one account, whoever has the
+  password or the token is that account, and somebody with access to the unlocked device can read its storage directly.
+* Stored messages are put on the page as text, never as HTML.
+* `opencode run -s <id>` does not fail for a session that no longer exists, so before a restore and before every turn the
+  server asks `opencode session export <id>` whether it is there (output discarded). Only "Session not found" counts.
+
 ## Calls with the screen off
 
 * The page's CSP allows `media-src blob:` for one thing: the silent audio the page builds itself, which gives a call its

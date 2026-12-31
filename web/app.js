@@ -30,7 +30,8 @@
   var el = {
     orb: $('orb'), opts: $('opts'), stateText: $('stateText'), log: $('log'), notice: $('notice'), timer: $('timer'),
     call: $('callBtn'), mute: $('muteBtn'), mode: $('mode'), model: $('model'), effort: $('effort'), restart: $('restartBtn'), voice: $('voice'), barge: $('barge'), reset: $('resetBtn'), news: $('newsBtn'),
-    accBar: $('accBar'), accHint: $('accHint'), send: $('sendBtn'), clear: $('clearBtn'), phrase: $('phrase'), anim: $('anim'), animNote: $('animNote')
+    accBar: $('accBar'), accHint: $('accHint'), send: $('sendBtn'), clear: $('clearBtn'), phrase: $('phrase'), anim: $('anim'), animNote: $('animNote'),
+    logout: $('logoutBtn')
   };
 
   el.news.hidden = !HAS_CONTEXT;                    // the button only exists with a context project
@@ -42,7 +43,7 @@
     warnBuf: null, warning: null, wakeAsked: false,     // the spoken "I can't hear you" (ready / playing)
     rec: null, recChunks: [], recStart: 0, recMime: Vad.pickRecorderMime(window.MediaRecorder), hearStart: 0,
     turnId: 0, abort: null, streamDone: true, pending: 0, playChain: Promise.resolve(), nextTime: 0,
-    sources: new Set(), alBubble: null, wake: null, turnModel: '', turnEffort: '', restarting: false,
+    sources: new Set(), alBubble: null, meBubble: null, wake: null, turnModel: '', turnEffort: '', restarting: false,
     // phrase mode: one accumulator per turn; accGen invalidates replies of cleared / sent turns
     acc: Turn.createAccumulator({}), accGen: 0, segCtl: new Set(), segVoiced: 0, swapping: false,
     liveBubble: null, lastAccTick: 0, serverPhrase: Turn.DEFAULT_PHRASE, textTurn: false,
@@ -558,21 +559,117 @@
     }
     el.stateText.textContent = label;
   }
-  function addMsg(kind, text, who) {
+  function msgEl(kind, text, who) {          // always text, never HTML
     var d = document.createElement('div');
     d.className = 'msg ' + kind;
     if (who) { var s = document.createElement('small'); s.textContent = who; d.appendChild(s); }
     var t = document.createElement('span'); t.className = 'txt'; t.textContent = text; d.appendChild(t);
+    return d;
+  }
+  function addMsg(kind, text, who) {
+    var d = msgEl(kind, text, who);
     el.log.appendChild(d);
     el.log.scrollTop = el.log.scrollHeight;
+    saveChat();
     return d;
   }
   function appendAl(text) {
     if (!st.alBubble) st.alBubble = addMsg('al', text, TUTOR + (MODELS[st.turnModel] ? ' · ' + MODELS[st.turnModel] + effortTag(st.turnEffort) : ''));
     else { var t = st.alBubble.querySelector('.txt'); t.textContent += ' ' + text; el.log.scrollTop = el.log.scrollHeight; }
+    st.alBubble.dataset.pending = '1';                                       // until the reply is complete
+    saveChat();
   }
   function notice(msg) { el.notice.textContent = msg; el.notice.hidden = !msg; }
   function fmt(ms) { var s = Math.floor(ms / 1000); return ('0' + Math.floor(s / 60)).slice(-2) + ':' + ('0' + (s % 60)).slice(-2); }
+
+  // ---------------------------------------------------------------- the conversation survives a reload
+  // The messages are stored on this device (chat-store.js); what the tutor remembers is the session on the computer. The
+  // server says which conversation it still continues, so a restored transcript never pretends: what the tutor no longer
+  // knows gets a line saying so. Nothing is shown before the server has said whose sign-in this is. With an older server
+  // (no /api/conversation) nothing is stored or restored.
+  var CHAT_RETRY_MS = [3000, 10000, 30000];
+  var chats = window.TutorChat ? window.TutorChat.createStore(function () { return window.localStorage; }) : null;
+  var chat = { ready: false, off: !chats, id: '', user: '', server: '', asking: false, tries: 0 };
+  function kindOf(d) {                      // what of the chat box is conversation ('' = notes, the unsent bubble)
+    var c = d.classList;
+    return c.contains('gap') ? 'gap' : c.contains('al') ? 'al' : c.contains('me') && !c.contains('live') ? 'me' : '';
+  }
+  function saveChat() {
+    if (!chat.ready) return;
+    var entries = [];
+    Array.prototype.forEach.call(el.log.children, function (d) {
+      var k = kindOf(d);
+      if (!k) return;
+      var small = d.querySelector('small'), label = small ? small.textContent : '';
+      if (d.dataset.pending) label += k === 'me' ? ' · may not have arrived' : ' · interrupted';
+      entries.push({ k: k, t: d.querySelector('.txt').textContent, w: label });
+    });
+    if (!entries.length) return;            // (removing is only ever explicit: wipeChat)
+    if (!chat.id) chat.id = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+    chats.save({ id: chat.id, user: chat.user, server: chat.server, entries: entries });
+  }
+  function markForgotten(before) {          // a line above `before` (else at the end): the tutor does not know what precedes
+    var n = before ? before.previousElementSibling : el.log.lastElementChild;
+    while (n && !kindOf(n)) n = n.previousElementSibling;
+    if (!n || kindOf(n) === 'gap') return;
+    el.log.insertBefore(msgEl('sys gap', TUTOR + ' no longer remembers the messages above. A new conversation starts here.'), before || null);
+  }
+  function followConversation(server, before) {     // what the tutor remembers is now conversation `server` ('' = nothing)
+    if (!chat.ready) return;
+    if (chat.server && server !== chat.server) markForgotten(before);
+    chat.server = server;
+    saveChat();
+  }
+  function restoreChat(info) {              // only shows text: nothing is sent or played again
+    var saved = chats.load();
+    if (saved && saved.user !== info.user) { chats.clear(); saved = null; }     // another sign-in's: never shown
+    chat.user = info.user; chat.server = info.conversation; chat.ready = true;
+    if (saved && saved.entries.length) {
+      var first = el.log.firstChild;        // whatever was added meanwhile stays below
+      saved.entries.forEach(function (e) { el.log.insertBefore(msgEl(e.k === 'gap' ? 'sys gap' : e.k, e.t, e.w), first); });
+      chat.id = saved.id;
+      if (!info.conversation || info.conversation !== saved.server) markForgotten(first);
+      el.log.scrollTop = el.log.scrollHeight;
+    }
+    saveChat();
+  }
+  function wipeScreen() {
+    while (el.log.firstChild) el.log.removeChild(el.log.firstChild);
+    st.alBubble = st.meBubble = st.liveBubble = null;
+    chat.id = ''; chat.server = '';
+  }
+  function wipeChat() { if (chats) chats.clear(); wipeScreen(); }
+  function signedOut() {
+    if (st.state !== 'idle') hangUp();
+    wipeChat(); chat.ready = false;
+    notice('Signed out. Reload this page and sign in again (password or private link).');
+  }
+  function syncChat() {                     // at start, and whenever the page comes back
+    if (chat.off || chat.asking) return;
+    chat.asking = true;
+    fetch('/api/conversation', { credentials: 'same-origin', cache: 'no-store' }).then(function (r) {
+      if (r.status === 401) { signedOut(); return null; }
+      if (r.status === 404) { chat.off = true; return null; }               // a server from before this feature
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    }).then(function (info) {
+      if (!info) return;
+      chat.tries = 0; el.logout.hidden = false;
+      if (chat.ready && info.user !== chat.user) { wipeScreen(); chat.ready = false; }  // signed in anew elsewhere
+      if (!chat.ready) restoreChat(info);
+      else if (st.state !== 'thinking' && st.state !== 'speaking') followConversation(info.conversation);  // (a turn says it itself)
+    }).catch(function (e) {
+      console.warn('conversation not restored yet:', e.message);
+      if (!chat.ready && chat.tries < CHAT_RETRY_MS.length) setTimeout(syncChat, CHAT_RETRY_MS[chat.tries++]);
+    }).then(function () { chat.asking = false; });
+  }
+  if (chats) {
+    window.addEventListener('storage', function (e) {       // started over or signed out in another tab
+      if ((e.key === window.TutorChat.KEY || e.key === null) && e.newValue === null) wipeScreen();
+    });
+    window.addEventListener('online', syncChat);
+    window.addEventListener('pageshow', function (e) { if (e.persisted) syncChat(); });
+  }
 
   // ---------------------------------------------------------------- audio out
   function unlockAudio(ctx) {            // must run synchronously inside the tap handler (iOS)
@@ -968,7 +1065,7 @@
       if (gen !== st.accGen) return;
       // the server no longer takes transcripts (restarted with the feature off): send the audio after all
       if (onDevice && !r.ok && r.status !== 401 && r.status !== 429) return postSegment(blob, idx, voiced, gen, { location: 'fallback' });
-      if (r.status === 401) { notice('Signed out. Reload this page and sign in again (password or private link).'); hangUp(); return; }
+      if (r.status === 401) { signedOut(); return; }
       if (!r.ok) {
         var msg = 'Server said ' + r.status;
         try { msg = (await r.json()).error || msg; } catch (e) { /* not json */ }
@@ -998,8 +1095,9 @@
     var voiceEndAt = st.acc.lastVoicedAt == null ? now : st.acc.lastVoicedAt;
     if (st.liveBubble) {                  // the live bubble becomes the learner's message (without the end phrase)
       st.liveBubble.className = 'msg me'; st.liveBubble.querySelector('small').textContent = 'You';
-      st.liveBubble.querySelector('.txt').textContent = text; st.liveBubble = null;
-    } else addMsg('me', text, 'You');
+      st.liveBubble.querySelector('.txt').textContent = text; st.meBubble = st.liveBubble; st.liveBubble = null;
+    } else st.meBubble = addMsg('me', text, 'You');
+    st.meBubble.dataset.pending = '1'; saveChat();
     st.accGen++; st.segCtl.forEach(function (c) { try { c.abort(); } catch (e) { /* ignore */ } }); st.segCtl.clear();
     st.acc.reset(); st.segVoiced = 0;
     discardRecorder(); vadListen.reset(); vadBarge.reset();
@@ -1037,7 +1135,7 @@
         headers: { 'Content-Type': ctype, 'X-Mode': el.mode.value, 'X-Model': el.model.value, 'X-Effort': el.effort.value, 'X-Voice': el.voice.value || '',
                    'X-Practice': el.mode.value === 'chat' ? '0' : '1' }   // legacy header: an old server still honours corrections on/off
       });
-      if (r.status === 401) { notice('Signed out. Reload this page and sign in again (password or private link).'); hangUp(); return; }
+      if (r.status === 401) { signedOut(); return; }
       if (!r.ok) {
         var msg = 'Server said ' + r.status;
         try { msg = (await r.json()).error || msg; } catch (e) { /* not json */ }
@@ -1071,15 +1169,19 @@
         if (MODELS[ev.model]) st.turnModel = ev.model;
         if (ev.effort && EFFORTS[ev.effort]) st.turnEffort = ev.effort;   // what the server will really use
         if (st.state === 'thinking') setState('thinking');
+        if (ev.conversation) followConversation(ev.conversation, st.textTurn ? st.meBubble : null);
         if (!st.textTurn) addMsg('me', ev.text, 'You');   // a phrase-mode turn already shows the live bubble
         break;
-      case 'reply': appendAl(ev.text); break;
+      case 'reply':
+        if (st.textTurn && st.meBubble) delete st.meBubble.dataset.pending;
+        appendAl(ev.text); break;
       case 'audio':
         if (st.state === 'thinking') setState('speaking');
         if (st.turnInfo && st.turnInfo.firstAudioAt == null) st.turnInfo.firstAudioAt = performance.now();
         enqueueAudio(ev.data, id); break;
       case 'error': notice(ev.message || 'Something went wrong.'); break;
       case 'done':
+        if (st.alBubble) delete st.alBubble.dataset.pending;
         if (ev.timings) {
           console.log('turn timings', ev.timings);
           var ti = st.turnInfo;                      // phrase mode: from your last word / from sending to the first sound
@@ -1096,6 +1198,7 @@
               (tm.first_audio_s != null ? ' · first audio ' + tm.first_audio_s + ' s' : '');
           }
         }
+        saveChat();
         break;
       default: break;                               // state, ping, empty
     }
@@ -1105,7 +1208,7 @@
   function askContextNews() {
     if (!st.stream || (st.state !== 'listening' && st.state !== 'hearing')) return;
     var id = ++st.turnId;
-    accDiscard(); st.turnInfo = null;
+    accDiscard(); st.turnInfo = null; st.meBubble = null;
     discardRecorder(); vadListen.reset(); vadBarge.reset();
     setState('thinking');
     postTurn('/api/context-news', '{}', 'application/json', id);
@@ -1155,6 +1258,7 @@
       };
     });
     loadWarning(st.ctx);
+    if (!chat.ready) syncChat();
     if (blackBtn) blackBtn.hidden = false;
     el.call.textContent = 'Hang up'; el.call.classList.add('active');
     el.mute.disabled = false; el.mute.textContent = 'Mute'; el.mute.classList.remove('on');
@@ -1207,13 +1311,32 @@
   el.news.onclick = askContextNews;
   el.send.onclick = doSend;
   el.clear.onclick = doClear;
-  el.reset.onclick = async function () {
+  el.reset.onclick = async function () {             // start over: the tutor forgets, the messages go
+    if (!window.confirm('Start a new conversation?\n\nThe messages here are removed and ' + TUTOR + ' forgets them.')) return;
     accDiscard();                                   // a new conversation never inherits half a sentence
+    if (st.state === 'thinking' || st.state === 'speaking') {     // the turn that is running belongs to the old one
+      st.turnId++;
+      if (st.abort) { try { st.abort.abort(); } catch (e) { /* ignore */ } }
+      stopPlayback(); resumeListening();
+    }
     try {
       var r = await fetch('/api/reset', { method: 'POST', credentials: 'same-origin', body: '{}', headers: { 'Content-Type': 'application/json' } });
-      if (r.status === 401) { notice('Signed out. Reload this page and sign in again (password or private link).'); return; }
+      if (r.status === 401) { signedOut(); return; }
+      if (!r.ok) throw new Error('server said ' + r.status);
+      wipeChat();
       addMsg('sys', 'New conversation: ' + TUTOR + ' starts with a fresh session.');
     } catch (e) { notice('Could not reset: ' + e.message); }
+  };
+  el.logout.onclick = async function () {
+    if (!window.confirm('Sign out on this device?\n\nThe saved conversation is removed and ' + TUTOR + ' forgets it.')) return;
+    if (st.state !== 'idle') hangUp();
+    var r;
+    try {
+      r = await fetch('/api/logout', { method: 'POST', credentials: 'same-origin', body: '{}', headers: { 'Content-Type': 'application/json' } });
+    } catch (e) { notice('Could not sign out: ' + e.message); return; }
+    if (!r.ok && r.status !== 401) { notice('Could not sign out: server said ' + r.status); return; }
+    wipeChat(); chat.ready = false;
+    location.reload();                              // -> the sign-in page
   };
   // Restart server: POST /api/admin/restart (works only when the server runs as a systemd service; there is no stop
   // button on purpose: a stopped server cannot be started again from this page). Afterwards wait until /api/status
@@ -1228,7 +1351,7 @@
     try {
       r = await fetch('/api/admin/restart', { method: 'POST', credentials: 'same-origin', body: '', headers: { 'Content-Type': 'application/json' } });
     } catch (e) { notice('Could not reach the server: ' + e.message); return; }
-    if (r.status === 401) { notice('Signed out. Reload this page and sign in again (password or private link).'); return; }
+    if (r.status === 401) { signedOut(); return; }
     if (r.status !== 202) {
       var msg = 'Server said ' + r.status;
       try { msg = (await r.json()).error || msg; } catch (e) { /* not json */ }
@@ -1251,6 +1374,7 @@
     })();
   };
   document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible') syncChat();
     if (st.stream && document.visibilityState === 'hidden') {
       var since = performance.now();
       st.hidden = { since: since, beatAt: since, muteSent: false, win: emptyStats(), total: emptyStats(),
@@ -1273,4 +1397,5 @@
     blk.leaving = false;
   });
   setState('idle');
+  syncChat();
 })();

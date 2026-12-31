@@ -150,7 +150,7 @@ class AuthTests(ServerCase):
         self.assertIn("frame-ancestors 'none'", r.getheader("Content-Security-Policy"))
 
     def test_static_files_served_when_authed(self):
-        for p in ("/", "/app.js", "/vad.js", "/turn.js", "/call-clock.js", "/mic-warning.mp3", "/style.css", "/icon-192.png", "/icon-512.png", "/manifest.webmanifest"):
+        for p in ("/", "/app.js", "/vad.js", "/turn.js", "/chat-store.js", "/call-clock.js", "/mic-warning.mp3", "/style.css", "/icon-192.png", "/icon-512.png", "/manifest.webmanifest"):
             with self.subTest(p=p):
                 st, _, data = self.req("GET", p, headers=self.bearer())
                 self.assertEqual(st, 200)
@@ -860,6 +860,202 @@ class TurnStreamTests(ServerCase):
         st, _, _ = self.req("POST", "/api/reset", body="{}", headers=self.bearer())
         self.assertEqual(st, 200)
         self.assertIsNone(self.app.sessions.get())
+
+
+class ConversationTests(ServerCase):
+    """What lets the page restore its transcript honestly: which conversation the tutor still remembers, and whose."""
+
+    CWD = str(vcs.agent_policy.workdir_for(vcs.CONTEXT_DIR))
+
+    def setUp(self):
+        super().setUp()
+        self.app.sessions.clear()
+        self.app.session_alive = lambda sid, cwd: True
+        self.n = 0
+
+        def agent(text, mode, ping=None):                       # like the real one: creates a session, then reuses it
+            if not self.app.sessions.get(self.CWD):
+                self.n += 1
+                self.app.sessions.set(f"ses_{self.n}", self.CWD, self.app.sessions.generation)
+            yield "That sounds really nice, tell me more about it."
+        self.app.agent = agent
+
+    def turn(self, login=None):
+        h = self.bearer({"Content-Type": "application/json", **({"Tailscale-User-Login": login} if login else {})})
+        st, _, data = self.req("POST", "/api/text-turn", body=json.dumps({"text": "hello there"}), headers=h)
+        self.assertEqual(st, 200, data)
+        return next(e for e in map(json.loads, data.splitlines()) if e["type"] == "transcript")["conversation"]
+
+    def info(self, login=None):
+        h = self.bearer({"Tailscale-User-Login": login} if login else None)
+        st, _, data = self.req("GET", "/api/conversation", headers=h)
+        self.assertEqual(st, 200, data)
+        return json.loads(data)
+
+    def test_needs_sign_in(self):
+        self.assertEqual(self.req("GET", "/api/conversation")[0], 401)
+        self.assertEqual(self.req("POST", "/api/logout", body="{}")[0], 401)
+
+    def test_same_conversation_until_started_over(self):
+        self.assertEqual(self.info()["conversation"], "")
+        first = self.turn()
+        self.assertEqual([self.turn(), self.info()["conversation"]], [first, first])
+        self.req("POST", "/api/reset", body="{}", headers=self.bearer())
+        self.assertEqual(self.info()["conversation"], "")
+        self.assertNotEqual(self.turn(), first)
+
+    def test_nothing_is_remembered_before_the_agent_has_a_session(self):
+        def broken(text, mode, ping=None):
+            raise vcs.AgentError("not logged in")
+            yield
+        self.app.agent = broken
+        self.assertTrue(self.turn())
+        self.assertEqual(self.info()["conversation"], "")
+
+    def test_session_file_holds_no_conversation_text(self):
+        self.turn("owner@example.com")
+        data = self.app.sessions.path.read_text(encoding="utf-8")
+        self.assertEqual(set(json.loads(data)), {"session_id", "cwd", "updated", "conv", "cred", "user"})
+        for private in ("hello", "sounds", "owner@example.com", TOKEN, self.app.cookie):
+            self.assertNotIn(private, data)
+
+    def test_a_session_opencode_no_longer_has_is_not_continued(self):
+        first = self.turn()
+        asked = []
+        self.app.session_alive = lambda sid, cwd: asked.append(sid) or False
+        self.assertEqual(self.info()["conversation"], "")
+        self.assertEqual(asked, ["ses_1"])
+        self.assertIsNone(self.app.sessions.get())
+        self.app.session_alive = lambda sid, cwd: True
+        self.assertNotEqual(self.turn(), first)
+
+    def test_a_gone_session_is_noticed_by_the_next_turn_too(self):
+        first = self.turn()
+        self.app.session_alive = lambda sid, cwd: False
+        self.assertNotEqual(self.turn(), first)
+        self.assertEqual(self.app.sessions.get(), "ses_2")
+
+    def test_another_tailnet_user_gets_nothing_of_it(self):
+        first = self.turn("alice@example.com")
+        mine, other = self.info("alice@example.com"), self.info("bob@example.com")
+        self.assertEqual(mine["conversation"], first)
+        self.assertEqual(other["conversation"], "")
+        self.assertNotEqual(mine["user"], other["user"])
+        self.assertEqual(self.info()["conversation"], first)          # on the computer itself there is no header
+        self.assertNotEqual(self.turn("bob@example.com"), first)
+        self.assertEqual(self.app.sessions.get(), "ses_2")             # a session of their own
+
+    def test_changed_credentials_end_the_conversation(self):
+        first, owner, cookie = self.turn(), self.info()["user"], self.app.cookie
+        self.app.cookie = vcs.cookie_value_for(TOKEN, "a" * 32)         # as after set-password
+        try:
+            now = self.info()
+            self.assertEqual(now["conversation"], "")
+            self.assertNotEqual(now["user"], owner)
+            self.assertNotEqual(self.turn(), first)
+            self.assertEqual(self.app.sessions.get(), "ses_2")
+        finally:
+            self.app.cookie = cookie
+
+    def test_sign_out_drops_cookie_and_conversation(self):
+        self.turn()
+        st, _, _ = self.req("POST", "/api/logout", body="{}", headers=self.bearer({"Origin": "https://evil.example"}))
+        self.assertEqual(st, 403)
+        self.assertEqual(self.app.sessions.get(), "ses_1")
+        st, r, _ = self.req("POST", "/api/logout", body="{}", headers=self.bearer())
+        self.assertEqual(st, 200)
+        self.assertRegex(r.getheader("Set-Cookie"), r"^vc_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
+        self.assertIsNone(self.app.sessions.get())
+
+    def test_the_sign_in_page_removes_the_stored_transcript(self):
+        _, _, page = self.req("GET", "/", headers={"Accept": "text/html"})
+        store = (ROOT / "web" / "chat-store.js").read_text(encoding="utf-8")
+        key = re.search(r"KEY = '([^']+)'", store).group(1)
+        self.assertIn(f"localStorage.removeItem('{key}')".encode(), page)
+
+    def test_a_session_stored_by_the_previous_version_goes_on(self):
+        self.app.sessions.set("ses_before", self.CWD)                  # no conversation id, no owner
+        self.turn()
+        self.assertEqual(self.app.sessions.get(self.CWD), "ses_before")
+        self.assertEqual(self.n, 0)                                    # nothing new was created
+        self.assertTrue(self.info()["conversation"])
+
+    def test_a_turn_that_was_started_over_cannot_bring_the_old_session_back(self):
+        generation = self.app.sessions.generation
+        self.app.sessions.clear()
+        self.app.sessions.set("ses_old", self.CWD, generation)
+        self.assertIsNone(self.app.sessions.get())
+
+
+class SessionAliveTests(unittest.TestCase):
+    def ask(self, script: str) -> bool:
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "opencode"
+            exe.write_text("#!/bin/sh\n" + script + "\n", encoding="utf-8")
+            exe.chmod(0o755)
+            with mock.patch.object(agentmod, "opencode_bin", return_value=str(exe)):
+                return agentmod.session_alive("ses_abc", td)
+
+    def test_only_a_clear_not_found_counts_as_gone(self):
+        self.assertTrue(self.ask('[ "$1 $2 $3" = "session export ses_abc" ] && echo "{}"'))
+        self.assertFalse(self.ask('echo "Session not found: $3" >&2; exit 1'))
+        self.assertTrue(self.ask('echo "Could not reach server: ECONNREFUSED" >&2; exit 1'))
+
+    def test_no_binary_is_not_a_verdict(self):
+        with mock.patch.object(agentmod, "opencode_bin", return_value=None):
+            self.assertTrue(agentmod.session_alive("ses_abc", "/"))
+
+
+class ChatStoreTests(unittest.TestCase):
+    """web/chat-store.js: the transcript kept in the browser."""
+
+    def test_rules_under_node(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        js = """
+const assert = require('assert'); const Chat = require(process.argv[1]);
+let data = {}, full = 1e9;
+const storage = { getItem: (k) => k in data ? data[k] : null, removeItem: (k) => { delete data[k]; },
+                  setItem: (k, v) => { if (v.length > full) throw new Error('QuotaExceededError'); data[k] = v; } };
+const s = Chat.createStore(() => storage), e = (t, k) => ({ k: k || 'me', t, w: 'You' });
+const rec = (entries) => ({ id: 'c1', user: 'u', server: 'srv', entries });
+assert.strictEqual(s.load(), null);
+assert(s.save(rec([e('<b>hi</b>'), e('yes', 'al'), e('note', 'gap'), e('again')])));
+let got = s.load();
+assert.deepStrictEqual([got.v, got.id, got.user, got.server], [1, 'c1', 'u', 'srv']);
+assert.deepStrictEqual(got.entries.map((x) => x.k + ':' + x.t), ['me:<b>hi</b>', 'al:yes', 'gap:note', 'me:again']);
+// bounded: newest entries, newest characters, no line about "above" with nothing above
+s.save(rec(Array.from({ length: 500 }, (_, i) => e('m' + i))));
+got = s.load(); assert.strictEqual(got.entries.length, Chat.MAX_ENTRIES); assert.strictEqual(got.entries.at(-1).t, 'm499');
+s.save(rec(Array.from({ length: 100 }, () => e('x'.repeat(20000)))));
+got = s.load(); assert(got.entries.length >= 10 && data[Chat.KEY].length < 2 * Chat.MAX_CHARS); assert.strictEqual(got.entries[0].t.length, Chat.MAX_TEXT);
+s.save(rec([e('gone', 'gap'), e('kept')])); assert.deepStrictEqual(s.load().entries.map((x) => x.t), ['kept']);
+// corrupt or foreign data is removed, never half-read
+for (const bad of ['{', 'null', '[]', '"x"', '{"v":2,"id":"a","entries":[]}', '{"v":1,"entries":[]}', '{"v":1,"id":"a","entries":{}}',
+                   '{"v":1,"id":"a","entries":[null]}', '{"v":1,"id":"a","entries":[{"k":"script","t":"x"}]}',
+                   '{"v":1,"id":"a","entries":[{"k":"__proto__","t":"x"}]}', '{"v":1,"id":"a","entries":[{"k":"me","t":{}}]}']) {
+  data[Chat.KEY] = bad; assert.strictEqual(s.load(), null, bad); assert(!(Chat.KEY in data), bad);
+}
+// a full storage keeps less; one that takes nothing keeps nothing (rather than something outdated)
+full = 3000; assert(s.save(rec(Array.from({ length: 200 }, (_, i) => e('message ' + i))))); assert(s.load().entries.length < 100);
+full = 10; assert.strictEqual(s.save(rec([e('a')])), false); assert.strictEqual(s.load(), null);
+// no storage at all
+for (const none of [() => { throw new Error('SecurityError'); }, () => null]) {
+  const n = Chat.createStore(none); assert.strictEqual(n.load(), null); assert.strictEqual(n.save(rec([e('a')])), false); n.clear();
+}
+"""
+        r = subprocess.run([node, "-e", js, str(ROOT / "web" / "chat-store.js")], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_page_wiring(self):
+        app = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+        html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        self.assertLess(html.index('src="/chat-store.js"'), html.index('src="/app.js"'))
+        self.assertRegex(html, r'<button id="logoutBtn" class="link" hidden')
+        self.assertNotRegex(app, r"innerHTML\s*\+?=(?!\s*'')|insertAdjacentHTML")  # restored text is text
+        self.assertLess(app.index("window.confirm('Start a new conversation?"), app.index("fetch('/api/reset'"))
+        self.assertLess(app.index("window.confirm('Sign out"), app.index("fetch('/api/logout'"))
 
 
 class RestartEndpointTests(ServerCase):

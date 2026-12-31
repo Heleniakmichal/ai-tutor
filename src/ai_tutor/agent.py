@@ -12,6 +12,7 @@ import base64
 import json
 import os
 import queue
+import secrets
 import signal
 import subprocess
 import threading
@@ -94,37 +95,94 @@ def write_private(path: Path, data: str) -> None:
 
 
 class SessionStore:
-    """Persists the id of the dedicated OpenCode voice session (<state>/voice-call-session.json)."""
+    """Persists the id of the dedicated OpenCode voice session (<state>/voice-call-session.json). No conversation text.
+
+    Next to the session id the file keeps `conv`, a random id of the conversation that the page compares with the one its
+    stored transcript belongs to, and whose conversation it is (`cred`: tag of the sign-in credential, `user`: tag of the
+    tailnet login, when the proxy sends one). Somebody else's conversation is never continued."""
 
     def __init__(self, path: Path):
         self.path = path
+        self.generation = 0                     # +1 whenever the conversation is dropped
         self._lock = threading.Lock()
+
+    def _read(self) -> dict:
+        try:
+            d = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return d if isinstance(d, dict) else {}
+
+    @staticmethod
+    def _sid(d: dict) -> str | None:
+        sid = d.get("session_id")
+        return sid if isinstance(sid, str) and sid.startswith("ses_") else None
+
+    def _continues(self, d: dict, cred: str, user: str, cwd: str) -> bool:
+        if d.get("cred") not in (None, cred):
+            return False                        # rotated token / changed password: everybody was signed out
+        if user and d.get("user") not in (None, user):
+            return False                        # another tailnet user
+        return not self._sid(d) or d.get("cwd") == cwd
+
+    def _drop(self) -> None:
+        self.path.unlink(missing_ok=True)
+        self.generation += 1
 
     def get(self, cwd: str | None = None) -> str | None:
         """Stored session id. A session is bound to the folder `opencode run` was started in (its permission
         scope), so an id recorded for another folder is NOT reused (changing AI_TUTOR_CONTEXT_DIR starts a fresh
         session). A file without a recorded folder (written by the original prototype) is therefore not reused either."""
         with self._lock:
-            try:
-                d = json.loads(self.path.read_text(encoding="utf-8"))
-                sid = d.get("session_id")
-                saved_cwd = d.get("cwd")
-            except (OSError, json.JSONDecodeError, AttributeError):
+            d = self._read()
+            if cwd is not None and d.get("cwd") != cwd:
                 return None
-            if cwd is not None and saved_cwd != cwd:
-                return None
-            return sid if isinstance(sid, str) and sid.startswith("ses_") else None
+            return self._sid(d)
 
-    def set(self, sid: str, cwd: str | None = None) -> None:
+    def set(self, sid: str, cwd: str | None = None, generation: int | None = None) -> None:
         with self._lock:
-            data = {"session_id": sid, "updated": int(time.time())}
+            if generation is not None and generation != self.generation:
+                return              # "New conversation" / sign-out arrived while this turn was creating its session
+            old = self._read()
+            data = {k: old[k] for k in ("conv", "cred", "user") if k in old}
+            data.update(session_id=sid, updated=int(time.time()))
             if cwd is not None:
                 data["cwd"] = cwd
             write_private(self.path, json.dumps(data))
 
+    def claim(self, cred: str, user: str, cwd: str) -> str:
+        """At the start of a turn: -> the id of the conversation this turn belongs to (a new one when the stored one
+        cannot or must not be continued)."""
+        with self._lock:
+            d = self._read()
+            if d and not self._continues(d, cred, user, cwd):
+                self._drop()
+                d = {}
+            new = dict(d, cred=cred, conv=d.get("conv") or secrets.token_hex(8))
+            if user:
+                new["user"] = user
+            if new != d:
+                write_private(self.path, json.dumps(new))
+            return new["conv"]
+
+    def remembered(self, cred: str, user: str, cwd: str) -> tuple[str, str | None]:
+        """(conversation id, session id) of what the next turn of this user would continue; ("", None) = nothing."""
+        with self._lock:
+            d = self._read()
+            sid = self._sid(d)
+            if not sid or not self._continues(d, cred, user, cwd):
+                return "", None
+            return d.get("conv") or "", sid
+
+    def forget(self, sid: str) -> None:
+        """Drop the conversation, but only if it is still the one of session `sid`."""
+        with self._lock:
+            if self._sid(self._read()) == sid:
+                self._drop()
+
     def clear(self) -> None:
         with self._lock:
-            self.path.unlink(missing_ok=True)
+            self._drop()
 
 
 # --------------------------------------------------------------------------- OpenCode CLI
@@ -187,6 +245,27 @@ def interrupt_opencode_session(session_id: str) -> None:
         log(f"interrupted agent session {session_id}")
     except Exception as e:  # noqa: BLE001 - best effort only
         log(f"interrupt failed ({type(e).__name__})")
+
+
+def session_alive(session_id: str, cwd: str) -> bool:
+    """False only when OpenCode says that the session does not exist. Needed because `opencode run -s <gone id>` does not
+    fail: it answers from an empty session, i.e. the tutor would have forgotten everything without a word. If the question
+    cannot be asked (no binary, service down, timeout) the answer is True: a good session is never dropped on a guess.
+    (The export goes to /dev/null: the conversation is not read, only whether there is one.)"""
+    binary = opencode_bin()
+    if not binary:
+        return True
+    cmd = [binary, "session", "export", session_id]
+    if config.OPENCODE_STANDALONE:
+        cmd.append("--standalone")
+    env = agent_policy.hardened_env()
+    env.pop("AI_TUTOR_WORKER_SECRET", None)
+    try:
+        r = subprocess.run(cmd, cwd=cwd if os.path.isdir(cwd) else None, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace", timeout=10, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    return not (r.returncode != 0 and "Session not found" in r.stderr)
 
 
 class AgentError(RuntimeError):
@@ -269,6 +348,7 @@ def run_agent_stream(text: str, mode: str, sessions: SessionStore, ping=None,
         raise AgentError(f"unknown model {model_key!r}")
     prompt = prompts.build_prompt(text, mode)
     cwd = agent_cwd()
+    generation = sessions.generation
     session_id = sessions.get(str(cwd))
     if effort not in EFFORTS:
         raise AgentError(f"unknown effort {effort!r}")
@@ -335,7 +415,7 @@ def run_agent_stream(text: str, mode: str, sessions: SessionStore, ping=None,
                 sid, txt = parse_agent_line(ln)
                 if sid and not session_id:
                     session_id = sid
-                    sessions.set(sid, str(cwd))
+                    sessions.set(sid, str(cwd), generation)
                     log(f"voice session {sid}")
                 if txt:
                     if not yielded:

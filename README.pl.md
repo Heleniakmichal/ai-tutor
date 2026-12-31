@@ -22,7 +22,8 @@ English version: [README.md](README.md)
 ```
 
 **Prywatność w jednym zdaniu: Twój dźwięk nigdy nie opuszcza Twojego komputera.** Rozpoznawanie i synteza mowy są lokalne; do dostawcy
-modelu (przez OpenCode) trafia wyłącznie *tekst* tego, co powiedziałaś/powiedziałeś, oraz tekst odpowiedzi lektora. Bez analityki, bez zasobów z CDN.
+modelu (przez OpenCode) trafia wyłącznie *tekst* tego, co powiedziałaś/powiedziałeś, oraz tekst odpowiedzi lektora. Widoczny czat
+zostaje w przeglądarce ([odświeżenie](#odświeżenie-strony-i-nowa-rozmowa)), a sama rozmowa w historii OpenCode na Twoim komputerze. Bez analityki, bez zasobów z CDN.
 
 Więcej: [architektura](docs/architecture.md) · [model bezpieczeństwa](docs/security.md) · [szczegóły Tailscale](docs/tailscale-serve.md) ·
 [obsługa: start / restart / stop](#obsługa-start-restart-stop) · [rozwiązywanie problemów](docs/troubleshooting.md) · [benchmark (Sonnet vs Haiku)](docs/benchmark.md) · [licencje składników](THIRD_PARTY_NOTICES.md)
@@ -156,8 +157,24 @@ scripts/show-link.sh --base-url https://<maszyna>.<tailnet>.ts.net
 | **Voice** | zainstalowane głosy Kokoro/Piper (domyślnie `kokoro:af_heart`); zapamiętywane w przeglądarce |
 | **Szybkość** | po stronie serwera: `AI_TUTOR_SPEED` (domyślnie 0,95; 1,0 = ustawienie modelu) |
 | **Let me interrupt the tutor** | przerwanie lektora głosem (używaj słuchawek; domyślnie wyłączone; eksperymentalne) |
-| **New conversation** | zaczyna nową sesję OpenCode |
+| **New conversation** | najpierw pyta, potem usuwa wiadomości ze strony i zaczyna nową sesję OpenCode ([odświeżenie](#odświeżenie-strony-i-nowa-rozmowa)) |
+| **Sign out** | najpierw pyta, potem wylogowuje tę przeglądarkę, usuwa zapisane wiadomości i kończy rozmowę po stronie lektora |
 | **What's new in my project?** | widoczny tylko z projektem kontekstowym: lektor zagląda do folderu i streszcza ostatnie zmiany |
+
+### Odświeżenie strony i nowa rozmowa
+
+Odświeżenie strony albo zamknięcie i ponowne otwarcie zainstalowanej aplikacji zachowuje rozmowę: wiadomości wracają,
+a lektor nadal je pamięta. Nic nie jest wysyłane ani czytane ponownie.
+
+* **Wiadomości** są zapisane tylko w tej przeglądarce (`localStorage`, najnowsze 200, ok. 100 tys. znaków), bez szyfrowania:
+  kto ma odblokowany telefon, może je przeczytać. Gdy pamięć przeglądarki jest zablokowana albo pełna, aplikacja działa
+  jak dawniej, a po odświeżeniu strona jest pusta.
+* **Pamięć lektora** to sesja OpenCode na komputerze. Trwa po odświeżeniu i po restarcie serwera. Gdy nie da się jej
+  kontynuować (sesję usunięto z OpenCode, zmienił się folder kontekstu, **New conversation** na innym urządzeniu), na czacie
+  pojawia się informacja, że wiadomości powyżej nie są już pamiętane.
+* **New conversation** i **Sign out** usuwają wiadomości. Robi to też strona logowania (logowanie wygasło, zmieniono hasło
+  albo token). Inny użytkownik tailnetu logujący się w tej samej przeglądarce nie dostaje ani wiadomości, ani pamięci
+  lektora o nich. Dwie osoby z jednym hasłem i jedną przeglądarką rozróżni tylko **Sign out**.
 
 ### Jak zakończyć swoją wypowiedź (fraza końcowa)
 
