@@ -219,6 +219,12 @@ def normalize_public_host(value: str | None) -> str | None:
 
 
 PUBLIC_HOST = normalize_public_host(PUBLIC_HOST_RAW)
+# How the server is reached. "" (default) = privately, behind `tailscale serve`. "cloudflare" = from the public internet
+# through a Cloudflare Tunnel (docs/adr/0007): stricter rules, see docs/security.md. Set it only there: it makes the
+# server believe the CF-Connecting-IP header of loopback requests. A value that cannot be used is a config problem, so
+# the server does not start with weaker rules than the operator asked for.
+_PUBLIC_MODE = (env("AI_TUTOR_PUBLIC_MODE", default="") or "").lower()
+PUBLIC_MODE = _PUBLIC_MODE if _PUBLIC_MODE == "cloudflare" else ""
 AGENT_TIMEOUT = env_int("AI_TUTOR_AGENT_TIMEOUT", "AL_VOICE_CALL_AGENT_TIMEOUT", default=150)
 
 # ---- agent ----------------------------------------------------------------------------------------
@@ -227,6 +233,13 @@ AGENT_TIMEOUT = env_int("AI_TUTOR_AGENT_TIMEOUT", "AL_VOICE_CALL_AGENT_TIMEOUT",
 _AGENT = env("AI_TUTOR_AGENT", "AL_VOICE_CALL_AGENT", default="ai-tutor-voice") or "ai-tutor-voice"
 BACKEND = "api" if _AGENT.lower() == "api" else "opencode"
 AGENT_NAME = "ai-tutor-voice" if _AGENT.lower() in ("api", "opencode") else _AGENT
+if _PUBLIC_MODE not in ("", "off", "cloudflare"):
+    CONFIG_PROBLEMS["AI_TUTOR_PUBLIC_MODE"] = f"AI_TUTOR_PUBLIC_MODE={_PUBLIC_MODE!r} is unknown (use: cloudflare)"
+elif PUBLIC_MODE and PUBLIC_HOST is None:
+    CONFIG_PROBLEMS["AI_TUTOR_PUBLIC_MODE"] = "AI_TUTOR_PUBLIC_MODE needs AI_TUTOR_PUBLIC_HOST (the public host name)"
+elif PUBLIC_MODE and BACKEND != "api":
+    CONFIG_PROBLEMS["AI_TUTOR_PUBLIC_MODE"] = ("AI_TUTOR_PUBLIC_MODE needs AI_TUTOR_AGENT=api: an agent that can read "
+                                               "files must not be reachable from the internet")
 # The key spends money. It is taken OUT of the process environment here, so no child process (OpenCode, ffmpeg, git ...)
 # inherits it; only this module holds it.
 ANTHROPIC_API_KEY = (os.environ.pop("AI_TUTOR_ANTHROPIC_API_KEY", "") or "").strip()

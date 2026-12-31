@@ -135,6 +135,69 @@ scripts/set-password.sh --clear    # remove the password entirely: token link on
 You do **not** need the old password to replace it - which is exactly why changing it should be rare and deliberate. A password
 lockout (5 wrong tries -> 30 s, then doubling to 15 min) never blocks the **token link**, so sign in with the link meanwhile.
 
+## The public server
+
+For a server that people reach from the internet ([ADR 0007](adr/0007-public-access-through-cloudflare-tunnel.md),
+[security](security.md#public-mode-behind-a-cloudflare-tunnel)). Everything below that names a phone, Tailscale or
+`systemctl --user` is about the private setup. `<ssh-host>` is how you reach the server as root, `<domain>` its public name.
+
+### Deploy, check, roll back
+
+```bash
+scripts/deploy-vps.sh <ssh-host> <domain>      # from the computer with the repository
+scripts/deploy-vps.sh <ssh-host> --status
+scripts/deploy-vps.sh <ssh-host> --rollback    # to the release before the last deploy; again = back
+```
+
+A deploy uploads the working tree (uncommitted changes too; the release name then ends in `-dirty`), installs the
+hash-pinned requirements and the speech models, runs `--check` as the service user and only then switches. If the new
+release does not answer, the previous one is started again. The settings and secrets in `/etc/ai-tutor/env` and the
+state in `/var/lib/ai-tutor` are written only when missing, and a rollback does not change them. The server needs the
+database already running on its own `127.0.0.1:5432`.
+
+On the server:
+
+```bash
+journalctl -u ai-tutor -f
+systemctl restart ai-tutor                     # after editing /etc/ai-tutor/env
+cd /opt/ai-tutor/current && runuser -u ai-tutor -- env AI_TUTOR_ENV_FILE=/etc/ai-tutor/env PYTHONPATH=src \
+  venv/bin/python -m ai_tutor --set-password   # or --rotate-token, --clear-password, --check
+```
+
+(`--show-link --base-url https://<domain>` prints the private link the same way. It contains the token.)
+
+The database has one writer in mind: run one tutor server against it at a time, or one can show stale conversations.
+
+### Install cloudflared (once, on the server, as root)
+
+Create the tunnel in the Cloudflare dashboard first and keep its **token** (the long string in the install command shown
+there; do not run that command, it puts the token on a command line).
+
+```bash
+mkdir -p --mode=0755 /usr/share/keyrings
+curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg -o /usr/share/keyrings/cloudflare-main.gpg
+echo 'deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared any main' \
+  > /etc/apt/sources.list.d/cloudflared.list
+apt-get update && apt-get install cloudflared
+
+useradd --system --no-create-home --shell /usr/sbin/nologin cloudflared
+install -d -m 750 -o root -g cloudflared /etc/cloudflared
+# paste the token at the prompt (not shown, not in the shell history, not on a command line)
+( umask 077; read -rsp 'Tunnel token: ' t && printf '%s' "$t" > /etc/cloudflared/token ); echo
+chown cloudflared:cloudflared /etc/cloudflared/token
+
+install -m 644 /opt/ai-tutor/current/systemd/cloudflared-tunnel.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now cloudflared-tunnel
+journalctl -u cloudflared-tunnel -n 30         # "Registered tunnel connection"
+```
+
+In the dashboard, the tunnel's route: hostname `<domain>`, service `http://127.0.0.1:8765`. Leave "HTTP Host Header"
+empty (the server answers only to `<domain>`). For the zone: turn **Always Use HTTPS** on, turn Rocket Loader and Web
+Analytics off (the page's security policy blocks what they inject), add no "cache everything" rule, and add a rate
+limiting rule for the path `/auth/exchange`.
+
+To take the site off the internet at once: `systemctl stop cloudflared-tunnel`.
+
 ## Troubleshooting (operations)
 
 | Symptom | Likely cause | What to do |

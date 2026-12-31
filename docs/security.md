@@ -3,6 +3,9 @@
 ai-tutor puts an **agent that can read files on your computer** behind a web page you open from a phone. The design assumes
 the network path is hostile and keeps the agent as weak as possible.
 
+Two setups exist. The sections below describe the **private** one (default), reached over Tailscale.
+[Public mode](#public-mode-behind-a-cloudflare-tunnel) says what differs on a server that anybody can reach.
+
 ## Network exposure
 
 * The server binds **127.0.0.1 only**. There is no option to change that. Nothing is reachable from your LAN or the internet.
@@ -67,6 +70,41 @@ the 43-character token. The token link keeps working; both give the same cookie.
 * **Residual risk, stated plainly:** a human passphrase is far weaker than the token, so the real defences are tailnet-only exposure,
   the 12+ character passphrase and the throttle. Do not use this app with `tailscale funnel` while a password is enabled; treat a
   leaked password like a leaked token (`scripts/set-password.sh` again, or `--clear-password` + rotate the token).
+
+## Public mode (behind a Cloudflare Tunnel)
+
+`AI_TUTOR_PUBLIC_MODE=cloudflare` ([ADR 0007](adr/0007-public-access-through-cloudflare-tunnel.md)). The server still binds
+127.0.0.1; cloudflared connects from there. The server refuses to start in this mode without `AI_TUTOR_PUBLIC_HOST`, with an
+unknown value, or with any backend but `api` (no agent that can read files is ever public).
+
+**Cloudflare ends TLS and can read all of it**: password, cookies, text and audio.
+
+| Topic | Rule |
+|---|---|
+| Client address | `CF-Connecting-IP`, only from a loopback peer and only in this mode; IPv6 counts by /64. `Tailscale-User-Login` and `X-Forwarded-For` are ignored |
+| Open to anyone | the sign-in page (`GET /`) and `POST /auth/exchange`. Everything else is 401; `/api/login` and `/api/auth-info` are not served |
+| Password lockout | per address: 5 failures -> 30 s, doubling to 15 min. Over all unknown browsers: from the 30th failure on, the same ladder |
+| Owner not locked out | a browser that has signed in gets a second cookie (`__Host-vc_device`, 1 year, gives **no access**). With it, only that browser's own failures count, so strangers' guesses cannot lock it. A new browser during an attack: use the private link |
+| Bad tokens / cookies | 10 per minute per address; **no** ceiling over all addresses (it protected nothing and let anyone block everybody). The sign-in page is always shown |
+| Plain http | a request that Cloudflare marks `X-Forwarded-Proto: http` is redirected (GET) or refused |
+| Cookies | `__Host-` prefix, `Secure`, `HttpOnly`; `SameSite=Lax` (device cookie: `Strict`). Not interchangeable with the private setup's cookie |
+| CSRF | a POST needs an `https` `Origin` equal to the `Host`, unless it carries an `Authorization` header |
+| Headers | HSTS (this host only), `Cross-Origin-Resource-Policy`, `X-Robots-Tag: noindex`, `Cache-Control: no-transform` |
+| Connections | one request each (cloudflared shares connections between visitors: left-over bytes are never parsed as another request); 64 at once; 15 s for the headers, 5 s for a sign-in body (16 of those at once, 4 per address), 120 s for an upload |
+| Admin | restart from the page is refused (409) and its button hidden; there is no stop endpoint |
+| Spending | the daily limits of the `api` backend (200 replies, $0.50 by default) are what a leaked password can spend per day |
+| Process | own user without a shell, read-only system, memory limit, and public mode set in the unit so that editing the settings file cannot switch it off (`systemd/ai-tutor-vps.service`) |
+
+What remains, stated plainly:
+
+* **One password protects one account.** Whoever has it reads all saved conversations, can ask for the notes, delete
+  everything and spend the daily limit. There is no second factor. Use a long passphrase that is used nowhere else, or
+  put Cloudflare Access in front.
+* **Sessions cannot be revoked one by one.** The cookie is the same for every browser and lasts 90 days; Sign out removes it
+  from that browser only. A stolen one stays valid until the password is changed or the token rotated.
+* A flood of requests can still slow or block the service (four addresses sending slow sign-ins keep new sign-ins out);
+  add a Cloudflare rate limiting rule for `/auth/exchange`.
+* Anyone who can run a program on the server can reach the loopback port and send any `CF-Connecting-IP`.
 
 ## Where the conversation is stored
 

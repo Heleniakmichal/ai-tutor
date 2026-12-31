@@ -41,6 +41,11 @@ SECURITY MODEL (this controls an agent that can read files on this machine):
     the page was hidden (same auth, same-origin, small body, rate limited; nothing else from it reaches the log);
   * the model (header X-Model) is picked from an allowlist (agent.MODELS); anything else is a 400; so is the reasoning
     effort (header X-Effort: default|low|medium|high, appended to the model id as an OpenCode variant `#low` ...);
+  * PUBLIC MODE (AI_TUTOR_PUBLIC_MODE=cloudflare, docs/adr/0007; api backend only): the loopback peer is cloudflared, so
+    CF-Connecting-IP is the client address and Tailscale-User-Login / X-Forwarded-For are ignored; "Secure" `__Host-`
+    cookies and HSTS; POSTs need an https Origin; one request per connection and deadlines for reading it; the only
+    unauthenticated routes are the sign-in page and POST /auth/exchange; no restart from the page; browsers that have
+    signed in before are not held by the lockout that strangers' guesses cause;
   * POST /api/admin/restart (same auth + same-origin rules as every POST, rate limited, no body) makes the process exit
     cleanly so systemd restarts it; outside systemd (no INVOCATION_ID) it is refused with 409. There is NO stop endpoint:
     a stopped server cannot be started again from the phone page;
@@ -58,6 +63,7 @@ import hashlib
 import hmac
 import html
 import inspect
+import ipaddress
 import json
 import math
 import os
@@ -100,9 +106,20 @@ AUTH_FAIL_LIMIT = 10                    # failures per minute per client HINT (s
 AUTH_FAIL_GLOBAL_LIMIT = 60             # failures per minute over all hints: the real ceiling (hints are spoofable)
 AUTH_HINT_BUCKETS = 256                 # at most this many hint buckets are tracked
 PUBLIC_HOST = config.PUBLIC_HOST        # optional AI_TUTOR_PUBLIC_HOST: only this name (and loopback names) is served
+PUBLIC_MODE = config.PUBLIC_MODE        # "" = private; "cloudflare" = on the public internet (docs/adr/0007)
+PUBLIC_MAX_CONNECTIONS = 64             # one per request there, and strangers' requests use them too
+PUBLIC_PW_GLOBAL_FREE = 30              # failed passwords of unknown browsers before the lockout over all of them
+HEAD_DEADLINE_S = 15.0                  # public mode: the request line and headers must be here by then,
+ANON_BODY_DEADLINE_S = 5.0              # a sign-in body by then,
+BODY_DEADLINE_S = 120.0                 # and an upload of a signed-in browser by then
+ANON_BODIES_MAX = 16                    # public mode: sign-in bodies being read at once, so that slow ones cannot take
+ANON_BODIES_PER_CLIENT = 4              # all the connections; and how many of them one address may hold
 PING_EVERY = 10.0
 COOKIE_NAME = "vc_session"
 COOKIE_MAX_AGE = 90 * 24 * 3600
+PUBLIC_COOKIE_NAME = "__Host-vc_session"     # the prefix: browsers accept it only Secure, for this host, path "/"
+DEVICE_COOKIE_NAME = "__Host-vc_device"      # public mode: "this browser has signed in before"; gives no access
+DEVICE_COOKIE_MAX_AGE = 365 * 24 * 3600
 AGENT_NAME = agentmod.AGENT_NAME
 CONTEXT_DIR = config.CONTEXT_DIR
 CONTEXT_NEWS_TEXT = prompts.CONTEXT_NEWS_TEXT
@@ -285,11 +302,25 @@ def load_or_create_token(path: Path, rotate: bool = False) -> str:
     return token
 
 
-def cookie_value_for(token: str, epoch: str = "") -> str:
+def url_parts(value: str):
+    """urlsplit() that answers a broken address ("//[") with an empty one instead of raising."""
+    try:
+        return urlsplit(value)
+    except ValueError:
+        return urlsplit("")
+
+
+def session_cookie_name() -> str:
+    return PUBLIC_COOKIE_NAME if PUBLIC_MODE else COOKIE_NAME
+
+
+def cookie_value_for(token: str, epoch: str = "", scope: str = "") -> str:
     """Cookie = HMAC(token, label [+ epoch]): the raw token never sits in a cookie, a rotated token invalidates every
     old cookie, and so does a new `epoch` (rewritten by --set-password / --clear-password, see auth.py). Without an
     epoch file (no password was ever set) the value is exactly what earlier versions issued."""
     msg = b"ai-tutor-cookie-v2|" + epoch.encode() if epoch else b"ai-tutor-cookie-v1"
+    if scope:       # public mode: a cookie of the private setup (same token) is no good there, and the other way round
+        msg += b"|" + scope.encode()
     return hmac.new(token.encode(), msg, hashlib.sha256).hexdigest()
 
 
@@ -423,11 +454,15 @@ class App:
         self.password_path = password_path or (base / auth.PASSWORD_FILE if base else None)
         self.epoch_path = epoch_path or (base / auth.EPOCH_FILE if base else None)
         self.pw_record: auth.Record | None = None
+        self._anon_bodies: dict[str, int] = {}   # public mode: sign-in bodies being read now, per client
         self.pw_problem: str | None = None    # the password file exists but is unusable -> password sign-in is OFF
         self.epoch = ""
-        self.cookie = cookie_value_for(token)
+        self.cookie = cookie_value_for(token, scope=PUBLIC_MODE)
         self._auth_stamp: tuple | None = None
-        self.pw_throttle = auth.AttemptThrottle()
+        self.pw_throttle = (auth.AttemptThrottle(global_free=PUBLIC_PW_GLOBAL_FREE) if PUBLIC_MODE
+                            else auth.AttemptThrottle())
+        # public mode: browsers with a device cookie, each on its own; no ceiling over all of them (ids cannot be made up)
+        self.device_throttle = auth.AttemptThrottle(global_free=sys.maxsize)
         self.kdf_slots = threading.BoundedSemaphore(auth.MAX_CONCURRENT_KDF)
         self._reload_auth_files(initial=True)
         self.state_dir = state_dir
@@ -602,7 +637,7 @@ class App:
                 log("password was changed")
         if self.epoch_path is not None:
             self.epoch = auth.read_epoch(self.epoch_path)
-        self.cookie = cookie_value_for(self.token, self.epoch)
+        self.cookie = cookie_value_for(self.token, self.epoch, PUBLIC_MODE)
 
     def refresh_token(self) -> None:
         """Pick up a rotated token / changed or cleared password (name kept: it has always been called on every request)."""
@@ -616,20 +651,56 @@ class App:
     def password_enabled(self) -> bool:
         return self.pw_record is not None
 
+    def _device_mac(self, device: str) -> str:
+        msg = f"ai-tutor-device-v1|{self.epoch}|{device}".encode()
+        return hmac.new(self.token.encode(), msg, hashlib.sha256).hexdigest()
+
+    def device_cookie(self, device: str = "") -> str:
+        """Value of the device cookie (a new id when none is given). A password change or token rotation voids it."""
+        device = device or secrets.token_hex(16)
+        return f"{device}.{self._device_mac(device)}"
+
+    def known_device(self, cookie_header: str | None) -> str:
+        """The id in a valid device cookie, else "". It only picks the throttle for a password attempt."""
+        for part in (cookie_header or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == DEVICE_COOKIE_NAME:
+                device, _, mac = v.partition(".")
+                if re.fullmatch(r"[0-9a-f]{32}", device) and hmac.compare_digest(mac.encode(), self._device_mac(device).encode()):
+                    return device
+        return ""
+
     def token_ok(self, candidate: str) -> bool:
         return bool(candidate) and hmac.compare_digest(candidate.encode(), self.token.encode())
 
     # -- rate limits
+    def anon_body_start(self, hint: str) -> bool:
+        with self._rl_lock:
+            if sum(self._anon_bodies.values()) >= ANON_BODIES_MAX or self._anon_bodies.get(hint, 0) >= ANON_BODIES_PER_CLIENT:
+                return False
+            self._anon_bodies[hint] = self._anon_bodies.get(hint, 0) + 1
+            return True
+
+    def anon_body_done(self, hint: str) -> None:
+        with self._rl_lock:
+            self._anon_bodies[hint] -= 1
+            if not self._anon_bodies[hint]:
+                del self._anon_bodies[hint]
+
     def auth_locked(self, hint: str = "") -> float:
         """Seconds until the auth-failure lockout ends (0 = not locked). Two limits: AUTH_FAIL_LIMIT per client `hint`
         and AUTH_FAIL_GLOBAL_LIMIT overall. Behind `tailscale serve` every peer connects from 127.0.0.1, so the hint
         (Tailscale-User-Login / X-Forwarded-For) only separates well-behaved clients from each other. It is NOT
-        authentication: a client can send any hint, which is why the global ceiling stays."""
+        authentication: a client can send any hint, which is why the global ceiling stays.
+
+        Public mode: the hint is the client's address and there is NO global ceiling here. It would let any stranger
+        lock everybody out, and it protects nothing: what is guessed here is a 256-bit token or cookie."""
         now = time.time()
         with self._rl_lock:
             self._prune_fails(now)
             wait = 0.0
-            for dq, limit in ((self._auth_fails, AUTH_FAIL_GLOBAL_LIMIT), (self._auth_fails_by_hint.get(hint), AUTH_FAIL_LIMIT)):
+            overall = () if PUBLIC_MODE else self._auth_fails
+            for dq, limit in ((overall, AUTH_FAIL_GLOBAL_LIMIT), (self._auth_fails_by_hint.get(hint), AUTH_FAIL_LIMIT)):
                 if dq is not None and len(dq) >= limit:
                     wait = max(wait, 60 - (now - dq[0]))
             return max(1.0, wait) if wait else 0.0
@@ -645,7 +716,8 @@ class App:
         now = time.time()
         with self._rl_lock:
             self._prune_fails(now)
-            self._auth_fails.append(now)
+            if not PUBLIC_MODE:                  # (nothing reads it there, and strangers could make it long)
+                self._auth_fails.append(now)
             if hint in self._auth_fails_by_hint or len(self._auth_fails_by_hint) < AUTH_HINT_BUCKETS:
                 self._auth_fails_by_hint.setdefault(hint, deque()).append(now)
             else:   # bucket table full (hint spraying): count it under the shared "" bucket, never grow
@@ -693,7 +765,7 @@ class App:
         if cookie_header:
             for part in cookie_header.split(";"):
                 k, _, v = part.strip().partition("=")
-                if k == COOKIE_NAME:
+                if k == session_cookie_name():
                     return "ok" if hmac.compare_digest(v.encode(), self.cookie.encode()) else "bad"
         return "none"
 
@@ -732,6 +804,9 @@ DEVICE_STT_ROUTES = {"/stt-client.js": "stt-client.js", "/stt-worker.js": "stt-w
 STT_WORKER_CSP = ("default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; base-uri 'none'; "
                   "form-action 'none'; frame-ancestors 'none'")
 STT_CACHE_CONTROL = "private, max-age=31536000, immutable"     # versioned URLs, see device_stt
+
+# public mode: no restart button (the server refuses it there)
+PUBLIC_PAGE = (b'<button id="restartBtn" class="link"', b'<button id="restartBtn" class="link" hidden')
 
 # What differs on the page with the api backend: Haiku is the default model, and the news button asks about the news
 # (it cannot read a project folder). Replaced literally, so web/ stays valid for a server that does not do this.
@@ -813,7 +888,7 @@ class ReusableServer(ThreadingHTTPServer):
 
     def __init__(self, addr, handler, app: App):
         self.app = app
-        self._conn_sem = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        self._conn_sem = threading.BoundedSemaphore(PUBLIC_MAX_CONNECTIONS if PUBLIC_MODE else MAX_CONNECTIONS)
         super().__init__(addr, handler)
 
     def process_request(self, request, client_address):
@@ -824,7 +899,11 @@ class ReusableServer(ThreadingHTTPServer):
                 pass
             self.shutdown_request(request)
             return
-        super().process_request(request, client_address)
+        try:
+            super().process_request(request, client_address)
+        except BaseException:      # no thread could be started: the slot must not be lost
+            self._conn_sem.release()
+            raise
 
     def handle_error(self, request, client_address):
         exc = sys.exc_info()[1]
@@ -845,9 +924,52 @@ class Handler(BaseHTTPRequestHandler):
     sys_version = ""
     timeout = 30  # per socket operation: stalled/slowloris clients get dropped
 
+    # -- public mode: one request per connection (cloudflared shares its connections between visitors, so bytes left
+    #    over from one request must never be read as the next one) and a deadline for receiving it (the socket timeout
+    #    above restarts with every byte)
+    _head_watch: threading.Timer | None = None
+
+    @contextlib.contextmanager
+    def _deadline(self, seconds: float):
+        watch = self._cut_off_after(seconds)
+        try:
+            yield
+        finally:
+            if watch:
+                watch.cancel()
+
+    def _cut_off_after(self, seconds: float) -> threading.Timer | None:
+        if not PUBLIC_MODE:
+            return None
+
+        def stop_reading() -> None:
+            with contextlib.suppress(OSError):
+                self.connection.shutdown(socket.SHUT_RD)
+
+        timer = threading.Timer(seconds, stop_reading)
+        timer.daemon = True
+        timer.start()
+        return timer
+
+    def handle_one_request(self):
+        self._head_watch = self._cut_off_after(HEAD_DEADLINE_S)
+        try:
+            super().handle_one_request()
+        finally:
+            if self._head_watch:
+                self._head_watch.cancel()
+
+    def parse_request(self):
+        ok = super().parse_request()
+        if self._head_watch:
+            self._head_watch.cancel()
+        if PUBLIC_MODE:
+            self.close_connection = True
+        return ok
+
     # -- logging: never the query string, never headers
     def log_request(self, code="-", size="-"):
-        path = urlsplit(self.path).path[:80]
+        path = "".join(c if c.isprintable() else "?" for c in url_parts(self.path).path[:80])
         log(f"{self.command} {path} -> {code}")
 
     def log_message(self, fmt, *args):
@@ -873,19 +995,43 @@ class Handler(BaseHTTPRequestHandler):
         """Without AI_TUTOR_PUBLIC_HOST every Host is served (behaviour unchanged); with it only that name and loopback."""
         return PUBLIC_HOST is None or self._is_local_host() or self._host_name() == PUBLIC_HOST
 
+    def _client_address_hint(self) -> str:
+        """Public mode: CF-Connecting-IP, believed only from a loopback peer (cloudflared). Cloudflare sets it itself, so
+        a visitor cannot choose it. IPv6 counts by /64, which is what one subscriber usually has."""
+        if self.client_address[0] not in ("127.0.0.1", "::1"):
+            return ""
+        try:
+            ip = ipaddress.ip_address((self.headers.get("CF-Connecting-IP") or "").strip())
+            if ip.version == 6:
+                return str(ip.ipv4_mapped or ipaddress.ip_network((int(ip), 64), strict=False))
+            return str(ip)
+        except ValueError:
+            return ""
+
     def _client_hint(self) -> str:
         """Lockout bucket hint ONLY (never authentication, never logged): the tailnet login or the first
-        X-Forwarded-For address, as sent by the proxy in front of us (or by a client: assume it can be forged)."""
+        X-Forwarded-For address, as sent by the proxy in front of us (or by a client: assume it can be forged).
+        Public mode: the client's address as Cloudflare saw it."""
+        if PUBLIC_MODE:
+            return self._client_address_hint()
         v = self.headers.get("Tailscale-User-Login") or (self.headers.get("X-Forwarded-For") or "").split(",")[0]
         v = "".join(c for c in v.strip().lower()[:80] if c.isprintable())
         return v
 
     def _login_tag(self) -> str:
         """Pseudonym of the tailnet user ("" without the header): only tells users apart, it is not authentication."""
+        if PUBLIC_MODE:      # there is no tailnet in front: whatever this header says, a visitor wrote it
+            return ""
         v = (self.headers.get("Tailscale-User-Login") or "").strip().lower()[:80]
         return hashlib.sha256(("ai-tutor-login|" + v).encode()).hexdigest()[:16] if v else ""
 
     def _security_headers(self, csp_extra: str = "", cache: str = "no-store") -> None:
+        if PUBLIC_MODE:
+            cache += ", no-transform"            # Cloudflare must not rewrite pages (the CSP would block what it adds)
+            self.send_header("Strict-Transport-Security", "max-age=31536000")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("X-Robots-Tag", "noindex, nofollow")
+            self.send_header("Connection", "close")
         self.send_header("Cache-Control", cache)
         if self.app.stt_assets:      # cross-origin isolation -> SharedArrayBuffer -> multi-threaded WASM
             self.send_header("Cross-Origin-Opener-Policy", "same-origin")
@@ -908,7 +1054,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self._security_headers(csp)
         for k, v in (extra or {}).items():
-            self.send_header(k, v)
+            for one in v if isinstance(v, list) else [v]:
+                self.send_header(k, one)
         if self.command == "HEAD":
             self.end_headers()
             return
@@ -924,21 +1071,36 @@ class Handler(BaseHTTPRequestHandler):
 
     def _same_origin_ok(self) -> bool:
         origin = self.headers.get("Origin")
+        if PUBLIC_MODE:
+            # Browsers send Origin with every POST. Without one only a request with an Authorization header passes: it
+            # does not use the cookie, and another site cannot make a browser send that header.
+            if origin is None:
+                return bool((self.headers.get("Authorization") or "").strip())
+            url = url_parts(origin)
+            return (url.netloc.lower() == (self.headers.get("Host") or "").lower()
+                    and (url.scheme == "https" or self._is_local_host()))
         if not origin or origin == "null":
             return origin is None
-        return urlsplit(origin).netloc.lower() == (self.headers.get("Host") or "").lower()
+        return url_parts(origin).netloc.lower() == (self.headers.get("Host") or "").lower()
 
     # -- dispatch: auth first for EVERY method and path
     def _dispatch(self) -> None:
         app = self.app
-        path = urlsplit(self.path).path
+        path = url_parts(self.path).path
 
         if not self._host_allowed():   # before anything else, auth included: a rebinding page must not even reach the login
             return self._reject_and_close(421, "misdirected request: unknown host")
+        # Cloudflare says how the visitor came. Over plain http no sign-in page is shown and nothing is accepted, also when
+        # "Always Use HTTPS" is off there. (A made-up header only hurts its sender.)
+        if PUBLIC_MODE and (self.headers.get("X-Forwarded-Proto") or "").strip().lower() == "http":
+            if self.command in ("GET", "HEAD"):
+                return self._send(308, b"", "text/plain", {"Location": f"https://{PUBLIC_HOST}/"})
+            return self._reject_and_close(403, "use https")
 
-        if self.command == "POST" and path in ("/auth/exchange", "/api/login"):
+        # (public mode serves no alias and no auth-info: nothing uses them, and strangers can reach what is served)
+        if self.command == "POST" and (path == "/auth/exchange" or (path == "/api/login" and not PUBLIC_MODE)):
             return self._exchange()
-        if self.command in ("GET", "HEAD") and path == "/api/auth-info":
+        if self.command in ("GET", "HEAD") and path == "/api/auth-info" and not PUBLIC_MODE:
             app.refresh_token()           # unauthenticated on purpose (the login page needs it): ONE boolean, nothing else
             return self._json(200, {"password_enabled": app.password_enabled})
 
@@ -948,12 +1110,14 @@ class Handler(BaseHTTPRequestHandler):
             # cannot lock the owner out by spamming wrong tokens.
             hint = self._client_hint()
             locked = app.auth_locked(hint)
-            if locked:
+            page = self.command in ("GET", "HEAD") and path == "/" and "text/html" in (self.headers.get("Accept") or "")
+            # public mode: the sign-in page is always shown, else one noisy neighbour on the same address hides it
+            if locked and not (PUBLIC_MODE and page):
                 return self._json(429, {"error": "too many failed attempts"}, {"Retry-After": str(int(locked) + 1)})
-            if state == "bad":
+            if state == "bad" and not locked:
                 app.note_auth_failure(hint)
             self.close_connection = True if self.command == "POST" else self.close_connection
-            if self.command in ("GET", "HEAD") and path == "/" and "text/html" in (self.headers.get("Accept") or ""):
+            if page:
                 site = self.headers.get("Sec-Fetch-Site") or ""
                 log(f"sign-in page shown: cookie={'stale' if state == 'bad' else 'none'} "
                     f"fetch_site={site if site in ('none', 'same-origin', 'same-site', 'cross-site') else '-'}")
@@ -961,8 +1125,8 @@ class Handler(BaseHTTPRequestHandler):
                 csp = (f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
                        "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
                 notice = LOGIN_STT_NOTICE % round(app.stt_assets.info()["total_bytes"] / 1e6) if app.stt_assets else ""
-                page = LOGIN_HTML % {"n": nonce, "pw": "1" if app.password_enabled else "0", "stt": notice}
-                return self._send(401, page.encode(), "text/html; charset=utf-8", csp=csp)
+                body = LOGIN_HTML % {"n": nonce, "pw": "1" if app.password_enabled else "0", "stt": notice}
+                return self._send(401, body.encode(), "text/html; charset=utf-8", csp=csp)
             return self._json(401, {"error": "unauthorized"})
 
         if self.command in ("GET", "HEAD"):
@@ -1049,7 +1213,8 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             n = 0
         if 0 < n <= MAX_LOGIN_BODY:
-            self.rfile.read(n)
+            with self._deadline(BODY_DEADLINE_S):
+                self.rfile.read(n)
         elif n > MAX_LOGIN_BODY:
             self.close_connection = True
 
@@ -1080,7 +1245,9 @@ class Handler(BaseHTTPRequestHandler):
         if n <= 0 or n > MAX_LOGIN_BODY:
             return self._reject_and_close(413, "bad body size")
         try:
-            obj = json.loads(self.rfile.read(n))
+            with self._deadline(BODY_DEADLINE_S):
+                raw = self.rfile.read(n)
+            obj = json.loads(raw)
         except (ValueError, RecursionError):
             obj = None
         obj = obj if isinstance(obj, dict) else {}
@@ -1108,6 +1275,8 @@ class Handler(BaseHTTPRequestHandler):
         Auth + same-origin were checked by _dispatch. There is deliberately no stop endpoint."""
         app = self.app
         self._drain_small_body()
+        if PUBLIC_MODE:     # a leaked password must not be enough to keep the server down
+            return self._reject_and_close(409, "Restart is switched off on the public server.")
         if not running_under_systemd():
             return self._reject_and_close(409, "restart works only when the server runs as a systemd service "
                                                "(see README: Operations). Running in a terminal? Stop it with Ctrl+C and start it again.")
@@ -1167,6 +1336,8 @@ class Handler(BaseHTTPRequestHandler):
                     data = data.replace(old, new)
             data = data.replace(b"__CONTEXT__", b"1" if CONTEXT_DIR is not None or self.app.api else b"0")
             data = data.replace(b"__STT__", b"1" if self.app.stt_assets else b"0")
+            if PUBLIC_MODE:
+                data = data.replace(*PUBLIC_PAGE)
         self._send(200, data, CONTENT_TYPES.get(f.suffix, "application/octet-stream"), csp=csp)
 
     def _manifest(self) -> None:
@@ -1194,7 +1365,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._reject_and_close(411, "Content-Length required")
         if n <= 0 or n > MAX_LOGIN_BODY:
             return self._reject_and_close(413, "bad body size")
-        raw = self.rfile.read(n)
+        hint = self._client_hint()
+        if PUBLIC_MODE and not app.anon_body_start(hint):
+            return self._reject_and_close(429, "busy")
+        try:
+            with self._deadline(ANON_BODY_DEADLINE_S):
+                raw = self.rfile.read(n)
+        finally:
+            if PUBLIC_MODE:
+                app.anon_body_done(hint)
         try:
             obj = json.loads(raw)
         except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
@@ -1202,7 +1381,8 @@ class Handler(BaseHTTPRequestHandler):
         obj = obj if isinstance(obj, dict) else {}
         token = obj.get("token") if isinstance(obj.get("token"), str) else ""
         password = obj.get("password") if isinstance(obj.get("password"), str) else ""
-        hint = self._client_hint()
+        # (JSON can spell half a surrogate pair, which no hash function takes)
+        token, password = (v.encode("utf-8", "replace").decode("utf-8") for v in (token, password))
 
         # 1. the token (either one is enough). It is 256-bit random, so it is checked first and never throttled away:
         #    a valid token signs in even during a PASSWORD lockout, and this cannot unlock password guessing because the
@@ -1220,12 +1400,17 @@ class Handler(BaseHTTPRequestHandler):
         self._json(401, {"error": "unauthorized"})
 
     def _session_cookie(self, value: str, max_age: int) -> str:
-        cookie = f"{COOKIE_NAME}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax"
-        return cookie if self._is_local_host() else cookie + "; Secure"
+        cookie = f"{session_cookie_name()}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax"
+        return cookie + "; Secure" if PUBLIC_MODE or not self._is_local_host() else cookie
 
     def _login_ok(self, how: str) -> None:
         log(f"sign-in ok via {how}")
-        self._json(200, {"ok": True}, {"Set-Cookie": self._session_cookie(self.app.cookie, COOKIE_MAX_AGE)})
+        cookie = self._session_cookie(self.app.cookie, COOKIE_MAX_AGE)
+        if PUBLIC_MODE:
+            device = self.app.known_device(self.headers.get("Cookie"))
+            cookie = [cookie, f"{DEVICE_COOKIE_NAME}={self.app.device_cookie(device)}; Path=/; "
+                              f"Max-Age={DEVICE_COOKIE_MAX_AGE}; HttpOnly; SameSite=Strict; Secure"]
+        self._json(200, {"ok": True}, {"Set-Cookie": cookie})
 
     def _login_password(self, password: str, hint: str) -> None:
         """Password attempt. Decisions (see docs/security.md):
@@ -1236,10 +1421,14 @@ class Handler(BaseHTTPRequestHandler):
         * an admitted attempt is charged up front and ALWAYS runs the complete KDF (constant work, right or wrong);
         * every failure is the same 401 {"error": "unauthorized"}: nothing says how close the attempt was."""
         app = self.app
+        throttle, key = app.pw_throttle, hint
+        device = app.known_device(self.headers.get("Cookie")) if PUBLIC_MODE else ""
+        if device:      # a browser that signed in before: strangers' guesses cannot lock it out
+            throttle, key = app.device_throttle, device
         if not app.kdf_slots.acquire(blocking=False):
             return self._json(429, {"error": "busy"}, {"Retry-After": "1"})
         try:
-            wait = app.pw_throttle.begin(hint)
+            wait = throttle.begin(key)
             if wait > 0:
                 return self._json(429, {"error": "too many failed attempts"}, {"Retry-After": auth.retry_after(wait)})
             record = app.pw_record
@@ -1247,9 +1436,9 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             app.kdf_slots.release()
         if ok:
-            app.pw_throttle.success(hint)
+            throttle.success(key)
             return self._login_ok("password")
-        n = app.pw_throttle.failures(hint)
+        n = throttle.failures(key)
         log(f"password sign-in failed (client {auth.hint_tag(hint)}, {n} in a row"
             + (", locked out now)" if n >= auth.BUCKET_FREE_FAILS else ")"))
         self._json(401, {"error": "unauthorized"})
@@ -1457,11 +1646,12 @@ class Handler(BaseHTTPRequestHandler):
     def _read_exact(self, n: int) -> bytes | None:
         buf = bytearray()
         try:
-            while len(buf) < n:
-                chunk = self.rfile.read(min(65536, n - len(buf)))
-                if not chunk:
-                    return None
-                buf += chunk
+            with self._deadline(BODY_DEADLINE_S):
+                while len(buf) < n:
+                    chunk = self.rfile.read(min(65536, n - len(buf)))
+                    if not chunk:
+                        return None
+                    buf += chunk
         except (TimeoutError, OSError):
             return None
         return bytes(buf)
@@ -1791,6 +1981,9 @@ def security_notes() -> list[str]:
     """`warn ...` / `info ...` lines about the safety of the setup; also printed at server start."""
     from . import agent_policy
     out: list[str] = []
+    if PUBLIC_MODE:
+        out.append("info public mode (cloudflare): reachable by anyone once a tunnel points here; client addresses "
+                   "come from CF-Connecting-IP (docs/security.md)")
     if config.PUBLIC_HOST_RAW and PUBLIC_HOST is None:
         out.append(f"warn AI_TUTOR_PUBLIC_HOST is not a plain host name and is ignored: {config.PUBLIC_HOST_RAW!r}")
     elif PUBLIC_HOST:
@@ -1951,8 +2144,11 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     print(f"AI tutor listening on http://{BIND_HOST}:{args.port} (loopback only, "
           + ("password or token required)" if app.password_enabled else "token required; set a password with --set-password)"))
-    print(f"Private link (the token stays out of this log): scripts/show-link.sh --base-url https://<machine>.<tailnet>.ts.net")
-    print("Stop with Ctrl+C. Nothing is exposed to the network until you start `tailscale serve` yourself.")
+    if PUBLIC_MODE:
+        print(f"Public mode: for a Cloudflare Tunnel to this port, serving {PUBLIC_HOST} (docs/operations.md).")
+    else:
+        print(f"Private link (the token stays out of this log): scripts/show-link.sh --base-url https://<machine>.<tailnet>.ts.net")
+        print("Stop with Ctrl+C. Nothing is exposed to the network until you start `tailscale serve` yourself.")
     sys.stdout.flush()
     if not args.no_warmup:
         threading.Thread(target=warm_models, name="tutor-warm", daemon=True).start()

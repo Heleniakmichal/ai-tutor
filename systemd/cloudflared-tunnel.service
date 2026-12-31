@@ -1,0 +1,33 @@
+# The Cloudflare Tunnel to the tutor (docs/operations.md, "The public server"). The token is read from a file: it is
+# never on a command line (`ps` would show it) and never in the repository.
+[Unit]
+Description=Cloudflare Tunnel to ai-tutor
+After=network-online.target ai-tutor.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cloudflared
+Group=cloudflared
+ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate --metrics 127.0.0.1:20241 run --token-file /etc/cloudflared/token
+Restart=always
+RestartSec=5
+MemoryMax=256M
+MemorySwapMax=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

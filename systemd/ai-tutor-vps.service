@@ -1,0 +1,62 @@
+# The public server (docs/adr/0007). Installed by scripts/deploy-vps.sh as /etc/systemd/system/ai-tutor.service.
+[Unit]
+Description=ai-tutor: English voice tutor (127.0.0.1:8765, published through a Cloudflare Tunnel)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ai-tutor
+Group=ai-tutor
+ExecStart=/opt/ai-tutor/current/venv/bin/python -m ai_tutor --port 8765
+WorkingDirectory=/opt/ai-tutor/current
+Environment=AI_TUTOR_ENV_FILE=/etc/ai-tutor/env
+# (also here, where the settings file cannot override them: this server is never without the public rules)
+Environment=AI_TUTOR_PUBLIC_MODE=cloudflare
+Environment=AI_TUTOR_AGENT=api
+Environment=AI_TUTOR_HOME=/opt/ai-tutor/current
+Environment=PYTHONPATH=/opt/ai-tutor/current/src
+Environment=HOME=/var/lib/ai-tutor
+Environment=HF_HUB_OFFLINE=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Restart=always
+RestartSec=5
+
+# The box has no swap and also runs the database: the tutor stays inside its own limit, and under memory pressure the
+# kernel takes it first.
+MemoryHigh=2G
+MemoryMax=2560M
+MemorySwapMax=0
+TasksMax=256
+OOMScoreAdjust=500
+CPUWeight=80
+
+# It needs: its code (read), its state folder (write), the network (Claude API out, database and cloudflared on loopback).
+StateDirectory=ai-tutor
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+
+[Install]
+WantedBy=multi-user.target
