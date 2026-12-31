@@ -1756,7 +1756,7 @@ class BlackScreenAndWarningTests(unittest.TestCase):
         cls.js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
 
     def test_button_only_during_a_call_and_cover_outside_the_page(self):
-        self.assertRegex(self.html, r'<button id="blackBtn" class="btn black" hidden[^>]*>Block the screen</button>')
+        self.assertRegex(self.html, r'<button id="blackBtn" class="btn black" hidden[^>]*>Lock screen</button>')
         self.assertGreater(self.html.index('id="blackout"'), self.html.index("</main>"))   # main is made inert
         self.assertRegex(self.html, r'id="blackout"[^>]*hidden>')
 
