@@ -222,7 +222,14 @@ PUBLIC_HOST = normalize_public_host(PUBLIC_HOST_RAW)
 AGENT_TIMEOUT = env_int("AI_TUTOR_AGENT_TIMEOUT", "AL_VOICE_CALL_AGENT_TIMEOUT", default=150)
 
 # ---- agent ----------------------------------------------------------------------------------------
-AGENT_NAME = env("AI_TUTOR_AGENT", "AL_VOICE_CALL_AGENT", default="ai-tutor-voice") or "ai-tutor-voice"
+# AI_TUTOR_AGENT picks the backend: "api" = the tutor calls the Claude API itself (docs/adr/0005), "opencode" (default)
+# = through OpenCode. Any other value is the name of an OpenCode agent to use instead of the generated read-only one.
+_AGENT = env("AI_TUTOR_AGENT", "AL_VOICE_CALL_AGENT", default="ai-tutor-voice") or "ai-tutor-voice"
+BACKEND = "api" if _AGENT.lower() == "api" else "opencode"
+AGENT_NAME = "ai-tutor-voice" if _AGENT.lower() in ("api", "opencode") else _AGENT
+# The key spends money. It is taken OUT of the process environment here, so no child process (OpenCode, ffmpeg, git ...)
+# inherits it; only this module holds it.
+ANTHROPIC_API_KEY = (os.environ.pop("AI_TUTOR_ANTHROPIC_API_KEY", "") or "").strip()
 # Only the SYNTAX is checked here (~name, $UNDEFINED); whether the file exists / is executable is reported by
 # ai_tutor.opencode_locator ("AI_TUTOR_OPENCODE_BIN points to a missing/non-executable file: ...").
 _bin = env_path("AI_TUTOR_OPENCODE_BIN", default=None, is_dir=False)
@@ -264,6 +271,16 @@ EFFORT = normalize_effort(EFFORT_RAW) or "default"
 EFFORT_PROBLEM: str | None = (
     None if EFFORT_RAW is None or normalize_effort(EFFORT_RAW) is not None
     else f"AI_TUTOR_EFFORT={EFFORT_RAW!r} is not allowed (use one of: {', '.join(EFFORTS)}); using 'default'")
+
+def _limit(name: str, default: float) -> float:
+    v = env_float(name, default=default)
+    return v if 0 <= v < float("inf") else default
+
+
+# hard daily limits of the api backend (0 = send nothing), and how much conversation is sent along with a turn
+API_DAILY_TURNS = int(_limit("AI_TUTOR_API_DAILY_TURNS", 200))
+API_DAILY_USD = _limit("AI_TUTOR_API_DAILY_USD", 0.50)
+API_HISTORY_CHARS = max(2000, min(200_000, env_int("AI_TUTOR_API_HISTORY_CHARS", default=24_000)))
 
 # ---- persona / optional context project --------------------------------------------------------
 TUTOR_NAME = env("AI_TUTOR_NAME", default="Al") or "Al"

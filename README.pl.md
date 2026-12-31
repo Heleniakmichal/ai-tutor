@@ -23,7 +23,9 @@ English version: [README.md](README.md)
 
 **Prywatność w jednym zdaniu: Twój dźwięk nigdy nie opuszcza Twojego komputera.** Rozpoznawanie i synteza mowy są lokalne; do dostawcy
 modelu (przez OpenCode) trafia wyłącznie *tekst* tego, co powiedziałaś/powiedziałeś, oraz tekst odpowiedzi lektora. Widoczny czat
-zostaje w przeglądarce ([odświeżenie](#odświeżenie-strony-i-nowa-rozmowa)), a sama rozmowa w historii OpenCode na Twoim komputerze. Bez analityki, bez zasobów z CDN.
+zostaje w przeglądarce ([odświeżenie](#odświeżenie-strony-i-nowa-rozmowa)), a sama rozmowa w historii OpenCode na Twoim komputerze
+(z [backendem Claude API](#backend-claude-api-ai_tutor_agentapi) tekst idzie prosto do Anthropic, a historia jest prywatnym
+plikiem serwera). Bez analityki, bez zasobów z CDN.
 
 Więcej: [architektura](docs/architecture.md) · [model bezpieczeństwa](docs/security.md) · [szczegóły Tailscale](docs/tailscale-serve.md) ·
 [obsługa: start / restart / stop](#obsługa-start-restart-stop) · [rozwiązywanie problemów](docs/troubleshooting.md) · [benchmark (Sonnet vs Haiku)](docs/benchmark.md) · [licencje składników](THIRD_PARTY_NOTICES.md)
@@ -279,7 +281,10 @@ prawdziwe zmienne środowiskowe mają pierwszeństwo). Stare nazwy z prototypu n
 | `AI_TUTOR_PORT` (`AL_VOICE_CALL_PORT`) | `8765` | port serwera (zawsze tylko 127.0.0.1) |
 | `AI_TUTOR_PUBLIC_HOST` | *(brak)* | **zalecane za `tailscale serve`**: nazwa hosta z linku https (`<maszyna>.<tailnet>.ts.net`). Inne nagłówki `Host` dostają **421** (to też utrudnia DNS rebinding); ciasteczko jest `Secure`, gdy host nie jest localhost. Brak = obsługiwany każdy host |
 | `AI_TUTOR_AGENT_TIMEOUT` (`AL_VOICE_CALL_AGENT_TIMEOUT`) | `150` | po ilu sekundach tura jest przerywana |
-| `AI_TUTOR_AGENT` (`AL_VOICE_CALL_AGENT`) | `ai-tutor-voice` | nazwa agenta dla `opencode run --agent`. **Każda inna = uprawnieniami zarządzasz sam** |
+| `AI_TUTOR_AGENT` (`AL_VOICE_CALL_AGENT`) | `opencode` | backend: `opencode` albo `api` ([Claude API](#backend-claude-api-ai_tutor_agentapi)). Każda inna wartość to nazwa agenta OpenCode zamiast `ai-tutor-voice` (**wtedy uprawnieniami zarządzasz sam**) |
+| `AI_TUTOR_ANTHROPIC_API_KEY` | *(brak)* | klucz backendu `api`. Nie trafia do logów, do przeglądarki ani do procesów potomnych |
+| `AI_TUTOR_API_DAILY_TURNS` / `AI_TUTOR_API_DAILY_USD` | `200` / `0.50` | twarde dzienne limity backendu `api` (`0` = nic nie wysyłaj) |
+| `AI_TUTOR_API_HISTORY_CHARS` | `24000` | ile rozmowy backend `api` przechowuje i wysyła (2000..200000) |
 | `AI_TUTOR_AGENT_DIR` | `~/.config/opencode/agents` | gdzie instalowany jest plik agenta |
 | `AI_TUTOR_OPENCODE_BIN` | *(wyszukiwany, patrz niżej)* | pełna ścieżka do `opencode`. Gdy jest ustawiona, to **jedyny** kandydat: błędna wartość jest zgłaszana, a nie po cichu pomijana |
 | `AI_TUTOR_OPENCODE_STANDALONE` | `0` | `1` = `opencode run --standalone` (prywatny serwer na turę; wolniej, izolowanie) |
@@ -315,6 +320,39 @@ scripts/setup.sh --fallback-voice en_GB-alba-medium     # pobiera alba ZAMIAST l
 #                       AI_TUTOR_FALLBACK_VOICE=en_GB-cori-high      (domena publiczna, wolniejszy)
 ```
 Szczegóły i tekst atrybucji: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+### Backend Claude API (`AI_TUTOR_AGENT=api`)
+
+Zamiast OpenCode serwer może sam wołać Claude API ([ADR 0005](docs/adr/0005-claude-api-directly.md)). Domyślnie nadal działa
+OpenCode.
+
+```bash
+# w .env (chmod 600)
+AI_TUTOR_ANTHROPIC_API_KEY=...     # klucz z Claude Console; przedpłacone środki, bez automatycznego doładowania
+AI_TUTOR_AGENT=api
+```
+
+Potem `scripts/setup.sh` (albo `uv pip install --require-hashes -r requirements.txt`, dla pakietu `anthropic`), `python -m
+ai_tutor --check` i restart serwera.
+
+* **Modele:** Haiku (`claude-haiku-5-5`, domyślny) albo Sonnet (`claude-sonnet-5-6`). Przeglądarka, w której kiedyś wybrano
+  model, zachowuje ten wybór.
+* **Effort:** Low / Medium / High to `output_config.effort` w API; **Default** oznacza tu Low (albo `AI_TUTOR_EFFORT`).
+* **Pamięć:** serwer trzyma rozmowę w `state/conversations/` (tryb 600). Z każdą turą wysyłane jest ok. 24 000 ostatnich znaków
+  (`AI_TUTOR_API_HISTORY_CHARS`); starsze tury są usuwane bez komunikatu na stronie. **New conversation** i **Sign out** kasują
+  plik.
+* **Koszt:** płatność za tokeny z Twojego klucza. Każde żądanie ma w logu liczby tokenów i szacowany koszt. Twardy dzienny limit
+  wstrzymuje wysyłanie: `AI_TUTOR_API_DAILY_TURNS` (200) i `AI_TUTOR_API_DAILY_USD` (0.50). Nic nie jest ponawiane.
+* **Wiadomości:** przycisk nazywa się **What's in the news?**: jedno wyszukiwanie w sieci (0,01 USD plus tokeny), wysyłane bez
+  rozmowy, imienia i języka. Linki pod odpowiedzią to wyniki wyszukiwania; odpowiedź zwykle nie wskazuje, z którego korzysta.
+  Wyszukiwanie musi być włączone dla organizacji w Claude Console.
+* **Czego brakuje w porównaniu z OpenCode:** czytania projektu kontekstowego (`AI_TUTOR_CONTEXT_DIR`): nie ma pytań o notatki,
+  CV i projekty, znika **What's new in my project?**, a tryb Interview nie opiera się na Twoich materiałach. Nie ma też instrukcji
+  z konfiguracji OpenCode, identyfikatorów `AI_TUTOR_MODEL_*`, automatycznego przejścia na inny model ani otwierania rozmowy w
+  OpenCode.
+* **Prywatność:** Anthropic dostaje tekst każdej tury, instrukcje lektora i przechowywaną historię. Usuwa dane z API w ciągu 30
+  dni, z wyjątkami (naruszenie zasad użytkowania: do 2 lat; wymogi prawne). Każdej innej osobie korzystającej z Twojej instancji
+  trzeba to powiedzieć.
 
 ### Gdzie program szuka `opencode`
 
@@ -416,7 +454,7 @@ konfigurację, pobieranie modeli z sumami kontrolnymi oraz punkty końcowe frazy
 * Przetestowano tylko Python 3.10 na Linux x86_64 (WSL2 Ubuntu) i OpenCode 2.4.5; zapasowa ścieżka pip w `setup.sh` była sprawdzona tylko do `pip install -r requirements.txt` w środowisku zrobionym przez uv (na maszynie testowej brak `python3-venv`).
 * Pomysł z Harmonogramem zadań Windows i przekazywanie portów WSL w trybie NAT są **niesprawdzone**; `tailscale serve` zweryfikowano na Windows z siecią „mirrored” w WSL (Tailscale 1.84.2).
 * Jednostka systemd została wygenerowana i przeczytana pod kątem składni, ale `systemctl --user enable --now` nie było wykonane na maszynie budującej (zob. [troubleshooting](docs/troubleshooting.md)).
-* Jedna rozmowa (jedna sesja OpenCode) naraz, jedna tura naraz, jeden użytkownik.
+* Jedna rozmowa naraz, jedna tura naraz, jeden użytkownik.
 * Zapasowy głos Piper `en_US-lessac-medium` pochodzi z danych **tylko do badań** - zob. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## 8. Licencja

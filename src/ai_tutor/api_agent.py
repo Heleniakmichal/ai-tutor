@@ -1,0 +1,443 @@
+"""The second agent backend (AI_TUTOR_AGENT=api): the tutor calls the model API itself (docs/adr/0005).
+
+Differences from the OpenCode backend (agent.py):
+  * the server keeps the conversation: one private file per conversation id in <state>/conversations/ (dir 700,
+    files 600), bounded, deleted on "New conversation" and "Sign out";
+  * the model has NO tools on a normal turn: no files, no shell. The news button is the one exception: it may search the
+    web, and that request carries none of the conversation, so nothing you said can end up in a search query;
+  * a hard daily cap on turns and on estimated cost (<state>/api-usage.json);
+  * no text is logged: names and numbers only.
+"""
+from __future__ import annotations
+
+import json
+import os
+import queue
+import re
+import secrets
+import threading
+import time
+from pathlib import Path
+
+from . import claude_api, config, prompts
+from .agent import AgentError, log, write_private
+
+NEWS_SEARCHES = 1                   # web searches per news question
+MAX_SOURCES = 3                     # source links shown under a news reply
+POLL_S = 0.2                        # how often a waiting turn looks whether the page is still there
+# trimming drops old turns in steps (down to this share of the limit), so that the cached start of the conversation
+# stays the same for a while instead of moving on every turn
+TRIM_TO = 0.75
+
+
+class ApiTurnError(AgentError):
+    chat = True                     # the page shows the message in the conversation too
+
+
+# --------------------------------------------------------------------------- conversation history
+
+class HistoryStore:
+    """<dir>/<conv>.json = {"conv", "cred", "user", "messages": [{"role", "text"}]}. The method names match SessionStore,
+    so the server treats "what does the tutor still remember" the same way for both backends. One user at a time: a
+    new conversation replaces whatever was stored before (the layout allows several later)."""
+
+    _NAME = re.compile(r"[0-9a-f]{16}\.json(\.tmp\d+)?")
+
+    def __init__(self, path: Path, max_chars: int = config.API_HISTORY_CHARS):
+        self.path = path
+        self.max_chars = max_chars
+        self.generation = 0
+        self._current: str | None = None
+        self._lock = threading.Lock()
+
+    def _files(self) -> list[Path]:
+        try:
+            return [p for p in self.path.iterdir() if self._NAME.fullmatch(p.name)]
+        except OSError:
+            return []
+
+    def _records(self) -> list[dict]:
+        out = []
+        for p in self._files():
+            try:
+                d = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(d, dict) and p.name == f"{d.get('conv')}.json" and isinstance(d.get("messages"), list):
+                out.append(d)
+        return out
+
+    def _file(self, conv: str) -> Path:
+        return self.path / f"{conv}.json"
+
+    def _write(self, d: dict) -> None:
+        self.path.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.path, 0o700)
+        write_private(self._file(d["conv"]), json.dumps(d, ensure_ascii=False))
+
+    @staticmethod
+    def _continues(d: dict, cred: str, user: str) -> bool:
+        return d.get("cred") == cred and not (user and d.get("user") not in (None, "", user))
+
+    def _find(self, cred: str, user: str) -> dict | None:
+        return next((d for d in self._records() if self._continues(d, cred, user)), None)
+
+    def get(self) -> bool:
+        with self._lock:
+            return any(d["messages"] for d in self._records())
+
+    def claim(self, cred: str, user: str, cwd: str = "") -> str:
+        """At the start of a turn: -> the id of the conversation this turn belongs to."""
+        with self._lock:
+            d = self._find(cred, user)
+            if d is None:
+                self._clear()           # somebody else's (or a signed-out) conversation is never continued or kept
+                d = {"conv": secrets.token_hex(8), "cred": cred, "user": user, "messages": []}
+                self._write(d)
+            elif user and not d.get("user"):
+                d["user"] = user
+                self._write(d)
+            self._current = d["conv"]
+            return d["conv"]
+
+    def remembered(self, cred: str, user: str, cwd: str = "") -> tuple[str, str | None]:
+        with self._lock:
+            d = self._find(cred, user)
+            return (d["conv"], d["conv"]) if d and d["messages"] else ("", None)
+
+    def current(self) -> tuple[str, int, list]:
+        """(id, generation, messages) of the conversation of the running turn."""
+        with self._lock:
+            d = next((d for d in self._records() if d["conv"] == self._current), None)
+            return (self._current, self.generation, d["messages"]) if d else ("", self.generation, [])
+
+    def append(self, conv: str, generation: int, entries: list) -> None:
+        with self._lock:
+            if generation != self.generation:
+                return                  # "New conversation" / sign-out arrived while the reply was being written
+            d = next((d for d in self._records() if d["conv"] == conv), None)
+            if d is None:
+                return
+            d["messages"] = self._bounded(d["messages"] + entries)
+            d["updated"] = int(time.time())
+            self._write(d)
+
+    def _bounded(self, messages: list) -> list:
+        if sum(len(m["text"]) for m in messages) <= self.max_chars:
+            return messages
+        size, start = 0, len(messages)
+        while start > 0 and size + len(messages[start - 1]["text"]) <= self.max_chars * TRIM_TO:
+            start -= 1
+            size += len(messages[start]["text"])
+        while start < len(messages) and messages[start]["role"] != "user":
+            start += 1
+        log(f"api history over {self.max_chars} characters: dropped the oldest {start} messages")
+        return messages[start:]
+
+    def _clear(self) -> None:
+        for p in self._files():
+            p.unlink(missing_ok=True)
+        self._current = None
+        self.generation += 1
+
+    def forget(self, conv: str) -> None:
+        with self._lock:
+            self._file(conv).unlink(missing_ok=True)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._clear()
+
+
+# --------------------------------------------------------------------------- daily cap
+
+class Budget:
+    """Turns and estimated cost of today (the computer's date), kept across restarts. A turn is counted BEFORE its
+    request is sent. When the file cannot be read or written, nothing is sent."""
+
+    def __init__(self, path: Path, max_turns: int = config.API_DAILY_TURNS, max_usd: float = config.API_DAILY_USD,
+                 today=lambda: time.strftime("%Y-%m-%d")):
+        self.path, self.max_turns, self.max_usd, self.today = path, max_turns, max_usd, today
+        self._lock = threading.Lock()
+
+    def _read(self) -> dict:
+        day = self.today()
+        try:
+            d = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            d = {}
+        except (OSError, ValueError):
+            d = None
+        try:
+            if d.get("day") != day:
+                return {"day": day, "turns": 0, "usd": 0.0}
+            return {"day": day, "turns": int(d["turns"]), "usd": float(d["usd"])}
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise ApiTurnError(f"The daily usage file is damaged, so nothing is sent to Claude. Delete {self.path.name} "
+                               "in the state folder on the computer.") from None
+
+    def _write(self, d: dict) -> None:
+        try:
+            write_private(self.path, json.dumps(d))
+        except OSError:
+            raise ApiTurnError("The daily usage file cannot be written, so nothing is sent to Claude.") from None
+
+    def reserve(self) -> None:
+        with self._lock:
+            d = self._read()
+            if d["turns"] >= self.max_turns or d["usd"] >= self.max_usd:
+                log(f"api daily cap reached turns={d['turns']}/{self.max_turns} "
+                    f"cost_usd={d['usd']:.4f}/{self.max_usd:.2f}")
+                raise ApiTurnError(
+                    f"Today's limit for Claude is reached ({d['turns']} of {self.max_turns} replies, "
+                    f"${d['usd']:.2f} of ${self.max_usd:.2f}). It starts again tomorrow; the limits are "
+                    "AI_TUTOR_API_DAILY_TURNS and AI_TUTOR_API_DAILY_USD on the computer.")
+            d["turns"] += 1
+            self._write(d)
+
+    def add(self, usd: float) -> None:
+        with self._lock:
+            d = self._read()
+            d["usd"] = round(d["usd"] + usd, 8)
+            self._write(d)
+
+
+# --------------------------------------------------------------------------- reply text -> chunks
+
+_END = re.compile(r"[.!?…]+[\"'”’)\]]*(?=\s)|\n")
+_ABBREV = re.compile(r"\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|e\.g|i\.e)\.$", re.I)
+MIN_CHUNK = 8
+
+
+def split_ready(buffer: str, first: bool) -> tuple[str, str]:
+    """-> (finished sentences to speak now, the rest). `first`: only the first sentence, to start speaking soon;
+    later all finished sentences at once (two of them can then be synthesised side by side)."""
+    cut = 0
+    for m in _END.finditer(buffer):
+        head = buffer[:m.end()].rstrip()
+        if len(head.strip()) < MIN_CHUNK or _ABBREV.search(head):
+            continue
+        cut = m.end()
+        if first:
+            break
+    return (buffer[:cut].strip(), buffer[cut:].lstrip()) if cut else ("", buffer)
+
+
+# --------------------------------------------------------------------------- the backend
+
+def system_prompt(mode: str) -> str:
+    modes = prompts.mode_prompts(None)          # no context project: this backend cannot read files
+    return "\n\n".join((
+        prompts.voice_prompt(),
+        "You remember this whole conversation, also after they hang up and call again, until they start a new one. "
+        "In it you have no tools: you cannot open their files or look anything up, so never pretend to. News stories "
+        "you told earlier in this conversation did come from a real web search made at that moment: do not take them "
+        "back.",
+        modes[prompts.normalize_mode(mode)],
+    ))
+
+
+# Sent without the conversation and without the learner's name or language (see the module docstring).
+NEWS_QUESTION = "What's in the news today? Tell me one or two interesting stories."
+NEWS_SYSTEM = (
+    "You are a friendly English conversation partner on a voice call with a language learner. Search the web for "
+    "today's news, then tell the learner one or two interesting stories in plain, simple spoken English: at most four "
+    "short sentences, no markdown, lists, URLs or file paths. Pick calm topics (science, culture, technology, nature) "
+    "over distressing ones, say nothing you did not find, do not announce that you are searching, and finish with one "
+    "easy question about a story.")
+
+
+class ApiAgent:
+    def __init__(self, state_dir: Path, model=None, api_key: str | None = None, history: HistoryStore | None = None,
+                 budget: Budget | None = None):
+        """`model`: see claude_api (tests pass a fake). `history` can be shared with the server."""
+        self.history = history or HistoryStore(state_dir / "conversations")
+        self.budget = budget or Budget(state_dir / "api-usage.json")
+        self._key = config.ANTHROPIC_API_KEY if api_key is None else api_key
+        self._model = model
+        self._replies: set = set()
+        self._lock = threading.Lock()
+
+    def problem(self) -> str | None:
+        if self._model is not None:
+            return None
+        if not self._key:
+            return "no Claude API key: set AI_TUTOR_ANTHROPIC_API_KEY in .env and restart the server"
+        return claude_api.sdk_problem()
+
+    def model(self):
+        problem = self.problem()
+        if problem:
+            raise ApiTurnError(problem)
+        with self._lock:
+            if self._model is None:
+                self._model = claude_api.ClaudeModel(self._key)
+            return self._model
+
+    def abort_all(self) -> int:
+        with self._lock:
+            replies = list(self._replies)
+        for r in replies:
+            r.close()
+        return len(replies)
+
+    def run(self, text: str, mode: str, ping=None, model: str = claude_api.DEFAULT_MODEL, info: dict | None = None,
+            effort: str = "default"):
+        """Yield the reply in chunks of whole sentences as it streams in. Closing the generator (or `ping` raising,
+        because the page hung up) cancels the request.
+
+        `info`: in: news=True for the news button. Out: model, effort, first_text_s, total_s, usage (token counts and
+        searches), cost_usd, sources [(title, url)] and sources_cited."""
+        info = {} if info is None else info
+        if model not in claude_api.MODEL_IDS:
+            raise ApiTurnError(f"unknown model {model!r}")
+        if effort not in config.EFFORTS:
+            raise ApiTurnError(f"unknown effort {effort!r}")
+        if effort == "default":
+            effort = config.EFFORT
+        if effort == "default":
+            effort = claude_api.DEFAULT_EFFORT
+        news = bool(info.get("news"))
+        info.update(model=model, effort=effort, sources=[])
+        client = self.model()
+        conv, generation, history = self.history.current()
+        said = NEWS_QUESTION if news else f"{prompts.LABEL}: {text.strip()}"
+        messages = [] if news else [{"role": m["role"], "content": m["text"]} for m in history]
+        messages.append({"role": "user", "content": said})
+        system = NEWS_SYSTEM if news else system_prompt(mode)
+
+        self.budget.reserve()
+        reply = client.stream(model=model, system=system, messages=messages, effort=effort,
+                              search_uses=NEWS_SEARCHES if news else 0)
+        events: queue.Queue = queue.Queue()
+        t0 = time.time()
+
+        def reader() -> None:
+            try:
+                for event in reply:
+                    if event[0] == "text":
+                        info.setdefault("first_text_s", time.time() - t0)
+                    events.put(event)
+            except claude_api.ModelError as e:
+                events.put(("error", e))
+            except Exception as e:  # noqa: BLE001
+                events.put(("error", claude_api.ModelError(type(e).__name__, "Something went wrong while asking "
+                                                                             "Claude. Try again.")))
+            finally:
+                events.put(("end",))
+
+        with self._lock:
+            self._replies.add(reply)
+        threading.Thread(target=reader, name="tutor-api-reader", daemon=True).start()
+        usage: dict = {}
+        buffer, said_back, stop, failure = "", [], None, None
+        cited, found = {}, {}               # url -> title, in the order they came
+        received = 0
+        finished = cancelled = False
+        deadline = t0 + config.AGENT_TIMEOUT
+        try:
+            while not finished:
+                if ping:
+                    ping()                  # raises when the page hung up
+                if time.time() > deadline:
+                    raise ApiTurnError(f"Claude did not answer within {config.AGENT_TIMEOUT}s")
+                try:
+                    batch = [events.get(timeout=POLL_S)]
+                except queue.Empty:
+                    continue
+                while not events.empty():
+                    batch.append(events.get_nowait())
+                for event in batch:
+                    if event[0] == "text":
+                        buffer += event[1]
+                        received += len(event[1])
+                    elif event[0] == "gap":
+                        buffer += " " if buffer and not buffer[-1].isspace() else ""
+                    elif event[0] == "usage":
+                        usage.update(event[1])
+                    elif event[0] in ("cite", "source"):
+                        if event[2].startswith(("https://", "http://")):
+                            (cited if event[0] == "cite" else found).setdefault(event[2][:300], event[1][:120])
+                    elif event[0] == "stop":
+                        stop = event[1]
+                    elif event[0] == "error":
+                        failure = event[1]
+                    else:
+                        finished = True
+                        info["total_s"] = time.time() - t0
+                if finished:
+                    break
+                chunk, buffer = split_ready(buffer, first=not said_back)
+                if chunk:
+                    said_back.append(chunk)
+                    yield chunk
+            if stop == "refusal":
+                said_back, buffer = [], ""
+                raise ApiTurnError("Claude declined to answer that one.")
+            # what the reply cites; what the search found only when it cites nothing
+            info["sources"] = [(title, url) for url, title in (cited or found).items()][:MAX_SOURCES]
+            info["sources_cited"] = bool(cited)
+            rest = buffer.strip()
+            if rest:
+                said_back.append(rest)
+                yield rest
+            if failure:
+                raise ApiTurnError(failure.message)
+            if not said_back:
+                raise ApiTurnError("Claude returned no text. Try again.")
+        except (GeneratorExit, OSError):    # closed by the server, or `ping` found that the page hung up
+            cancelled = True
+            raise
+        finally:
+            reply.close()
+            with self._lock:
+                self._replies.discard(reply)
+            while not events.empty():       # cut off while speaking: the final counts may already be here
+                event = events.get_nowait()
+                if event[0] == "usage":
+                    usage.update(event[1])
+                elif event[0] == "stop":
+                    stop = event[1]
+                elif event[0] == "end":
+                    finished = True
+            complete = finished and failure is None and stop not in (None, "refusal") and bool(said_back)
+            status = failure.kind if failure else "cancelled" if cancelled else "ok" if complete else "incomplete"
+            self._account(model, info, usage, complete, failure, system, messages, received, status)
+            # Remember what was said. A cancelled reply keeps the question and what had been passed on; a request that
+            # failed without any reply is not remembered (the learner will say it again).
+            if said_back or cancelled:
+                entries = [{"role": "user", "text": said}]
+                if said_back:
+                    entries.append({"role": "assistant", "text": " ".join(said_back)})
+                try:
+                    self.history.append(conv, generation, entries)
+                except OSError as e:
+                    log(f"api history could not be saved ({type(e).__name__})")
+
+    def _account(self, model: str, info: dict, usage: dict, complete: bool, failure, system: str, messages: list,
+                 received: int, status: str) -> None:
+        """Count the cost of a request, also one that was cancelled or failed half way, and log it: every request has
+        its own line, whether or not the page stayed for the reply. Where the API did not report a number (a cancelled
+        stream has no final usage), it is estimated on the high side from the text length."""
+        refused = failure is not None and not usage and received == 0      # nothing was generated: not billed
+        if not complete and not refused:
+            chars = len(system) + sum(len(m["content"]) for m in messages)
+            usage.setdefault("input_tokens", chars // 3)
+            usage["output_tokens"] = max(usage.get("output_tokens", 0), received // 3 + 1)
+        cost = claude_api.cost_usd(model, usage)
+        info["usage"] = {k: usage.get(k, 0) for k in claude_api.USAGE_KEYS}
+        info["cost_usd"] = round(cost, 6)
+        try:
+            self.budget.add(cost)
+        except ApiTurnError as e:
+            log(f"api usage not recorded: {e}")
+        log(f"api request model={model} status={status} {usage_log(info)}")
+
+
+def usage_log(info: dict) -> str:
+    """The numbers of one request for a log line."""
+    u = info.get("usage") or {}
+    ttft = info.get("first_text_s")
+    return ("input_tokens={} output_tokens={} cache_read_tokens={} cache_write_tokens={} searches={} cost_usd={:.6f} "
+            "api_first_text_ms={}").format(*(u.get(k, 0) for k in claude_api.USAGE_KEYS), info.get("cost_usd", 0.0),
+                                           "-" if ttft is None else round(1000 * ttft))

@@ -220,11 +220,11 @@
   var savedMode = loadStr('mode', 'tutor');
   el.mode.value = ['chat', 'tutor', 'strict', 'interview'].indexOf(savedMode) >= 0 ? savedMode : 'tutor';
   el.mode.onchange = function () { saveStr('mode', el.mode.value); };
-  // model: Sonnet (default) or Haiku, remembered per browser, sent with every turn as X-Model (the server checks it
+  // model: Sonnet or Haiku (the server says which is the default), remembered per browser, sent with every turn as X-Model (the server checks it
   // against an allowlist). One OpenCode session serves both, so switching mid-conversation keeps the history.
   var MODELS = { sonnet: 'Sonnet', haiku: 'Haiku' };
-  var savedModel = loadStr('model', 'sonnet');
-  el.model.value = MODELS[savedModel] ? savedModel : 'sonnet';
+  var savedModel = loadStr('model', '');              // none chosen yet: the option the server marked as selected
+  if (MODELS[savedModel]) el.model.value = savedModel;
   el.model.onchange = function () {
     saveStr('model', el.model.value);
     if (st.state !== 'idle') addMsg('sys', 'Model: ' + MODELS[el.model.value] + ' (from the next turn)');
@@ -1179,7 +1179,10 @@
         if (st.state === 'thinking') setState('speaking');
         if (st.turnInfo && st.turnInfo.firstAudioAt == null) st.turnInfo.firstAudioAt = performance.now();
         enqueueAudio(ev.data, id); break;
-      case 'error': notice(ev.message || 'Something went wrong.'); break;
+      case 'error':
+        notice(ev.message || 'Something went wrong.');
+        if (ev.chat && ev.message) addMsg('sys', ev.message);      // e.g. no credit, daily limit: also in the chat
+        break;
       case 'done':
         if (st.alBubble) delete st.alBubble.dataset.pending;
         if (ev.timings) {

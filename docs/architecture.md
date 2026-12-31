@@ -21,6 +21,20 @@ What leaves them is only the *text* of
 what you said (the transcript) and the tutor's reply text, sent by OpenCode to your model provider.
 The phone <-> computer hop is encrypted by Tailscale/HTTPS and only reachable inside your tailnet.
 
+## Two backends
+
+`AI_TUTOR_AGENT` picks who writes the reply; everything around it (speech, streaming to the page, limits, sign-in) is shared.
+
+* `opencode` (default): step 4 below, `agent.py`.
+* `api` ([ADR 0005](adr/0005-claude-api-directly.md)): `api_agent.py` builds the request (system prompt = tutor instructions +
+  mode; messages = the history it keeps in `state/conversations/` + `Learner: <transcript>`), checks the daily cap, and reads the
+  stream of the Messages API in a thread. Finished sentences go on to step 5 as they arrive. When the page hangs up or
+  interrupts, the request is closed. `claude_api.py` is the only module that knows the provider (model ids, prices, request
+  parameters, errors); another provider would have to offer its `stream()` / `close()`. Prompt caching is automatic
+  (`cache_control: ephemeral`, 5 minutes). Every request logs `api request ... status= input_tokens= output_tokens=
+  cache_read_tokens= cache_write_tokens= searches= cost_usd= api_first_text_ms=`; a completed turn has the same numbers on its
+  `turn` line.
+
 ## One turn
 
 1. The page listens with a small energy-based voice-activity detector (`web/vad.js`). A hidden page (screen off) gets
@@ -90,6 +104,8 @@ Only the first ~800 characters of a reply are spoken; the rest stays text on the
 | `prompts.py` | tutor persona, modes (chat / tutor / strict / interview), optional context-project text |
 | `agent.py` | `opencode run` driver, model + effort allowlists, registry of running agent processes (aborted on a requested restart), session store, fallback to Sonnet on `provider.no-route`, fail-closed agent check |
 | `agent_policy.py` | renders/installs the read-only OpenCode agent from `agents/ai-tutor-voice.md.template` |
+| `api_agent.py` | the `api` backend: conversation history, daily cap, sentence chunks, cancel, the news question |
+| `claude_api.py` | the only module that talks to the Claude API: model ids, prices, request, stream events, user messages for errors |
 
 Frontend (`web/`): `index.html`, `app.js` (call lifecycle, recorder, playback), `chat-store.js` (the stored transcript), `vad.js` (VAD + NDJSON parser, unit-tested with node), `turn.js` (end-phrase matcher + segment accumulator, unit-tested with node: `tests/turn_logic_test.js`),
 `style.css`, icons. No external dependencies; the server injects the tutor name and the "context project on/off" flag into `index.html`.

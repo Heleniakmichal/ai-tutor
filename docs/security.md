@@ -74,9 +74,12 @@ the 43-character token. The token link keeps working; both give the same cookie.
 |---|---|---|
 | The browser's `localStorage` (`alcall.chat`) | the visible messages (newest 200, about 100,000 characters), a version, a conversation id, a tag of the sign-in, the server's conversation id. Not encrypted | **New conversation**, **Sign out**, the sign-in page, a different sign-in |
 | `state/voice-call-session.json` (chmod 600) | OpenCode session id and folder, a random conversation id, a tag of the credential and, behind `tailscale serve`, of the tailnet login. No text, no login name | **New conversation**, **Sign out** |
+| `state/conversations/<id>.json` (dir 700, files 600; `api` backend only) | **the text** of the last turns (up to `AI_TUTOR_API_HISTORY_CHARS`), the conversation id, a tag of the credential and of the tailnet login. Not encrypted | **New conversation**, **Sign out**, a different sign-in |
+| `state/api-usage.json` (chmod 600; `api` backend only) | today's date, number of turns, estimated cost | overwritten the next day |
 | OpenCode's own database on the computer | the whole session history, as for any OpenCode session | only OpenCode removes it (`opencode session delete <id>`). **New conversation** and **Sign out** stop using a session, they do not delete it |
 
-* The server stores and logs no conversation text of its own.
+* With the OpenCode backend the server stores no conversation text of its own; with the `api` backend it keeps the history file
+  above. Neither backend writes conversation text to the log or to telemetry.
 * A browser never gets a transcript that belongs to another sign-in: the page shows nothing before `GET /api/conversation`
   has told whose it is (a tag that changes with the token, the password and the tailnet login), and the server does not
   continue a session for another tag. This is a privacy guard, not authentication: there is one account, whoever has the
@@ -100,6 +103,27 @@ Request body <= 4 MB, utterance <= 60 s, audio segment <= 2 MB (90 per minute, 4
 timeout 30 s. The model comes from an allowlist (`sonnet`, `haiku`) and so does the reasoning effort (`X-Effort`: `default`, `low`, `medium`, `high`; the final `--model` value is the allowlisted id plus `#<effort>`); anything else is HTTP 400 before an agent starts.
 `POST /api/admin/restart` follows the rules of every other POST (token or cookie, same-origin only, rate limit 3/min, no body); it only works when systemd started the process (`INVOCATION_ID`), otherwise 409. It can only make the server exit cleanly (systemd then restarts it): it cannot run a command, and **there is no stop endpoint** on purpose. See [operations](operations.md). The
 `opencode` command is built as an argument list (no shell); the spoken text is a single argument.
+
+## The `api` backend (`AI_TUTOR_AGENT=api`, off by default)
+
+The server calls the Claude API itself ([ADR 0005](adr/0005-claude-api-directly.md)); no agent runs on the computer.
+
+* **No tools on a normal turn:** no files, no shell, no network access for the model. The sections below about the agent, its
+  permission rules and git hardening apply to the OpenCode backend only.
+* **The news button** is the one request with a tool: Anthropic's web search, at most one search. It is sent **without the
+  conversation, the learner's name or language**, so none of that can end up in a search query. Its reply can contain text taken
+  from web pages: it is shown as text and spoken, and the model has nothing it could act with. It stays in the history, so later
+  turns send it along.
+* **The key** (`AI_TUTOR_ANTHROPIC_API_KEY`) is read once and removed from the process environment, so no child process inherits
+  it. It is not logged and not sent to the browser. The API address is fixed (`https://api.anthropic.com`; `ANTHROPIC_BASE_URL`
+  is ignored), SDK debug logging (`ANTHROPIC_LOG`, which would log the conversation) is removed and the SDK's tracing is off.
+  The variable is removed whichever backend is selected.
+* **Spending:** a turn is counted before its request is sent; when the daily turn or cost limit is reached, or the usage file is
+  damaged or cannot be written, nothing is sent. No retries. The cost is an estimate from list prices; a cancelled reply has no
+  final count and is estimated from its length. The limit is per state folder, and it is no substitute for a spend limit and
+  prepaid credit in the Claude Console.
+* **Retention:** Anthropic deletes API inputs and outputs within 30 days, with exceptions (usage policy violations: up to 2
+  years; legal requirements). Zero data retention needs a separate agreement. A privacy notice for other users must say this.
 
 ## What the agent can do (read-only by permission policy, not only by prompt)
 
@@ -235,6 +259,8 @@ text, audio, exception messages. Nothing is exported over the network.
   back. In every other setup the synthesised voice never leaves the machine either.
 * **To your model provider (via OpenCode):** the text transcript of each utterance, the tutor prompt, the tutor's replies, and any file
   text the agent reads from the context project.
+* **With the `api` backend, to Anthropic directly:** the transcript of each utterance, the tutor prompt and the kept history. For
+  the news button: a fixed question, from which Anthropic's web search tool makes a search query.
 * **Not collected:** no analytics, no CDN, nothing is reported to anyone (the optional telemetry above stays in a local file).
   Logs hold timings and model names only.
 
@@ -245,6 +271,8 @@ text, audio, exception messages. Nothing is exported over the network.
 - [ ] `state/` and `.env` are not world-readable (the app creates the token file with 0600).
 - [ ] Phone has a screen lock; if it is lost, `--rotate-token`.
 - [ ] You did not set `AI_TUTOR_AGENT` to a full-power agent.
+- [ ] With the `api` backend: `.env` is mode 600, the Claude account has prepaid credit without automatic top-up, and a spend
+      limit is set in the Console.
 - [ ] `AI_TUTOR_PUBLIC_HOST` is set to your `<machine>.<tailnet>.ts.net` name.
 - [ ] `~/.local/state/opencode/service.json` (OpenCode service URL + password, read by the "hang up" helper) is mode 600: the server
       warns at start and in `--check` if it is readable by group/others.

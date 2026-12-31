@@ -30,8 +30,9 @@ This is a conscious trade in favour of privacy.
   fast enough; otherwise audio goes to our own server only.
 - Anthropic deletes API inputs and outputs within 30 days, with exceptions (usage policy violations: up to 2 years;
   legal requirements). Zero data retention needs a separate agreement. The privacy notice must say this.
-- Any other service that receives conversation text would undo the reason for this decision. This includes tracing:
-  send Langfuse Cloud numbers only (latency, tokens, cost), no text. **To confirm.**
+- Any other service that receives conversation text would undo the reason for this decision. Tracing therefore goes
+  to a self-hosted Langfuse, not to Langfuse Cloud. Traces that hold text are another copy of the conversation: they
+  need the same consent and deletion as saved conversations.
 - The key is a secret that spends money: server side only, prepaid credit, no automatic top-up.
 - Keep the model call behind one small interface, so that the provider can be changed later.
 

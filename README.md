@@ -23,7 +23,9 @@ Polish version / wersja polska: [README.pl.md](README.pl.md)
 
 **Privacy in one sentence: your audio never leaves your machine.** Speech-to-text and text-to-speech are local; only the
 *text* of what you said and the tutor's text reply are sent to the model provider through OpenCode. The chat you see is
-kept in your browser ([reload](#reload-and-starting-over)); the conversation itself is in OpenCode's history on your computer. (Exception you have to
+kept in your browser ([reload](#reload-and-starting-over)); the conversation itself is in OpenCode's history on your computer
+(with the [Claude API backend](#the-claude-api-backend-ai_tutor_agentapi) the text goes to Anthropic directly and the history
+is a private file of the server). (Exception you have to
 switch on: with a [second machine as voice worker](#supertonic-voice-worker-telemetry-and-load-test) the reply text also goes to it.)
 A capable phone [recognises your speech itself](#speech-recognition-on-the-phone) (the default), so your audio mostly does not even leave it.
 The tutor's voice is machine-generated. No analytics, no CDN assets.
@@ -315,7 +317,10 @@ real environment variables win). The old prototype names still work as fallbacks
 | `AI_TUTOR_PORT` (`AL_VOICE_CALL_PORT`) | `8765` | server port (always bound to 127.0.0.1) |
 | `AI_TUTOR_AGENT_TIMEOUT` (`AL_VOICE_CALL_AGENT_TIMEOUT`) | `150` | seconds before a turn is aborted |
 | `AI_TUTOR_PUBLIC_HOST` | *(unset)* | **recommended behind `tailscale serve`**: the host name of the https link (`<machine>.<tailnet>.ts.net`). Other `Host` headers get **421** (also blunts DNS rebinding); the cookie is `Secure` whenever the host is not localhost. Unset = any host is served |
-| `AI_TUTOR_AGENT` (`AL_VOICE_CALL_AGENT`) | `ai-tutor-voice` | agent name for `opencode run --agent`. **Anything else = you own the permissions** |
+| `AI_TUTOR_AGENT` (`AL_VOICE_CALL_AGENT`) | `opencode` | the backend: `opencode`, or `api` for the [Claude API](#the-claude-api-backend-ai_tutor_agentapi). Any other value is an OpenCode agent name to use instead of `ai-tutor-voice` (**then you own the permissions**) |
+| `AI_TUTOR_ANTHROPIC_API_KEY` | *(none)* | key of the `api` backend. Never logged, never sent to the browser, not passed to child processes |
+| `AI_TUTOR_API_DAILY_TURNS` / `AI_TUTOR_API_DAILY_USD` | `200` / `0.50` | hard daily limits of the `api` backend (`0` = send nothing) |
+| `AI_TUTOR_API_HISTORY_CHARS` | `24000` | how much of the conversation the `api` backend keeps and sends (2000..200000) |
 | `AI_TUTOR_AGENT_DIR` | `~/.config/opencode/agents` | where the agent file is installed |
 | `AI_TUTOR_OPENCODE_BIN` | *(searched, see below)* | full path to `opencode`. When set it is the **only** candidate: a wrong value is reported, not silently ignored |
 | `AI_TUTOR_OPENCODE_STANDALONE` | `0` | `1` = `opencode run --standalone` (private server per turn; slower, isolated) |
@@ -344,6 +349,39 @@ real environment variables win). The old prototype names still work as fallbacks
 | `AI_TUTOR_WORKER_TIMEOUT` / `AI_TUTOR_WORKER_COOLDOWN` | `8` / `30` | seconds per sentence before it is spoken locally / seconds a failed worker is left alone |
 | `AI_TUTOR_WORKER_HOST` / `AI_TUTOR_WORKER_PORT` / `AI_TUTOR_WORKER_QUEUE` | `127.0.0.1` / `8766` / `4` | worker side: bind address, port, requests held at once (more get `503`) |
 | `AI_TUTOR_TELEMETRY` / `AI_TUTOR_TELEMETRY_FILE` | `off` / `<state>/telemetry.jsonl` | `jsonl` or `console`: OpenTelemetry spans and metrics |
+
+### The Claude API backend (`AI_TUTOR_AGENT=api`)
+
+Instead of OpenCode, the server can call the Claude API itself ([ADR 0005](docs/adr/0005-claude-api-directly.md)). The default
+is still OpenCode.
+
+```bash
+# in .env (chmod 600)
+AI_TUTOR_ANTHROPIC_API_KEY=...     # a key from the Claude Console; use prepaid credit without automatic top-up
+AI_TUTOR_AGENT=api
+```
+
+Then `scripts/setup.sh` (or `uv pip install --require-hashes -r requirements.txt`, for the `anthropic` package), `python -m
+ai_tutor --check`, and restart the server.
+
+* **Models:** Haiku (`claude-haiku-5-5`, the default) or Sonnet (`claude-sonnet-5-6`). A browser where you once chose a model
+  keeps that choice.
+* **Effort:** Low / Medium / High are the API's `output_config.effort`; **Default** means Low here (or `AI_TUTOR_EFFORT`).
+* **Memory:** the server keeps the conversation in `state/conversations/` (mode 600). About the last 24,000 characters are sent
+  with a turn (`AI_TUTOR_API_HISTORY_CHARS`); older turns are dropped, without a notice on the page. **New conversation** and
+  **Sign out** delete the file.
+* **Cost:** billed per token to your API key. Every request has a log line with token counts and an estimated cost. A hard daily
+  cap stops sending: `AI_TUTOR_API_DAILY_TURNS` (200) and `AI_TUTOR_API_DAILY_USD` (0.50). Nothing is retried.
+* **News:** the news button reads **What's in the news?**: one web search ($0.01 plus tokens), sent without your conversation,
+  your name or your language. The links under the reply are what the search returned; the reply usually does not say which one it
+  used. Web search has to be allowed for your organisation in the Claude Console.
+* **Not available compared with OpenCode:** reading your context project (`AI_TUTOR_CONTEXT_DIR`): no questions about your
+  notes, CV or projects, **What's new in my project?** is gone and Interview mode is not grounded in your material. Also no
+  instructions from your OpenCode configuration, no `AI_TUTOR_MODEL_*` ids, no automatic fallback to another model, and the
+  conversation cannot be opened in OpenCode.
+* **Privacy:** Anthropic receives the text of each turn, the tutor instructions and the kept history. It deletes API inputs and
+  outputs within 30 days, with exceptions (usage policy violations: up to 2 years; legal requirements). Anyone else who uses
+  your instance should be told this.
 
 ### Speech recognition on the phone
 
@@ -534,7 +572,7 @@ checksum downloader, and the end-phrase endpoints (`/api/segment`, `/api/text-tu
 * Tested only with Python 3.10 on Linux x86_64 (WSL2 Ubuntu) and OpenCode 2.4.5; the pip fallback of `setup.sh` was exercised only up to `pip install -r requirements.txt` in a uv-made venv (the test machine has no `python3-venv`).
 * The Windows Task Scheduler auto-start idea and WSL NAT-mode port forwarding are **untested**; `tailscale serve` was verified on Windows with WSL mirrored networking (Tailscale 1.84.2).
 * The systemd unit was generated and syntax-read, but `systemctl --user enable --now` was not executed on the build machine (see [troubleshooting](docs/troubleshooting.md#a-note-on-systemd-analyze-on-wsl) for why).
-* One conversation (one OpenCode session) at a time, one turn at a time, one user.
+* One conversation at a time, one turn at a time, one user.
 * The fallback Piper voice `en_US-lessac-medium` is **research-use-only** data - see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## 8. License

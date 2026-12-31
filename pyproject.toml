@@ -18,9 +18,10 @@ classifiers = [
     "Operating System :: POSIX :: Linux",
     "Topic :: Education",
 ]
-# Direct dependencies, pinned to the versions that are known to work. The full resolved set (39 packages) is in
+# Direct dependencies, pinned to the versions that are known to work. The full resolved set (48 packages) is in
 # requirements.txt - `scripts/setup.sh` installs that file, then this package without dependencies.
 dependencies = [
+    "anthropic==2.25.0",            # the api backend (AI_TUTOR_AGENT=api)
     "faster-whisper==1.2.1",
     "kokoro-onnx==0.6.1",
     "piper-tts==1.8.0",

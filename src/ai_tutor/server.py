@@ -77,7 +77,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import agent as agentmod
-from . import agent_policy, auth, config, device_stt, prompts, speech_text, stt, telemetry, tts
+from . import agent_policy, api_agent, auth, claude_api, config, device_stt, prompts, speech_text, stt, telemetry, tts
 from .agent import (AgentError, DEFAULT_EFFORT, DEFAULT_MODEL, EFFORTS, MODEL_LABELS, MODELS, SessionStore,  # noqa: F401
                     log, parse_effort, parse_model, resolve_effort, run_agent_stream, voice_agent_problem)
 from .prompts import MODES, DEFAULT_MODE, build_prompt, normalize_mode  # noqa: F401
@@ -413,7 +413,7 @@ class App:
 
     def __init__(self, token: str, state_dir: Path, stt=stt_file, tts=tts_wav, agent=None, token_path: Path | None = None,
                  password_path: Path | None = None, epoch_path: Path | None = None,
-                 stt_assets: device_stt.Assets | None = None, session_alive=None):
+                 stt_assets: device_stt.Assets | None = None, session_alive=None, api=None):
         self.token = token
         self.stt_assets = stt_assets          # not None = the page may recognise speech on the device (docs/adr/0001)
         self.token_path = token_path          # when given, a rotated token file is picked up without a restart
@@ -432,15 +432,25 @@ class App:
         self._reload_auth_files(initial=True)
         self.state_dir = state_dir
         self.sessions = SessionStore(state_dir / "voice-call-session.json")
-        # (with an injected agent there is no OpenCode to ask)
-        self.session_alive = session_alive or (agentmod.session_alive if agent is None else lambda sid, cwd: True)
+        # the second backend (docs/adr/0005): the server keeps the conversation itself. Its history is also there with the
+        # OpenCode backend, so that "New conversation" / sign-out remove what an earlier run has stored.
+        self.history = api.history if api else api_agent.HistoryStore(state_dir / "conversations")
+        if api is None and agent is None and config.BACKEND == "api":
+            api = api_agent.ApiAgent(state_dir, history=self.history)
+        self.api = api
+        self.conversations = self.history if api else self.sessions      # what the tutor remembers
+        self.default_model = claude_api.DEFAULT_MODEL if api else DEFAULT_MODEL
+        # (with the api backend or an injected agent there is no OpenCode to ask)
+        self.session_alive = session_alive or (agentmod.session_alive if agent is None and api is None
+                                               else lambda sid, cwd: True)
         self.stt = stt
         self.tts = tts
         try:  # test doubles / old engines may take just (text)
             self._tts_params = frozenset(inspect.signature(tts).parameters)
         except (TypeError, ValueError):
             self._tts_params = frozenset()
-        self.agent = agent or (lambda text, mode, ping=None, model=DEFAULT_MODEL, info=None, effort="default":
+        self.agent = agent or (api.run if api else
+                               lambda text, mode, ping=None, model=DEFAULT_MODEL, info=None, effort="default":
                                run_agent_stream(text, mode, self.sessions, ping, model, info, effort))
         self.turn_lock = threading.Lock()
         self._restarts: deque[float] = deque()
@@ -485,16 +495,24 @@ class App:
     def remembered_conversation(self, login: str) -> str:
         """Id of the conversation the tutor really still remembers for this user, "" = none."""
         cwd = str(agent_policy.workdir_for(CONTEXT_DIR))
-        conv, sid = self.sessions.remembered(self._tag("session-owner"), login, cwd)
+        conv, sid = self.conversations.remembered(self._tag("session-owner"), login, cwd)
         if sid and not self.session_alive(sid, cwd):
             log("the stored voice session no longer exists in OpenCode: starting a new one")
-            self.sessions.forget(sid)
+            self.conversations.forget(sid)
             return ""
         return conv
 
     def claim_conversation(self, login: str) -> str:
         self.remembered_conversation(login)                 # drops a session that OpenCode no longer has
-        return self.sessions.claim(self._tag("session-owner"), login, str(agent_policy.workdir_for(CONTEXT_DIR)))
+        return self.conversations.claim(self._tag("session-owner"), login, str(agent_policy.workdir_for(CONTEXT_DIR)))
+
+    def forget_conversation(self) -> None:
+        """"New conversation" and sign-out: whatever either backend keeps about the talk goes."""
+        self.sessions.clear()
+        self.history.clear()
+
+    def agent_problem(self) -> str | None:
+        return self.api.problem() if self.api else voice_agent_problem()
 
     # -- restart (POST /api/admin/restart)
     def restart_allowed(self) -> bool:
@@ -518,7 +536,7 @@ class App:
     def _do_restart(self) -> None:
         log("restart requested from the page: stopping agent runs and exiting cleanly (systemd restarts the service)")
         try:
-            n = agentmod.abort_all_runs(self.sessions)
+            n = self.api.abort_all() if self.api else agentmod.abort_all_runs(self.sessions)
             if n:
                 log(f"aborted {n} agent run(s)")
         except Exception as e:  # noqa: BLE001 - never block the exit
@@ -705,6 +723,14 @@ DEVICE_STT_ROUTES = {"/stt-client.js": "stt-client.js", "/stt-worker.js": "stt-w
 STT_WORKER_CSP = ("default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; base-uri 'none'; "
                   "form-action 'none'; frame-ancestors 'none'")
 STT_CACHE_CONTROL = "private, max-age=31536000, immutable"     # versioned URLs, see device_stt
+
+# What differs on the page with the api backend: Haiku is the default model, and the news button asks about the news
+# (it cannot read a project folder). Replaced literally, so web/ stays valid for a server that does not do this.
+API_PAGE = (
+    (b'<option value="sonnet" selected>Sonnet (default)</option>', b'<option value="sonnet">Sonnet</option>'),
+    (b'<option value="haiku">Haiku (faster, lighter)</option>', b'<option value="haiku" selected>Haiku (default)</option>'),
+    (b">What's new in my project?</button>", b">What's in the news?</button>"),
+)
 
 LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>AI tutor</title>
@@ -945,10 +971,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/status":
                 return self._json(200, {
                     "ok": True,
-                    "session": bool(app.sessions.get()),
-                    "agent": AGENT_NAME, "agent_problem": voice_agent_problem(),
+                    "session": bool(app.conversations.get()), "backend": "api" if app.api else "opencode",
+                    "agent": "api" if app.api else AGENT_NAME, "agent_problem": app.agent_problem(),
                     "context": CONTEXT_DIR is not None, "tutor": TUTOR_NAME,
-                    "models": list(MODELS), "default_model": DEFAULT_MODEL,
+                    "models": list(MODELS), "default_model": app.default_model,
                     "efforts": list(EFFORTS), "default_effort": DEFAULT_EFFORT,
                     "max_utterance_s": MAX_UTTERANCE_SECONDS,
                     "end_phrase": app.end_phrase, "end_timeout_ms": app.end_timeout_ms,
@@ -962,7 +988,7 @@ class Handler(BaseHTTPRequestHandler):
                     "default": tts.default_voice().id,
                     "voices": [{"id": v.id, "label": v.label} for v in tts.available_voices()],
                     "modes": list(MODES), "default_mode": DEFAULT_MODE,
-                    "models": [{"id": k, "label": MODEL_LABELS[k]} for k in MODELS], "default_model": DEFAULT_MODEL,
+                    "models": [{"id": k, "label": MODEL_LABELS[k]} for k in MODELS], "default_model": app.default_model,
                     "efforts": list(EFFORTS), "default_effort": DEFAULT_EFFORT,
                     "end_phrase": app.end_phrase, "end_timeout_ms": app.end_timeout_ms,
                 })
@@ -981,15 +1007,15 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/call-visibility":
                 return self._call_visibility()
             if path == "/api/context-news":
-                if CONTEXT_DIR is None:      # feature off: nothing to ask about
+                if CONTEXT_DIR is None and not app.api:      # feature off: nothing to ask about
                     return self._reject_and_close(404, "no context project configured (AI_TUTOR_CONTEXT_DIR)")
                 return self._turn(news=True)
             if path == "/api/reset":
-                app.sessions.clear()
+                app.forget_conversation()
                 self._drain_small_body()
                 return self._json(200, {"ok": True})
             if path == "/api/logout":           # this browser forgets its cookie; the tutor forgets the conversation
-                app.sessions.clear()
+                app.forget_conversation()
                 self._drain_small_body()
                 return self._json(200, {"ok": True}, {"Set-Cookie": self._session_cookie("", 0)})
             if path == "/api/admin/restart":
@@ -1070,7 +1096,10 @@ class Handler(BaseHTTPRequestHandler):
             b64 = base64.b64encode(icon.read_bytes()).decode() if icon.is_file() else ""
             data = data.replace(b"__ICON__", b64.encode())
             data = data.replace(b"__TUTOR__", html.escape(TUTOR_NAME, quote=True).encode())
-            data = data.replace(b"__CONTEXT__", b"1" if CONTEXT_DIR is not None else b"0")
+            if self.app.api:
+                for old, new in API_PAGE:
+                    data = data.replace(old, new)
+            data = data.replace(b"__CONTEXT__", b"1" if CONTEXT_DIR is not None or self.app.api else b"0")
             data = data.replace(b"__STT__", b"1" if self.app.stt_assets else b"0")
         self._send(200, data, CONTENT_TYPES.get(f.suffix, "application/octet-stream"), csp=csp)
 
@@ -1186,7 +1215,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._reject_and_close(413, f"body too large (limit {MAX_TEXT_BODY} bytes)")
         if n > MAX_BODY_BYTES:
             return self._reject_and_close(413, f"body too large (limit {MAX_BODY_BYTES} bytes)")
-        model = parse_model(self.headers.get("X-Model"))
+        model = parse_model(self.headers.get("X-Model") or app.default_model)
         if model is None:   # the allowlist is the only way a model name reaches the command line
             return self._reject_and_close(400, "unknown model (allowed: " + ", ".join(MODELS) + ")")
         effort = parse_effort(self.headers.get("X-Effort"))
@@ -1224,8 +1253,9 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             try:
                 with telemetry.span("ai_tutor.turn"):
-                    self._run_turn(body, mode, t_in, voice_id, fixed_text=CONTEXT_NEWS_TEXT if news else user_text,
-                                   model=model, meta=meta, effort=effort)
+                    question = api_agent.NEWS_QUESTION if app.api else CONTEXT_NEWS_TEXT
+                    self._run_turn(body, mode, t_in, voice_id, fixed_text=question if news else user_text,
+                                   model=model, meta=meta, effort=effort, news=news)
                 self.wfile.write(b"0\r\n\r\n")
             except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
                 log("client went away mid-turn")
@@ -1371,7 +1401,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _run_turn(self, body: bytes, mode: str, t_in: float, voice_id: str | None = None,
                   fixed_text: str | None = None, model: str = DEFAULT_MODEL, meta: dict | None = None,
-                  effort: str = "default") -> None:
+                  effort: str = "default", news: bool = False) -> None:
         app = self.app
         try:
             voice = tts.resolve(voice_id)   # unknown / uninstalled ids fall back to the default
@@ -1412,7 +1442,8 @@ class Handler(BaseHTTPRequestHandler):
         reply_chars = 0
         tts_first_s: float | None = None
         agent_wait = 0.0
-        info: dict = {}
+        info: dict = {"news": True} if news else {}
+        chunks = None
         last_ping = [time.time()]
         voice_fallback: str | None = None    # why the voice worker could not speak a sentence (log only)
 
@@ -1475,7 +1506,7 @@ class Handler(BaseHTTPRequestHandler):
                         seq += 1
         except AgentError as e:
             agent_span.fail(type(e).__name__)
-            return self._emit({"type": "error", "message": str(e)})
+            return self._emit({"type": "error", "message": str(e), **({"chat": True} if getattr(e, "chat", False) else {})})
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             raise
         except Exception as e:  # noqa: BLE001
@@ -1483,9 +1514,20 @@ class Handler(BaseHTTPRequestHandler):
             log(f"agent crashed: {type(e).__name__}: {e}")
             return self._emit({"type": "error", "message": "the agent failed"})
         finally:
+            close = getattr(chunks, "close", None)      # a reply that was cut off is cancelled now, not at some later time
+            if close:
+                close()
+            usage = info.get("usage")                   # api backend: token counts and estimated cost, numbers only
+            if usage:
+                agent_span.set(cost_usd=info.get("cost_usd"), **usage)
             # duration = time spent waiting for the agent (the synthesis in between is not counted)
             agent_span.set(duration_s=round(agent_wait, 4), first_text_s=first_text)
             agent_span.end()
+        if info.get("sources"):                        # where a news reply comes from: shown, not spoken
+            label = "Sources: " if info.get("sources_cited") else "Web search results: "
+            self._emit({"type": "reply", "seq": seq, "spoken": False,
+                        "text": label + " · ".join(f"{title} {url}" for title, url in info["sources"])})
+            seq += 1
         timings["agent_first_text_s"] = round(first_text, 2) if first_text is not None else None
         timings["first_audio_s"] = round(first_audio, 2) if first_audio is not None else None
         timings["total_s"] = round(time.time() - t_in, 2)
@@ -1516,14 +1558,18 @@ class Handler(BaseHTTPRequestHandler):
             phrase_log = " " + " ".join(f"{k}={timings[k]}" for k in (
                 "end", "segments", "dropped", "seg_stt_ms_sum", "seg_stt_ms_max", "phrase_edits", "since_speech_end_ms",
                 "speech_end_to_first_audio_ms") if k in timings)
+        api_log = ""
+        if info.get("usage"):
+            timings.update(info["usage"], cost_usd=info.get("cost_usd"))
+            api_log = " backend=api " + api_agent.usage_log(info)
         self._emit({"type": "done", "timings": timings})
         # one line per turn, numbers and names only: never the transcript, the reply, the token or audio
         log("turn model={} effort={} mode={} stt_ms={} agent_first_text_ms={} agent_total_ms={} tts_first_ms={} "
-            "first_audio_ms={} total_ms={} sentences={} reply_chars={}{}{}".format(
+            "first_audio_ms={} total_ms={} sentences={} reply_chars={}{}{}{}".format(
                 used, timings["effort"], mode, timings.get("stt_ms", "-"), timings["agent_first_text_ms"], timings["agent_total_ms"],
                 timings["tts_first_ms"], timings["first_audio_ms"], round(1000 * timings["total_s"]), seq, reply_chars,
                 (" fallback=1" if info.get("fallback") else "")
-                + (f" voice_fallback={voice_fallback}" if voice_fallback else ""), phrase_log))
+                + (f" voice_fallback={voice_fallback}" if voice_fallback else ""), phrase_log, api_log))
 
 
 def make_server(app: App, port: int) -> ReusableServer:
@@ -1594,19 +1640,27 @@ def preflight() -> tuple[bool, list[str]]:
                  f"{'/'.join(EFFORTS[1:])} per turn)")
     lines.append("info restart from the page: " + ("available (running under systemd)" if running_under_systemd()
                                                      else "only when started as a systemd service (scripts/install-service.sh)"))
-    lookup = agentmod.opencode_lookup()
-    row(lookup.found, "opencode binary: " + lookup.message())
-    problem = voice_agent_problem()
-    row(problem is None, f"agent '{AGENT_NAME}': {problem or 'installed'}")
-    if AGENT_NAME == agentmod.MANAGED_AGENT:
-        try:
-            from . import agent_policy
-            fresh, msg = agent_policy.status(CONTEXT_DIR)
-            if not fresh and problem is None:
-                lines.append("warn " + msg)
-        except Exception as e:  # noqa: BLE001
-            lines.append(f"warn could not compare the agent file with the template: {e}")
-    if CONTEXT_DIR is None:
+    if config.BACKEND == "api":
+        problem = api_agent.ApiAgent(state_dir_default()).problem()
+        row(problem is None, f"Claude API backend: {problem or 'API key set, anthropic package installed'}")
+        lines.append(f"info daily limit: {config.API_DAILY_TURNS} replies, ${config.API_DAILY_USD:.2f} "
+                     "(AI_TUTOR_API_DAILY_TURNS / _USD)")
+    else:
+        lookup = agentmod.opencode_lookup()
+        row(lookup.found, "opencode binary: " + lookup.message())
+        problem = voice_agent_problem()
+        row(problem is None, f"agent '{AGENT_NAME}': {problem or 'installed'}")
+        if AGENT_NAME == agentmod.MANAGED_AGENT:
+            try:
+                from . import agent_policy
+                fresh, msg = agent_policy.status(CONTEXT_DIR)
+                if not fresh and problem is None:
+                    lines.append("warn " + msg)
+            except Exception as e:  # noqa: BLE001
+                lines.append(f"warn could not compare the agent file with the template: {e}")
+    if config.BACKEND == "api" and CONTEXT_DIR is not None:
+        lines.append("info context project: not used by the api backend (it has no file tools)")
+    elif CONTEXT_DIR is None:
         if "AI_TUTOR_CONTEXT_DIR" not in config.CONFIG_PROBLEMS:     # (else the FAIL row above says why)
             lines.append("info context project: off (AI_TUTOR_CONTEXT_DIR not set)")
     else:
@@ -1660,6 +1714,9 @@ def security_notes() -> list[str]:
     else:
         out.append("info AI_TUTOR_PUBLIC_HOST not set: any Host header is served and Secure cookies depend on it "
                    "(set it to your tailnet name, see docs/security.md)")
+    if config.BACKEND == "api":
+        out.append("info api backend: the text of your conversation is sent to Anthropic (docs/security.md)")
+        return out
     w = agentmod.service_file_warning()
     if w:
         out.append("warn " + w)
@@ -1798,6 +1855,8 @@ def main(argv: list[str] | None = None) -> int:
     if stt_line.startswith("warn"):
         print(stt_line, file=sys.stderr)
     app = App(token, state_dir, token_path=token_path, stt_assets=stt_assets)
+    if app.api and app.api.problem():
+        print("warn " + app.api.problem(), file=sys.stderr)
     try:
         srv = make_server(app, args.port)
     except OSError as e:
