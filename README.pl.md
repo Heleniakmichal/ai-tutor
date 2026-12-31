@@ -3,7 +3,7 @@
 **Anglojęzyczny lektor głosowy, do którego dzwonisz z telefonu.** Otwierasz prywatną stronę na telefonie z Androidem, dotykasz **Call**
 i rozmawiasz; lektor odpowiada głosem, delikatnie poprawia Twoje błędy i pamięta rozmowę. Wszystko działa na Twoim własnym komputerze:
 
-* rozpoznawanie mowy: **faster-whisper** (`small.en`, procesor, bez karty graficznej),
+* rozpoznawanie mowy: **Moonshine base** w przeglądarce telefonu (jednorazowe pobranie ok. 143 MB, dźwięk zostaje na urządzeniu); **faster-whisper** (`small.en`, procesor) na komputerze, gdy telefon jest za słaby lub jeszcze niegotowy,
 * „mózg” lektora: agent **[OpenCode](https://opencode.ai)** (domyślnie Claude Sonnet, tylko do odczytu dzięki polityce uprawnień),
 * głos lektora: **Kokoro** (domyślny, naturalny) albo **Piper** (szybki zapasowy),
 * telefon łączy się z komputerem przez **Tailscale** (`tailscale serve`, HTTPS, tylko Twoja sieć tailnet).
@@ -60,7 +60,7 @@ Więcej: [architektura](docs/architecture.md) · [model bezpieczeństwa](docs/se
 - [ ] **Uprawnienie do mikrofonu** dla Chrome (zezwól, gdy zapyta; albo Ustawienia -> Aplikacje -> Chrome -> Uprawnienia)
 - [ ] Bateria: Ustawienia -> Aplikacje -> Zarządzaj aplikacjami -> **Chrome** i **Tailscale** -> Oszczędzanie baterii -> **Bez ograniczeń** (oraz zezwól Tailscale na Autostart)
 - [ ] Opcjonalnie: menu Chrome -> **Dodaj do ekranu głównego**
-- [ ] **Podczas rozmowy trzymaj ekran włączony** - zablokowany ekran kończy połączenie
+- [ ] Rozmowa powinna trwać także przy wygaszonym ekranie lub innej aplikacji na wierzchu (**Pauza** w powiadomieniu rozłącza), ale Android nie gwarantuje tego stronie WWW i nie sprawdzono tego na telefonie: jeśli się urywa, trzymaj ekran włączony
 
 ### Opcjonalnie
 
@@ -136,8 +136,11 @@ scripts/show-link.sh --base-url https://<maszyna>.<tailnet>.ts.net
 
 1. Wyślij link na telefon prywatnie (notatka do siebie, menedżer haseł, `tailscale file cp`).
 2. Otwórz go **raz** w **Chrome** przy włączonym Tailscale. Token po `#t=` nigdy nie jest wysyłany na serwer: strona wymienia go na
-   bezpieczne ciasteczko (ważne 90 dni) i usuwa z paska adresu. Robi się to raz na przeglądarkę.
+   bezpieczne ciasteczko (ważne 90 dni) i usuwa z paska adresu. Robi się to raz na przeglądarkę. Strona najpierw informuje o pobraniu
+   rozpoznawania mowy (ok. 143 MB) - dotknij **Continue**.
 3. Dotknij **Call**, zezwól na mikrofon i zacznij mówić. **Turę kończysz słowami "that's over for now"** (patrz niżej). Kółko pokazuje: *Listening -> Hearing you -> Thinking -> mówi*.
+   Jeśli wstążki stoją w miejscu, urządzenie prosi o ograniczenie ruchu (na Androidzie: *Usuń animacje*): **Options** ->
+   **Voice animation** włącza je mimo to albo zostawia nieruchomy obraz; wybór jest zapamiętany w tej przeglądarce.
    Opcjonalnie: menu Chrome -> **Dodaj do ekranu głównego**. **Hang up** kończy rozmowę; **Mute** wycisza mikrofon.
 
 ### Opcje na stronie
@@ -216,7 +219,7 @@ systemctl --user disable ai-tutor       # nie uruchamiaj po zalogowaniu (z --now
 
 ### Z telefonu
 
-1. **Przycisk Restart na stronie (zalecane):** **Restart server** na dole strony -> potwierdź. Przerywa trwającą rozmowę, pokazuje *Restarting... (about 20 s)* i przeładowuje stronę, gdy serwer znów odpowiada. Działa tylko wtedy, gdy serwer jest usługą systemd (inaczej HTTP 409 z komunikatem).
+1. **Przycisk Restart na stronie (zalecane):** **Options** -> **Restart server** -> potwierdź. Przerywa trwającą rozmowę, pokazuje *Restarting... (about 20 s)* i przeładowuje stronę, gdy serwer znów odpowiada. Działa tylko wtedy, gdy serwer jest usługą systemd (inaczej HTTP 409 z komunikatem).
    **Przycisku Stop celowo nie ma:** zatrzymanego serwera nie da się uruchomić ze strony, którą sam serwuje.
 2. **Z aplikacji mobilnej OpenCode:** otwórz sesję agenta, który ma **dostęp do powłoki na tym komputerze**, i wyślij zwykłą wiadomość; agent wykona powyższe polecenia `systemctl --user` i odpowie.
 
@@ -345,12 +348,12 @@ Najpierw uruchom `.venv/bin/python -m ai_tutor --check`. Pełna tabela: [docs/tr
 * **Wolna pierwsza tura** -> modele ładują się przy pierwszym użyciu (serwer ładuje je zawczasu przy starcie); kolejne tury to ok. 5 s do pierwszego dźwięku.
 * **Moja fraza końcowa nie jest rozpoznawana** -> spójrz na przerywaną bańkę: pokazuje, co usłyszał Whisper. `small.en` może przekręcić krótką frazę przy Twoim akcencie; wybierz dłuższą, wyraźniejszą frazę (`AI_TUTOR_END_PHRASE=I have finished my turn now`), dotknij **Send** albo poczekaj na 10 s limit czasu. Szczegóły: [troubleshooting](docs/troubleshooting.md#my-end-phrase-is-not-recognised).
 * **Słowa nierozpoznane** -> model mowy jest wyłącznie angielski (`small.en`); **polskie słowa są rozpoznawane słabo** (wychodzą jako angielsko brzmiące domysły).
-* **Rozmowa urywa się po zablokowaniu ekranu** -> trzymaj ekran włączony; Chrome/Tailscale: bateria „Bez ograniczeń”.
+* **Rozmowa urywa się po zablokowaniu ekranu** -> Chrome/Tailscale: bateria „Bez ograniczeń”; jeśli nadal się urywa, trzymaj ekran włączony. W logu serwera widać, co się działo: `journalctl --user -u ai-tutor | grep 'call visibility'`.
 * **Wisi na „Thinking...” / 502 / nic nie odpowiada** -> patrz [Obsługa](#obsługa-start-restart-stop) (przycisk Restart, `systemctl --user restart ai-tutor`).
 
 ## 5. Bezpieczeństwo (skrót)
 
-* Nasłuchuje **tylko na 127.0.0.1**; każda ścieżka wymaga **tokenu** (fragment URL -> ciasteczko HttpOnly SameSite=Strict); limity żądań i rozmiarów; model z listy dozwolonych.
+* Nasłuchuje **tylko na 127.0.0.1**; każda ścieżka wymaga **tokenu** (fragment URL -> ciasteczko HttpOnly SameSite=Lax); limity żądań i rozmiarów; model z listy dozwolonych.
 * Udostępnianie wyłącznie przez **`tailscale serve`** (tylko tailnet). **Nigdy `tailscale funnel`.** Ustaw `AI_TUTOR_PUBLIC_HOST=<maszyna>.<tailnet>.ts.net`, żeby serwer odpowiadał tylko pod tą nazwą (i na localhost).
 * `requirements.txt` ma **przypięte hashe** i jest instalowany z `--require-hashes`; nietypowe pakiety (`httpx2`, `httpcore2`) opisuje [docs/security.md](docs/security.md#supply-chain).
 * `scripts/show-link.sh --rotate-token` unieważnia od razu wszystkie linki i ciasteczka (działający serwer zauważa zmianę natychmiast).

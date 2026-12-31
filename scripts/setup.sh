@@ -8,7 +8,7 @@
 #
 # What it does (idempotent - safe to re-run):
 #   1. creates the venv (uv if installed, otherwise python -m venv) and installs the hash-pinned requirements.txt (--require-hashes)
-#   2. downloads the speech models with SHA-256 verification (scripts/download_models.py)
+#   2. downloads the speech models (server and in-browser) with SHA-256 verification (scripts/download_models.py)
 #   3. writes .env (only if it does not exist yet) from the options you passed
 #   4. renders + installs the READ-ONLY OpenCode agent from agents/ai-tutor-voice.md.template
 #   5. runs `python -m ai_tutor --check`
@@ -86,7 +86,7 @@ else
 fi
 free_kb=$(df -Pk "$ROOT" | awk 'NR==2{print $4}')
 if [ "${free_kb:-0}" -lt 2500000 ]; then
-  echo "WARNING: less than ~2.5 GB free in $ROOT (venv ~0.6 GB + models ~0.9 GB + download temp files)."
+  echo "WARNING: less than ~2.5 GB free in $ROOT (venv ~0.6 GB + models ~1.0 GB + download temp files)."
 fi
 
 # ---------------------------------------------------------------- 1. venv + dependencies
@@ -192,6 +192,13 @@ if [ "$SKIP_MODELS" = 0 ]; then
   [ -n "$FROM_MODELS" ] && args+=(--from "$FROM_MODELS")
   for s in "${EXTRA_SETS[@]+"${EXTRA_SETS[@]}"}"; do args+=(--with "$s"); done
   "$PY" scripts/download_models.py "${args[@]+"${args[@]}"}"
+
+  say "Speech recognition in the browser (Moonshine base + runtime, ~143 MB), checksum-verified"
+  dev=(--only stt-browser)
+  [ -n "$MODELS_DIR" ] && dev+=(--models-dir "$MODELS_DIR")
+  [ -n "$FROM_MODELS" ] && dev+=(--from "$FROM_MODELS")
+  "$PY" scripts/download_models.py "${dev[@]}" ||
+    echo "note: not downloaded, so the server recognises all speech. Re-run scripts/setup.sh to try again."
 fi
 
 # ---------------------------------------------------------------- 4. read-only OpenCode agent

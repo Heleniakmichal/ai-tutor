@@ -13,8 +13,9 @@ now", env AI_TUTOR_END_PHRASE; silence timeout AI_TUTOR_END_TIMEOUT_MS) - a paus
        -> streamed back as NDJSON, so the browser starts speaking after the first sentence.
 
 Audio never leaves this machine: STT and TTS are local. Only the TEXT transcript (and the agent's
-reply) goes to the model provider through OpenCode. With AI_TUTOR_DEVICE_STT=1 (docs/adr/0001) the page may recognise
-speech itself and send the TEXT of a segment to POST /api/segment-text instead of its audio. With AI_TUTOR_WORKER_URL
+reply) goes to the model provider through OpenCode. By default (docs/adr/0001; AI_TUTOR_DEVICE_STT=0 turns it off) the
+page recognises speech itself when the device can, and sends the TEXT of a segment to POST /api/segment-text instead of
+its audio. With AI_TUTOR_WORKER_URL
 (docs/adr/0003) reply sentences also go to your own second machine, which synthesises some of them.
 Run:  python -m ai_tutor            (with the project venv; see README.md)
 
@@ -25,7 +26,7 @@ SECURITY MODEL (this controls an agent that can read files on this machine):
     the owner's password, and GET /api/auth-info, which says only {"password_enabled": bool};
   * the token is 256-bit random, generated once into <state>/voice-call-token (chmod 600),
     never logged, never in a query string. It travels in the URL *fragment* (not sent to
-    any server) and is exchanged once for an HttpOnly / SameSite=Strict cookie;
+    any server) and is exchanged once for an HttpOnly / SameSite=Lax cookie;
   * optional PASSWORD (python -m ai_tutor --set-password; see auth.py): only a salted scrypt hash is stored
     (<state>/voice-call-password, chmod 600), never plaintext and never from .env/the environment. Password attempts
     have their own, stricter throttle (exponential lockout per client hint + a global ceiling, at most 2 KDFs at a
@@ -36,6 +37,8 @@ SECURITY MODEL (this controls an agent that can read files on this machine):
   * a transcript from the browser (/api/segment-text) is untrusted input like any typed text: same auth, same-origin,
     rate and size limits, same cleaning and hallucination guard as server recognition;
   * body size cap, utterance length cap, one turn at a time, turn + auth-failure rate limits;
+  * POST /api/call-visibility takes a few numbers and two state words from a list, for one log line about a call while
+    the page was hidden (same auth, same-origin, small body, rate limited; nothing else from it reaches the log);
   * the model (header X-Model) is picked from an allowlist (agent.MODELS); anything else is a 400; so is the reasoning
     effort (header X-Effort: default|low|medium|high, appended to the model id as an OpenCode variant `#low` ...);
   * POST /api/admin/restart (same auth + same-origin rules as every POST, rate limited, no body) makes the process exit
@@ -112,6 +115,8 @@ stt.MAX_INPUT_SECONDS = MAX_UTTERANCE_SECONDS  # enforced inside stt.transcribe
 # the end phrase (POST /api/text-turn), after a silence timeout, or via the Send button.
 MAX_SEGMENT_BYTES = 2 * 1024 * 1024     # one segment (the page cuts at 30 s; ~60 s of opus/aac is well below this)
 SEGMENTS_PER_MINUTE = 90                # a person cannot produce more than ~40 real segments a minute
+VISIBILITY_PER_MINUTE = 60              # one report per switch away from / back to a running call
+MAX_VISIBILITY_BODY = 512
 MAX_SEGMENTS_INFLIGHT = 4               # queued + running segment STT jobs (one shared Whisper thread)
 MAX_TEXT_CHARS = 4000                   # accumulated text of one turn
 MAX_TEXT_BODY = 32 * 1024               # JSON body of /api/text-turn (text + a few numbers)
@@ -191,6 +196,20 @@ def clean_text(raw: str) -> str:
     text = raw.encode("utf-8", "ignore").decode("utf-8")
     text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", " ", text)          # control chars -> space (newlines too)
     return re.sub(r"\s+", " ", text).strip()
+
+
+def visibility_line(body: bytes) -> str:
+    """The log line for one /api/call-visibility report. Only clamped integers and listed words get into it."""
+    try:
+        d = json.loads(body)
+        nums = {k: max(0, min(10 ** 7, int(d.get(k) or 0)))
+                for k in ("hidden", "ended", "hidden_s", "ticks", "gap_ms", "segs", "audio_clock")}
+    except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
+        raise TextTurnError(400, "not a visibility report") from None
+    words = {"ctx": ("running", "suspended", "interrupted", "closed"), "mic": ("live", "muted", "ended")}
+    states = {k: d.get(k) if d.get(k) in allowed else "?" for k, allowed in words.items()}
+    return ("call visibility hidden={hidden} hidden_s={hidden_s} ticks={ticks} gap_ms={gap_ms} segs={segs} "
+            "ctx={ctx} mic={mic} audio_clock={audio_clock} ended={ended}").format(**nums, **states)
 
 
 def parse_segment_text(body: bytes) -> tuple[str, dict]:
@@ -424,6 +443,7 @@ class App:
         self._auth_fails_by_hint: dict[str, deque[float]] = {}   # failures per client hint
         self._turns: deque[float] = deque()
         self._segments: deque[float] = deque()
+        self._visibility: deque[float] = deque()
         self.segment_slots = threading.BoundedSemaphore(MAX_SEGMENTS_INFLIGHT)
         self.end_phrase = END_PHRASE
         self.end_timeout_ms = END_TIMEOUT_MS
@@ -593,6 +613,16 @@ class App:
             self._segments.append(now)
             return True
 
+    def visibility_allowed(self) -> bool:
+        now = time.time()
+        with self._rl_lock:
+            while self._visibility and now - self._visibility[0] > 60:
+                self._visibility.popleft()
+            if len(self._visibility) >= VISIBILITY_PER_MINUTE:
+                return False
+            self._visibility.append(now)
+            return True
+
     # -- auth
     def check_credentials(self, authorization: str | None, cookie_header: str | None) -> str:
         """'ok' | 'bad' (credentials presented but wrong) | 'none'."""
@@ -615,6 +645,7 @@ CONTENT_TYPES = {
     ".js": "text/javascript; charset=utf-8",
     ".css": "text/css; charset=utf-8",
     ".png": "image/png",
+    ".woff2": "font/woff2",
     ".svg": "image/svg+xml",
 }
 STATIC_ROUTES = {
@@ -623,10 +654,14 @@ STATIC_ROUTES = {
     "/app.js": "app.js",
     "/vad.js": "vad.js",
     "/turn.js": "turn.js",
+    "/call-clock.js": "call-clock.js",
     "/sw.js": "sw.js",
     "/style.css": "style.css",
     "/icon-192.png": "icon-192.png",
     "/icon-512.png": "icon-512.png",
+    # self-hosted Courier Prime (SIL OFL 1.1, the licence text is web/fonts/OFL.txt)
+    **{f"/fonts/courier-prime-{subset}-{weight}.woff2": f"fonts/courier-prime-{subset}-{weight}.woff2"
+       for subset in ("latin", "latin-ext") for weight in (400, 700)},
 }
 # served only when on-device speech recognition is on (the page does not ask for them otherwise)
 DEVICE_STT_ROUTES = {"/stt-client.js": "stt-client.js", "/stt-worker.js": "stt-worker.js"}
@@ -638,14 +673,14 @@ STT_CACHE_CONTROL = "private, max-age=31536000, immutable"     # versioned URLs,
 
 LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>AI tutor</title>
-<style nonce="%(n)s">body{font-family:system-ui,sans-serif;background:#10141a;color:#e8eaed;display:flex;
+<style nonce="%(n)s">body{font-family:"Courier Prime","Courier New",Courier,monospace;background:#090b10;color:#eaeef4;display:flex;
 min-height:100vh;align-items:center;justify-content:center;margin:0}main{width:100%%;max-width:22rem;padding:1.5rem}
 input,button{font:inherit;width:100%%;box-sizing:border-box;padding:.7rem;border-radius:.5rem;border:1px solid #445;
-background:#1a212b;color:inherit;margin-top:.6rem}button{background:#2d7ff9;border:0}button:disabled{opacity:.5}
+background:#141922;color:inherit;margin-top:.6rem}button{background:#2563c9;border:0}button:disabled{opacity:.5}
 p{color:#9aa4b2}#m{min-height:2.8em}#m.err{color:#ff8a8f}.row{display:flex;gap:.5rem}.row input{flex:1;min-width:0}
-.row button{width:auto;background:#2b3441;padding:.7rem .9rem}details{margin-top:1.4rem;color:#9aa4b2}
+.row button{width:auto;background:#2b3442;padding:.7rem .9rem}details{margin-top:1.4rem;color:#9aa4b2}
 summary{cursor:pointer;padding:.4rem 0}[hidden]{display:none!important}</style></head>
-<body data-pw="%(pw)s"><main><h1>AI tutor</h1><p id="m"></p>
+<body data-pw="%(pw)s"><main><h1>AI tutor</h1>%(stt)s<p id="m"></p>
 <form id="pf" hidden><div class="row">
 <input id="p" type="password" name="password" autocomplete="current-password" inputmode="text" autocapitalize="off"
 autocorrect="off" spellcheck="false" enterkeyhint="go" maxlength="256" placeholder="password" aria-label="Password">
@@ -682,10 +717,22 @@ d.getElementById('pf').onsubmit=function(e){e.preventDefault();if(p.value)go({pa
 d.getElementById('tf').onsubmit=function(e){e.preventDefault();var v=tokenFrom(t.value);if(v)go({token:v},false)};
 d.getElementById('show').onclick=function(){var h=p.type==='password';p.type=h?'text':'password';
  this.textContent=h?'Hide':'Show';this.setAttribute('aria-pressed',h?'true':'false')};
-function fromHash(){var h=location.hash;if(h.indexOf('#t=')===0){var v=tokenFrom(h);history.replaceState(null,'',location.pathname);go({token:v},false)}}
+function fromHash(){var h=location.hash;if(h.indexOf('#t=')!==0)return;var v=tokenFrom(h),c=d.getElementById('go'),
+ pf=d.getElementById('pf');history.replaceState(null,'',location.pathname);
+ if(!c){go({token:v},false);return}
+ c.hidden=false;pf.hidden=alt.hidden=true;say('Your private link is ready.');
+ c.onclick=function(){c.hidden=true;alt.hidden=false;pf.hidden=!pw;go({token:v},false)}}
 window.addEventListener('hashchange',fromHash);fromHash();if(pw&&!location.hash)p.focus();
 })();
 </script></body></html>"""
+
+
+# Shown on the sign-in page while recognition in the browser is on: whoever does not want the download learns of it before
+# entering. The private link then waits for a tap instead of signing in at once.
+LOGIN_STT_NOTICE = (
+    "<p>This app downloads about %d MB of speech recognition once and runs it on your device (better on Wi-Fi). "
+    "When it runs there, your audio stays on your device. Until it is ready, or if your device is too slow, the server listens.</p>"
+    '<button id="go" type="button" hidden>Continue</button>')
 
 
 class ReusableServer(ThreadingHTTPServer):
@@ -773,7 +820,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Permissions-Policy", "microphone=(self), camera=(), geolocation=()")
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; "
+            "media-src blob:; "       # the silent audio that gives a call its Android notification (app.js)
             "connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; "
             "frame-ancestors 'none'" if not csp_extra else csp_extra,
         )
@@ -830,10 +878,14 @@ class Handler(BaseHTTPRequestHandler):
                 app.note_auth_failure(hint)
             self.close_connection = True if self.command == "POST" else self.close_connection
             if self.command in ("GET", "HEAD") and path == "/" and "text/html" in (self.headers.get("Accept") or ""):
+                site = self.headers.get("Sec-Fetch-Site") or ""
+                log(f"sign-in page shown: cookie={'stale' if state == 'bad' else 'none'} "
+                    f"fetch_site={site if site in ('none', 'same-origin', 'same-site', 'cross-site') else '-'}")
                 nonce = secrets.token_urlsafe(12)
                 csp = (f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
                        "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
-                page = LOGIN_HTML % {"n": nonce, "pw": "1" if app.password_enabled else "0"}
+                notice = LOGIN_STT_NOTICE % round(app.stt_assets.info()["total_bytes"] / 1e6) if app.stt_assets else ""
+                page = LOGIN_HTML % {"n": nonce, "pw": "1" if app.password_enabled else "0", "stt": notice}
                 return self._send(401, page.encode(), "text/html; charset=utf-8", csp=csp)
             return self._json(401, {"error": "unauthorized"})
 
@@ -881,6 +933,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._turn(text=True)
             if path == "/api/segment-text" and app.stt_assets:
                 return self._segment_text()
+            if path == "/api/call-visibility":
+                return self._call_visibility()
             if path == "/api/context-news":
                 if CONTEXT_DIR is None:      # feature off: nothing to ask about
                     return self._reject_and_close(404, "no context project configured (AI_TUTOR_CONTEXT_DIR)")
@@ -980,7 +1034,7 @@ class Handler(BaseHTTPRequestHandler):
                 icons.append({"src": uri, "sizes": size, "type": "image/png", "purpose": "any"})
         manifest = {
             "name": f"{TUTOR_NAME} - AI tutor", "short_name": TUTOR_NAME[:12], "start_url": "/", "scope": "/",
-            "display": "standalone", "background_color": "#10141a", "theme_color": "#10141a",
+            "display": "standalone", "background_color": "#090b10", "theme_color": "#090b10",
             "icons": icons,
         }
         self._send(200, json.dumps(manifest).encode(), "application/manifest+json")
@@ -1022,7 +1076,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json(401, {"error": "unauthorized"})
 
     def _login_ok(self, how: str) -> None:
-        cookie = f"{COOKIE_NAME}={self.app.cookie}; Path=/; Max-Age={COOKIE_MAX_AGE}; HttpOnly; SameSite=Strict"
+        cookie = f"{COOKIE_NAME}={self.app.cookie}; Path=/; Max-Age={COOKIE_MAX_AGE}; HttpOnly; SameSite=Lax"
         if not self._is_local_host():
             cookie += "; Secure"
         log(f"sign-in ok via {how}")
@@ -1222,6 +1276,29 @@ class Handler(BaseHTTPRequestHandler):
             sp.set(duration_s=num["stt_ms"] / 1000, audio_s=num["audio_s"])
         self._segment_reply(text, reason, num["stt_ms"], num["audio_s"], "device")
 
+    def _call_visibility(self) -> None:
+        """POST /api/call-visibility: what happened to a running call while the page was hidden -> one log line."""
+        try:
+            n = int(self.headers.get("Content-Length") or "")
+        except ValueError:
+            return self._reject_and_close(411, "Content-Length required")
+        if n <= 0 or "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            return self._reject_and_close(400, "empty body")
+        if n > MAX_VISIBILITY_BODY:
+            return self._reject_and_close(413, f"body too large (limit {MAX_VISIBILITY_BODY} bytes)")
+        if not self.app.visibility_allowed():
+            return self._reject_and_close(429, "too many reports")
+        body = self._read_exact(n)
+        if body is None:
+            self.close_connection = True
+            return
+        try:
+            line = visibility_line(body)
+        except TextTurnError as e:
+            return self._reject_and_close(e.code, e.message)
+        log(line)
+        self._json(200, {"ok": True})
+
     def _client_gone(self) -> bool:
         """True when the browser closed the connection (hang-up / barge-in abort)."""
         try:
@@ -1404,6 +1481,19 @@ def make_server(app: App, port: int) -> ReusableServer:
 
 # --------------------------------------------------------------------------- CLI
 
+def load_device_stt() -> tuple[device_stt.Assets | None, str]:
+    """(files for recognition in the browser, or None = the server recognises everything; the `--check` line)."""
+    if not config.DEVICE_STT:
+        return None, "info on-device speech recognition: off (AI_TUTOR_DEVICE_STT=0), the server recognises speech"
+    try:
+        assets = device_stt.load()
+    except device_stt.Unavailable as e:
+        # nothing downloaded is a normal setup; a folder with missing or altered files is worth a warning
+        level = "warn" if (config.MODELS_DIR / device_stt.SET).exists() else "info"
+        return None, f"{level} on-device speech recognition: not available, the server recognises speech ({e})"
+    return assets, (f"ok   on-device speech recognition: on ({assets.info()['total_bytes'] / 1e6:.0f} MB first "
+                    "download per browser)")
+
 def state_dir_default() -> Path:
     return config.STATE_DIR
 
@@ -1435,14 +1525,7 @@ def preflight() -> tuple[bool, list[str]]:
         if ok and not why.startswith("supertonic:"):
             lines.append("warn AI_TUTOR_WORKER_URL is set but the default voice is not Supertonic, the only engine the "
                          "worker speaks (AI_TUTOR_TTS=supertonic:F1)")
-    if config.DEVICE_STT:
-        try:
-            a = device_stt.load()
-            row(True, f"on-device speech recognition: on ({a.info()['total_bytes'] / 1e6:.0f} MB first download per browser)")
-        except device_stt.Unavailable as e:
-            row(False, f"on-device speech recognition: {e}")
-    else:
-        lines.append("info on-device speech recognition: off (AI_TUTOR_DEVICE_STT)")
+    lines.append(load_device_stt()[1])
     if config.TELEMETRY != "off":
         lines.append(f"info telemetry: {config.TELEMETRY}" + (
             f" -> {config.TELEMETRY_FILE}" if config.TELEMETRY == "jsonl" else ""))
@@ -1660,12 +1743,9 @@ def main(argv: list[str] | None = None) -> int:
             print(note, file=sys.stderr)
     if config.EFFORT_PROBLEM:
         print("warn " + config.EFFORT_PROBLEM, file=sys.stderr)
-    stt_assets = None
-    if config.DEVICE_STT:
-        try:
-            stt_assets = device_stt.load()
-        except device_stt.Unavailable as e:      # the server recognition still works, so start anyway
-            print(f"warn on-device speech recognition is off: {e}", file=sys.stderr)
+    stt_assets, stt_line = load_device_stt()
+    if stt_line.startswith("warn"):
+        print(stt_line, file=sys.stderr)
     app = App(token, state_dir, token_path=token_path, stt_assets=stt_assets)
     try:
         srv = make_server(app, args.port)

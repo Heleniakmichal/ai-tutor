@@ -16,6 +16,8 @@
   var IDLE_RESTART_MS = 7000;       // while nobody speaks, restart the recorder (bounded pre-roll)
   var AFTER_PLAYBACK_MS = 250;      // let the tail of the tutor's voice fade before listening again
   var ACC_TICK_MS = 200;            // how often the hint / countdown / send decision is refreshed
+  var TICK_MS = 30;                 // the listening loop
+  var CLOCK_URL = '/call-clock.js';
 
   // Pass-through service worker (no caching), only so the browser offers a real "Install app".
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(function () {});
@@ -26,16 +28,17 @@
   var HAS_CONTEXT = meta('tutor-context') === '1';   // optional read-only context project configured on the server
   var $ = function (id) { return document.getElementById(id); };
   var el = {
-    orb: $('orb'), stateText: $('stateText'), log: $('log'), notice: $('notice'), timer: $('timer'),
+    orb: $('orb'), opts: $('opts'), stateText: $('stateText'), log: $('log'), notice: $('notice'), timer: $('timer'),
     call: $('callBtn'), mute: $('muteBtn'), mode: $('mode'), model: $('model'), effort: $('effort'), restart: $('restartBtn'), voice: $('voice'), barge: $('barge'), reset: $('resetBtn'), news: $('newsBtn'),
-    accBar: $('accBar'), accHint: $('accHint'), send: $('sendBtn'), clear: $('clearBtn'), phrase: $('phrase')
+    accBar: $('accBar'), accHint: $('accHint'), send: $('sendBtn'), clear: $('clearBtn'), phrase: $('phrase'), anim: $('anim'), animNote: $('animNote')
   };
 
   el.news.hidden = !HAS_CONTEXT;                    // the button only exists with a context project
 
   var st = {
     state: 'idle', muted: false, ctx: null, stream: null, analyser: null, buf: null, bytes: null,
-    vadTimer: null, lastTick: 0, clockTimer: null, callStart: 0,
+    vadTimer: null, lastTick: 0, lastFrame: 0, micSrc: null, micNode: null, clockTimer: null, callStart: 0,
+    hidden: null,                            // during a call with the page hidden: what happened meanwhile (numbers)
     rec: null, recChunks: [], recStart: 0, recMime: Vad.pickRecorderMime(window.MediaRecorder), hearStart: 0,
     turnId: 0, abort: null, streamDone: true, pending: 0, playChain: Promise.resolve(), nextTime: 0,
     sources: new Set(), alBubble: null, wake: null, turnModel: '', turnEffort: '', restarting: false,
@@ -43,19 +46,129 @@
     acc: Turn.createAccumulator({}), accGen: 0, segCtl: new Set(), segVoiced: 0, swapping: false,
     liveBubble: null, lastAccTick: 0, serverPhrase: Turn.DEFAULT_PHRASE, textTurn: false,
     turnInfo: null,
-    outAnalyser: null, outBuf: null          // loudness of the tutor's voice (drives the curve; not the mic analyser)
+    outAnalyser: null, outBuf: null          // loudness of the tutor's voice (drives the ribbons; not the mic analyser)
   };
   var vadListen = Vad.createVad({ startMs: 120, endSilenceMs: SEGMENT_SILENCE_MS, minVoicedMs: 350 });
   var vadBarge = Vad.createVad({ startMs: 350, endSilenceMs: 800, minVoicedMs: 350, startMult: 3, startFloor: 0.05 });
 
   // On-device speech recognition (stt-client.js): loaded only when the server offers it, otherwise `stt` stays null and
-  // every segment goes to the server as audio.
-  var stt = null;
+  // every segment goes to the server as audio. It is told about calls, so that its setup stays out of their way.
+  var stt = null, inCall = false;
+  function setInCall(value) { inCall = value; if (stt && stt.setInCall) stt.setInCall(value); }
   if (meta('tutor-stt') === '1') {
     var sttScript = document.createElement('script');
     sttScript.src = '/stt-client.js';
-    sttScript.onload = function () { stt = window.TutorStt.create(); };
+    sttScript.onload = function () { stt = window.TutorStt.create({ inCall: inCall }); };
     document.head.appendChild(sttScript);
+  }
+
+  // ---------------------------------------------------------------- the call's clock
+  // A hidden page (other app, screen off) gets its timers about once a second, later once a minute. So the listening loop
+  // is driven by the audio thread (call-clock.js as an AudioWorklet), with a dedicated worker as the second clock and for
+  // the call's timeouts. The page's own timers remain only for a browser (or an older server) without them.
+  var clockWorker = null, timers = {}, timerSeq = 0;
+  function startClockWorker() {
+    stopClockWorker();
+    try {
+      clockWorker = new Worker(CLOCK_URL);
+      clockWorker.onmessage = function (e) { if (e.data.tick) poll(); else fire(e.data.id); };
+      clockWorker.onerror = function () { stopClockWorker(); };
+      clockWorker.postMessage({ every: TICK_MS });
+    } catch (e) { clockWorker = null; }
+  }
+  function stopClockWorker() { if (clockWorker) clockWorker.terminate(); clockWorker = null; }
+  function after(ms, fn) {          // setTimeout that keeps its time in a hidden page -> id for cancel()
+    var id = ++timerSeq;
+    timers[id] = { fn: fn, page: setTimeout(function () { fire(id); }, ms) };   // whichever comes first
+    if (clockWorker) clockWorker.postMessage({ after: ms, id: id });
+    return id;
+  }
+  function fire(id) { var t = timers[id]; if (t) { cancel(id); t.fn(); } }
+  function cancel(id) { if (timers[id]) { clearTimeout(timers[id].page); delete timers[id]; } }
+  function startAudioClock(ctx, src) {
+    if (!ctx.audioWorklet || !window.AudioWorkletNode) return;
+    ctx.audioWorklet.addModule(CLOCK_URL).then(function () {
+      if (st.ctx !== ctx) return;                                   // hung up meanwhile
+      var node = new AudioWorkletNode(ctx, 'mic-level'), silent = ctx.createGain();
+      silent.gain.value = 0;                                        // connected only so that the node keeps running
+      src.connect(node); node.connect(silent); silent.connect(ctx.destination);
+      node.port.onmessage = function (e) {
+        if (st.ctx !== ctx) return;
+        st.lastFrame = performance.now();
+        tick(e.data.rms, e.data.ms);
+      };
+      st.micNode = node;
+    }).catch(function (e) { console.warn('no audio clock:', e.message); });
+  }
+  function resumeAudio() {
+    if (!st.ctx || st.ctx.state === 'running' || st.ctx.state === 'closed') return;
+    try { var p = st.ctx.resume(); if (p && p.catch) p.catch(function () {}); } catch (e) { /* ignore */ }
+  }
+
+  // ---------------------------------------------------------------- Android: the call as playing media
+  // A playing media element gives the call a notification (pause there = hang up), and the system is less eager to stop a
+  // page that plays. WebAudio alone does neither. What it plays is silence.
+  var keeper = null;
+  function silentWav() {                                            // 10 s (under 5 s there is no notification)
+    var n = 80000, bytes = new Uint8Array(44 + n), v = new DataView(bytes.buffer);
+    [[0, 'RIFF'], [8, 'WAVEfmt '], [36, 'data']].forEach(function (p) {
+      for (var i = 0; i < p[1].length; i++) bytes[p[0] + i] = p[1].charCodeAt(i);
+    });
+    v.setUint32(4, 36 + n, true); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, 8000, true); v.setUint32(28, 8000, true); v.setUint16(32, 1, true); v.setUint16(34, 8, true);
+    v.setUint32(40, n, true);
+    bytes.fill(128, 44);                                            // 8 bit: 128 = silence
+    return new Blob([bytes], { type: 'audio/wav' });
+  }
+  function playKeeper() {
+    if (!keeper) return;
+    var p = keeper.play(); if (p && p.catch) p.catch(function () { /* an older server's policy blocks it */ });
+  }
+  function startNotification() {
+    if (!/Android/.test(navigator.userAgent)) return;
+    stopNotification();
+    keeper = new Audio(URL.createObjectURL(silentWav()));
+    keeper.loop = true;
+    playKeeper();
+    var ms = navigator.mediaSession;
+    if (!ms) return;
+    try {
+      ms.metadata = new MediaMetadata({ title: 'Call with ' + TUTOR, artist: 'Pause to hang up',
+        artwork: [{ src: '/icon-192.png', sizes: '192x192', type: 'image/png' }] });
+      ms.playbackState = 'playing';
+    } catch (e) { /* optional */ }
+    ['pause', 'stop', 'hangup'].forEach(function (a) { try { ms.setActionHandler(a, hangUp); } catch (e) { /* not known here */ } });
+  }
+  function stopNotification() {
+    if (!keeper) return;
+    keeper.pause(); URL.revokeObjectURL(keeper.src); keeper.removeAttribute('src'); keeper.load(); keeper = null;
+    var ms = navigator.mediaSession;
+    if (!ms) return;
+    ['pause', 'stop', 'hangup'].forEach(function (a) { try { ms.setActionHandler(a, null); } catch (e) { /* ignore */ } });
+    try { ms.metadata = null; ms.playbackState = 'none'; } catch (e) { /* optional */ }
+  }
+
+  // ---------------------------------------------------------------- what happened while hidden (one server log line)
+  function micState() {
+    var t = st.stream && st.stream.getAudioTracks()[0];
+    return !t || t.readyState === 'ended' ? 'ended' : t.muted ? 'muted' : 'live';
+  }
+  function noteStates() {           // remember trouble that may be over by the time the page is looked at again
+    if (!st.hidden) return;
+    if (st.ctx && st.ctx.state !== 'running') st.hidden.ctx = st.ctx.state;
+    if (micState() !== 'live') st.hidden.mic = micState();
+  }
+  function reportVisibility(hidden, ended) {
+    var h = st.hidden, now = performance.now();
+    if (!h) return;
+    var body = {
+      hidden: hidden ? 1 : 0, ended: ended ? 1 : 0, hidden_s: Math.round((now - h.since) / 1000), ticks: h.ticks,
+      gap_ms: Math.round(h.ticks || !hidden ? Math.max(h.gap, now - st.lastTick) : 0), segs: h.segs,
+      ctx: h.ctx || (st.ctx ? st.ctx.state : 'closed'), mic: h.mic || micState(),
+      audio_clock: st.lastFrame && now - st.lastFrame < 2000 ? 1 : 0
+    };
+    fetch('/api/call-visibility', { method: 'POST', credentials: 'same-origin', keepalive: true,
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(function () { /* a log line only */ });
   }
 
   // ---------------------------------------------------------------- settings
@@ -110,10 +223,14 @@
     el.voice.value = has ? want : d.default;
   }).catch(function () { /* voice list is optional */ });
 
-  // ---------------------------------------------------------------- voice curve (top bar)
-  // A rainbow line. It moves only while the tutor speaks (height follows the real loudness of the played voice)
-  // and while thinking (a small ripple travels along it); otherwise it eases to an almost flat line and the
-  // animation loop stops. No loop either when the page is hidden or the user prefers reduced motion.
+  // ---------------------------------------------------------------- voice ribbons (the hero picture)
+  // Translucent ribbons whose height follows the loudness of the microphone while you talk and of the played voice
+  // while the tutor speaks. Drawn by the GPU (WebGL): the page only sets a few numbers per frame, so speech recognition
+  // on the same phone does not make it stutter. Without hardware WebGL a simpler 2D-canvas painter takes over.
+  // Motion is time based with a steady frame rhythm (never tied to the audio level). No loop at all when idle / muted
+  // (after easing out), when the page is hidden or when the animation is switched off ("Voice animation" in Options):
+  // then it is one fixed shape and the state only changes its brightness. The radial grid behind is a second canvas,
+  // drawn only when the size changes.
   function readOutRms() {
     var an = st.outAnalyser, buf = st.outBuf, sum = 0, i, v;
     if (!an) return 0;
@@ -122,72 +239,269 @@
     for (i = 0; i < buf.length; i++) { v = isFloat ? buf[i] : (buf[i] - 128) / 128; sum += v * v; }
     return Math.sqrt(sum / buf.length);
   }
-  function createCurve(canvas) {
-    var g = canvas.getContext('2d');
-    var REST = { idle: 0.05, muted: 0.03, listening: 0.1, hearing: 0.18, thinking: 0.05, speaking: 0.07 };
-    var motion = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : { matches: false };
-    var state = 'idle', raf = 0, last = 0, time = 0, level = 0, amp = REST.idle, alpha = 0.35, w = 0, h = 0, dpr = 1;
-    function targetAlpha() { return state === 'idle' || state === 'muted' ? 0.35 : state === 'speaking' ? 1 : 0.8; }
-    function moving() { return state === 'speaking' || state === 'thinking'; }
-    function draw() {
-      if (!g || !w || !h) return;
-      var still = motion.matches;
-      var a = still ? (state === 'speaking' ? 0.55 : REST[state]) : amp;
-      var half = h / 2 - 3, i, x, y, env, grad, hue = time * 18;          // one full colour cycle in 20 s
-      var ripple = state === 'thinking' && !still ? (time / 1.8 % 1) * 1.4 - 0.2 : null;
-      g.setTransform(dpr, 0, 0, dpr, 0, 0);
-      g.clearRect(0, 0, w, h);
-      grad = g.createLinearGradient(0, 0, w, 0);
-      for (i = 0; i <= 6; i++) grad.addColorStop(i / 6, 'hsl(' + Math.round((hue + i * 55) % 360) + ',90%,64%)');
-      g.beginPath();
-      for (i = 0; i <= 96; i++) {
-        x = i / 96;
-        env = Math.sin(Math.PI * x);                                      // both ends stay on the middle line
-        y = a * env * (0.62 * Math.sin(x * 8.2 - time * 2.6) + 0.28 * Math.sin(x * 17 + time * 1.9 + 1.7) +
-                       0.14 * Math.sin(x * 26 - time * 3.3));
-        if (ripple !== null) y += 0.4 * Math.exp(-Math.pow((x - ripple) / 0.09, 2)) * Math.sin((x - ripple) * 40);
-        if (i) g.lineTo(x * (w - 4) + 2, h / 2 + half * y); else g.moveTo(2, h / 2 + half * y);
+  // colour from -> to, waves across the width, drift speed (sign = direction), phase, twist, height, centre
+  // mostly blues, with violet and pink as the accent
+  var RIBBONS = [
+    { a: [34, 190, 245], b: [37, 110, 246], f: 11.5, s: 1.3, p: 0.3, tw: 1.3, k: 1.0, c: 0.46 },
+    { a: [37, 90, 255], b: [59, 84, 235], f: 9.0, s: -0.9, p: 2.2, tw: 1.7, k: 0.92, c: 0.55 },
+    { a: [79, 90, 246], b: [160, 120, 230], f: 13.5, s: 1.0, p: 4.1, tw: 1.2, k: 0.84, c: 0.5 },
+    { a: [40, 140, 255], b: [29, 78, 216], f: 15.5, s: -1.5, p: 1.1, tw: 1.0, k: 0.66, c: 0.42 },
+    { a: [120, 200, 255], b: [120, 150, 255], f: 7.5, s: 0.7, p: 5.3, tw: 0.9, k: 0.55, c: 0.6 }
+  ];
+
+  // Each ribbon is one triangle strip: the vertex shader places its two outlines, the fragment shader paints the sheet,
+  // the two edge lines and their glow from the distance to the outlines.
+  var VERTEX = [
+    'precision highp float;',
+    'attribute vec2 p;',                  // across the width 0..1, upper (-1) or lower (1) side of the strip
+    'uniform vec2 size; uniform float time, amp, head, height, centre; uniform vec4 wave;',   // wave: f, s, phase, twist
+    'varying vec3 v; varying vec2 steep;',
+    'vec2 outline(float x) {',
+    '  float d = (x - centre - 0.09 * sin(time * 0.37 + wave.z)) / 0.29;',
+    '  float swell = (x - head) / 0.1;',
+    '  float env = exp(-d * d) * sqrt(max(0.0, sin(3.14159265 * x))) * (amp + 0.45 * exp(-swell * swell));',
+    '  float u = 0.68 * sin(x * wave.x - time * wave.y * 2.0 + wave.z) + 0.32 * sin(x * wave.x * 1.83 + time * wave.y * 1.3 + wave.z * 2.3);',
+    '  float w = 0.68 * sin(x * wave.x - time * wave.y * 2.0 + wave.z + wave.w) + 0.32 * sin(x * wave.x * 1.52 + time * wave.y + wave.z);',
+    '  return vec2(size.y * 0.5 - height * env * u - 1.0, size.y * 0.5 - height * env * w * 0.55 + 1.0);',
+    '}',
+    'void main() {',
+    '  vec2 a = outline(p.x), slope = (outline(p.x + 0.006) - a) / (0.006 * size.x);',
+    '  steep = sqrt(1.0 + slope * slope);',
+    '  float room = 14.0 * max(steep.x, steep.y);',
+    '  float y = p.y < 0.0 ? min(a.x, a.y) - room : max(a.x, a.y) + room;',
+    '  v = vec3(p.x, y - a.x, y - a.y);',
+    '  gl_Position = vec4(p.x * 2.0 - 1.0, 1.0 - 2.0 * y / size.y, 0.0, 1.0);',
+    '}'].join('\n');
+  var FRAGMENT = [
+    'precision mediump float;',
+    'uniform vec3 from, to; uniform float alpha;',
+    'varying vec3 v; varying vec2 steep;',
+    'void main() {',
+    '  float up = abs(v.y) / steep.x, low = abs(v.z) / steep.y, thick = abs(v.y - v.z);',
+    '  float sheet = step(sign(v.y) * sign(v.z), 0.0) * (0.26 + 0.34 * exp(-min(up, low) / (0.22 * thick + 2.0)));',
+    '  float line = 0.60 * (1.0 - smoothstep(0.25, 1.35, up)) + 0.32 * (1.0 - smoothstep(0.25, 1.35, low));',
+    '  float glow = 0.17 * exp(-up / 4.5) + 0.06 * exp(-low / 3.5);',
+    '  float fade = 0.07 + 0.93 * smoothstep(0.0, 0.28, v.x) * (1.0 - smoothstep(0.72, 1.0, v.x));',
+    '  float a = min(1.0, alpha * fade * (sheet + line + glow));',
+    '  gl_FragColor = vec4(mix(from, to, 0.5 + 0.5 * cos(v.x * 12.5664)) * a, a);',
+    '}'].join('\n');
+
+  /* -> painter, or null without hardware WebGL. `redraw` is called after a lost context has come back. */
+  function glPainter(canvas, redraw) {
+    var gl = null, STEPS = 160, U = {}, size = [1, 1];
+    try {
+      gl = canvas.getContext('webgl', { antialias: false, depth: false, stencil: false, powerPreference: 'low-power',
+                                        failIfMajorPerformanceCaveat: true });    // software WebGL is slower than 2D
+      var gpu = gl && gl.getExtension('WEBGL_debug_renderer_info');   // some browsers do not call software "a caveat"
+      if (gpu && /swiftshader|llvmpipe|software/i.test(gl.getParameter(gpu.UNMASKED_RENDERER_WEBGL))) gl = null;
+    } catch (e) { /* no WebGL */ }
+    if (!gl) return null;
+    function shader(type, src) { var s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; }
+    function build() {
+      var prog = gl.createProgram(), data = [], i;
+      gl.attachShader(prog, shader(gl.VERTEX_SHADER, VERTEX));
+      gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, FRAGMENT));
+      gl.bindAttribLocation(prog, 0, 'p');
+      gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return false;
+      gl.useProgram(prog);
+      ['size', 'time', 'amp', 'head', 'height', 'centre', 'wave', 'from', 'to', 'alpha'].forEach(function (n) { U[n] = gl.getUniformLocation(prog, n); });
+      for (i = 0; i <= STEPS; i++) data.push(i / STEPS, -1, i / STEPS, 1);
+      gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+      gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);      // overlapping ribbons light each other up
+      return true;
+    }
+    if (!build()) return null;
+    var usable = true;
+    canvas.addEventListener('webglcontextlost', function (e) { e.preventDefault(); usable = false; });
+    canvas.addEventListener('webglcontextrestored', function () { usable = build(); redraw(); });
+    return {
+      interval: 1000 / 60,
+      resize: function (w, h) { size = [w, h]; },
+      draw: function (time, amps, alpha, head) {
+        if (!usable) return;
+        gl.viewport(0, 0, canvas.width, canvas.height);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.uniform2f(U.size, size[0], size[1]); gl.uniform1f(U.time, time); gl.uniform1f(U.alpha, alpha); gl.uniform1f(U.head, head);
+        RIBBONS.forEach(function (r, i) {
+          gl.uniform4f(U.wave, r.f, r.s, r.p, r.tw);
+          gl.uniform1f(U.height, size[1] * 0.56 * r.k); gl.uniform1f(U.centre, r.c); gl.uniform1f(U.amp, amps[i]);
+          gl.uniform3f(U.from, r.a[0] / 255, r.a[1] / 255, r.a[2] / 255);
+          gl.uniform3f(U.to, r.b[0] / 255, r.b[1] / 255, r.b[2] / 255);
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, (STEPS + 1) * 2);
+        });
       }
-      g.strokeStyle = grad; g.lineCap = 'round'; g.lineJoin = 'round';
-      var al = still ? targetAlpha() : alpha;
-      g.globalAlpha = al * 0.2; g.lineWidth = 6; g.stroke();             // soft glow
-      g.globalAlpha = al; g.lineWidth = 2.25; g.stroke();
+    };
+  }
+
+  /* The fallback: the same ribbons as filled paths on a 2D canvas, at half the frame rate. */
+  function flatPainter(canvas) {
+    var g = canvas.getContext('2d'), w = 0, h = 0, fills = [];
+    function ribbon(r, i, time, a, al, head) {
+      var N = 80, top = [], bot = [], j, x, env, d, swell, u, v, half = h * 0.56 * r.k;
+      for (j = 0; j <= N; j++) {
+        x = j / N; d = (x - r.c - 0.09 * Math.sin(time * 0.37 + r.p)) / 0.29; swell = (x - head) / 0.1;
+        env = Math.exp(-d * d) * Math.sqrt(Math.max(0, Math.sin(Math.PI * x))) * (a + 0.45 * Math.exp(-swell * swell));
+        u = 0.68 * Math.sin(x * r.f - time * r.s * 2 + r.p) + 0.32 * Math.sin(x * r.f * 1.83 + time * r.s * 1.3 + r.p * 2.3);
+        v = 0.68 * Math.sin(x * r.f - time * r.s * 2 + r.p + r.tw) + 0.32 * Math.sin(x * r.f * 1.52 + time * r.s + r.p);
+        top.push(x * w, h / 2 - half * env * u - 1);
+        bot.push(x * w, h / 2 - half * env * v * 0.55 + 1);
+      }
+      g.beginPath();
+      g.moveTo(top[0], top[1]);
+      for (j = 2; j < top.length; j += 2) g.lineTo(top[j], top[j + 1]);
+      for (j = bot.length - 2; j >= 0; j -= 2) g.lineTo(bot[j], bot[j + 1]);
+      g.closePath();
+      g.globalAlpha = al; g.fillStyle = fills[i]; g.fill();
+      g.strokeStyle = fills[i]; g.lineWidth = 1.3; g.stroke();
+    }
+    return {
+      interval: 1000 / 30,
+      resize: function (width, height) {
+        w = width; h = height;
+        fills = RIBBONS.map(function (r) {
+          var grad = g.createLinearGradient(0, 0, w, 0), a = 'rgba(' + r.a.join() + ',', b = 'rgba(' + r.b.join() + ',';
+          grad.addColorStop(0, b + '0.05)'); grad.addColorStop(0.25, a + '0.55)'); grad.addColorStop(0.5, b + '0.45)');
+          grad.addColorStop(0.75, a + '0.55)'); grad.addColorStop(1, b + '0.05)');
+          return grad;
+        });
+      },
+      draw: function (time, amps, alpha, head) {
+        if (!g || !w) return;
+        g.setTransform(canvas.width / w, 0, 0, canvas.height / h, 0, 0);
+        g.globalCompositeOperation = 'source-over';
+        g.clearRect(0, 0, w, h);
+        g.globalCompositeOperation = 'lighter';
+        g.lineJoin = 'round';
+        RIBBONS.forEach(function (r, i) { ribbon(r, i, time, amps[i], alpha, head); });
+        g.globalAlpha = 1;
+      }
+    };
+  }
+
+  function createRibbons(canvas, gridCanvas) {
+    var gg = gridCanvas.getContext('2d');
+    var MAX_PIXELS = 900000;                        // backing store limit for big / dense screens
+    // listening and hearing look alike on purpose: the switch at every pause must not make the picture jump
+    var REST = { idle: 0.3, muted: 0.08, listening: 0.24, hearing: 0.24, thinking: 0.24, speaking: 0.24 };
+    var ALPHA = { idle: 0.6, muted: 0.25, listening: 0.95, hearing: 0.95, thinking: 0.8, speaking: 1 };
+    var STILL_TIME = 2, STILL_AMP = 0.36;           // the one shape shown while the animation is off
+    var moving = false;                             // set by the "Voice animation" switch
+    var state = 'idle', raf = 0, last = 0, time = 2, level = 0, slow = 0, amp = REST.idle, alpha = ALPHA.idle;
+    var w = 0, h = 0, maxScale = 2, scale = 1, amps = [];
+    var tick = 0, ticks = 0, period = 1000 / 60, gaps = [], seen = 0, late = 0;      // the display's frame rhythm
+    var painter = glPainter(canvas, function () { draw(); });
+    if (!painter) {
+      if (!canvas.getContext('2d')) {                // taken by a WebGL context that did not work: a fresh canvas
+        var fresh = canvas.cloneNode(false); canvas.parentNode.replaceChild(fresh, canvas); canvas = fresh;
+      }
+      painter = flatPainter(canvas);
+    }
+    function live() { return state !== 'idle' && state !== 'muted'; }
+    function draw() {
+      if (!w || !h) return;
+      var head = state === 'thinking' && moving ? (time / 1.8 % 1) * 1.4 - 0.2 : -9;  // travelling swell
+      // every second ribbon lags behind, so the picture moves like cloth rather than like one meter
+      for (var i = 0; i < RIBBONS.length; i++) amps[i] = !moving ? STILL_AMP : amp + (i % 2 ? (slow - level) * 0.4 : 0);
+      painter.draw(moving ? time : STILL_TIME, amps, moving ? alpha : ALPHA[state], head);
+    }
+    function drawGrid() {
+      var gw = gridCanvas.clientWidth, gh = gridCanvas.clientHeight;     // may be taller than the ribbons' canvas
+      if (!gg || !gw || !gh) return;
+      gridCanvas.width = Math.round(gw * scale); gridCanvas.height = Math.round(gh * scale);
+      var cx = gw / 2, cy = gh / 2, max = Math.sqrt(cx * cx + cy * cy), r, i, t;
+      gg.setTransform(scale, 0, 0, scale, 0, 0);
+      gg.strokeStyle = 'rgba(125,170,230,0.09)'; gg.lineWidth = 1;
+      gg.beginPath();
+      for (r = 26; r < max; r += 26) { gg.moveTo(cx + r, cy); gg.arc(cx, cy, r, 0, Math.PI * 2); }
+      for (i = 0; i < 24; i++) {
+        t = i * Math.PI / 12;
+        gg.moveTo(cx + 26 * Math.cos(t), cy + 26 * Math.sin(t)); gg.lineTo(cx + max * Math.cos(t), cy + max * Math.sin(t));
+      }
+      gg.stroke();
     }
     function stop() { if (raf) cancelAnimationFrame(raf); raf = 0; }
     function frame(now) {
-      var dt = Math.max(0, Math.min(100, now - last)) / 1000; last = now;
-      time += dt;
-      var heard = state === 'speaking' ? Math.min(1, Math.max(0, readOutRms() - 0.008) / 0.17) : 0;
-      level += (heard - level) * (1 - Math.exp(-dt / (heard > level ? 0.09 : 0.28)));   // quick rise, slow fall
-      var want = REST[state] + (state === 'speaking' ? 0.93 * level : 0);
-      amp += (want - amp) * (1 - Math.exp(-dt / 0.12));
-      alpha += (targetAlpha() - alpha) * (1 - Math.exp(-dt / 0.15));
-      var settled = !moving() && Math.abs(want - amp) < 0.005 && Math.abs(targetAlpha() - alpha) < 0.01;
-      if (settled) { amp = want; alpha = targetAlpha(); }
-      draw();
-      raf = settled ? 0 : requestAnimationFrame(frame);
-    }
-    function refresh() {                        // after a change of state / visibility / motion preference
-      if (state === 'idle' || motion.matches || document.hidden) {          // nothing may move: one static picture
-        stop(); level = 0; amp = REST[state]; alpha = targetAlpha(); draw(); return;
+      raf = requestAnimationFrame(frame);
+      var gap = now - tick; tick = now;
+      if (gap > 4 && gap < 200) {
+        // the display's frame time (60, 90, 120 Hz): a low quartile of the last gaps, so one odd gap changes nothing
+        gaps.push(gap);
+        if (gaps.length === 30) { gaps.sort(function (x, y) { return x - y; }); period = gaps[7]; gaps = []; }
+        seen++; if (gap > 45) late++;
+        if (seen === 120) {                           // a device that keeps missing frames gets fewer pixels
+          if (late > 30 && maxScale > 1) { maxScale = 1; resize(); }
+          seen = late = 0;
+        }
       }
-      if (!raf) { last = performance.now(); raf = requestAnimationFrame(frame); }
+      // draw every n-th display frame: always a whole number, so the rhythm is even
+      if (++ticks < Math.max(1, Math.floor(painter.interval / period + 0.25))) return;
+      ticks = 0;
+      // after a stall the picture moves on by two frames at most, it does not jump by the whole gap
+      var dt = Math.max(0, Math.min(64, now - last, 2 * Math.max(painter.interval, period))) / 1000; last = now;
+      var rms = state === 'speaking' ? readOutRms() : (state === 'listening' || state === 'hearing') && st.analyser ? readRms() : 0;
+      var heard = Math.pow(Math.min(1, Math.max(0, rms - 0.008) / 0.16), 0.7);
+      level += (heard - level) * (1 - Math.exp(-dt / (heard > level ? 0.13 : 0.45)));     // quick rise, slow fall
+      slow += (level - slow) * (1 - Math.exp(-dt / 0.5));
+      time += dt * (live() ? 0.75 + 0.3 * slow : 0.3);    // the waves keep their pace; the voice changes their height
+      var want = REST[state] + 0.75 * level;
+      amp += (want - amp) * (1 - Math.exp(-dt / 0.1));
+      alpha += (ALPHA[state] - alpha) * (1 - Math.exp(-dt / 0.15));
+      if (!live() && Math.abs(want - amp) < 0.005 && Math.abs(ALPHA[state] - alpha) < 0.01) {
+        amp = want; alpha = ALPHA[state]; slow = level; stop();
+      }
+      draw();
+    }
+    function refresh() {                        // after a change of state / visibility / the animation switch
+      if (!moving || document.hidden) {                 // nothing may move: one static picture
+        stop(); level = slow = 0; amp = REST[state]; alpha = ALPHA[state]; draw(); return;
+      }
+      if (!raf) { last = performance.now(); tick = 0; ticks = 0; raf = requestAnimationFrame(frame); }
     }
     function resize() {
-      dpr = window.devicePixelRatio || 1;
       w = canvas.clientWidth; h = canvas.clientHeight;
-      var pw = Math.round(w * dpr), ph = Math.round(h * dpr);
+      if (!w || !h) return;
+      scale = Math.min(window.devicePixelRatio || 1, maxScale, Math.sqrt(MAX_PIXELS / (w * h)));
+      var pw = Math.round(w * scale), ph = Math.round(h * scale);
       if (canvas.width !== pw || canvas.height !== ph) { canvas.width = pw; canvas.height = ph; }
-      draw();
+      painter.resize(w, h);
+      drawGrid(); draw();
     }
     if (window.ResizeObserver) new ResizeObserver(resize).observe(canvas);
     window.addEventListener('resize', resize);  // also covers a devicePixelRatio change
     document.addEventListener('visibilitychange', refresh);
-    if (motion.addEventListener) motion.addEventListener('change', refresh);
     resize();
-    return { set: function (s) { state = s; refresh(); } };
+    return { set: function (s) { state = s; refresh(); }, animate: function (on) { moving = on; refresh(); } };
   }
-  var curve = createCurve($('wave'));
+  var ribbons = createRibbons($('wave'), $('grid'));
+
+  // "Voice animation": follows the system's "reduce motion" setting until the user decides for this browser
+  var reducedMotion = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : { matches: false };
+  var animChoice = loadStr('anim', '');             // '' = not chosen, '1' = on, '0' = off
+  function applyAnimation() {
+    var on = animChoice ? animChoice === '1' : !reducedMotion.matches;
+    el.anim.checked = on;
+    el.animNote.hidden = !!animChoice || !reducedMotion.matches;
+    el.orb.dataset.motion = on ? 'on' : 'off';
+    ribbons.animate(on);
+  }
+  el.anim.onchange = function () { animChoice = el.anim.checked ? '1' : '0'; saveStr('anim', animChoice); applyAnimation(); };
+  if (reducedMotion.addEventListener) reducedMotion.addEventListener('change', applyAnimation);
+  applyAnimation();
+
+  // ---------------------------------------------------------------- layout
+  // Wide screens show the options open in the sidebar; on a phone they are an accordion, closed until asked for.
+  var wide = window.matchMedia ? window.matchMedia('(min-width: 900px)') : null;
+  function layoutOptions() { el.opts.open = !!wide && wide.matches; }
+  layoutOptions();
+  if (wide && wide.addEventListener) wide.addEventListener('change', layoutOptions);
+  // when the conversation box changes height (accordion, Send bar, rotation) keep its newest line in view
+  var logAtEnd = true;
+  el.log.addEventListener('scroll', function () { logAtEnd = el.log.scrollHeight - el.log.scrollTop - el.log.clientHeight < 40; }, { passive: true });
+  if (window.ResizeObserver) new ResizeObserver(function () { if (logAtEnd) el.log.scrollTop = el.log.scrollHeight; }).observe(el.log);
 
   // ---------------------------------------------------------------- UI
   var LABELS = { idle: 'Ready', listening: 'Listening…', hearing: 'Hearing you…', thinking: 'Thinking…', speaking: TUTOR + ' is speaking…' };
@@ -195,7 +509,7 @@
     st.state = s;
     var shown = (st.muted && (s === 'listening' || s === 'hearing')) ? 'muted' : s;
     el.orb.className = 'orb ' + shown;
-    curve.set(shown);
+    ribbons.set(shown);
     var label = shown === 'muted' ? 'Muted' : LABELS[s];
     if (s === 'thinking') {                                  // which model (and effort) is answering
       var mdl = MODELS[st.turnModel || el.model.value] + effortTag(st.turnEffort || el.effort.value);
@@ -261,9 +575,9 @@
   function maybeFinishPlayback(id) {
     if (id !== st.turnId || !st.streamDone || st.pending > 0 || st.sources.size > 0) return;
     if (st.state !== 'thinking' && st.state !== 'speaking') return;
-    setTimeout(function () {
+    after(AFTER_PLAYBACK_MS, function () {
       if (id === st.turnId && st.sources.size === 0 && (st.state === 'thinking' || st.state === 'speaking')) resumeListening();
-    }, AFTER_PLAYBACK_MS);
+    });
   }
 
   // ---------------------------------------------------------------- recorder
@@ -296,8 +610,8 @@
       function again() { if (restart && st.stream && st.state !== 'idle') startRecorder(); }
       if (!r || r.state === 'inactive') { again(); res(null); return; }
       var done = false;
-      function finish(blob) { if (done) return; done = true; clearTimeout(guard); again(); res(blob); }
-      var guard = setTimeout(function () { finish(null); }, 2000);   // a recorder that never reports 'stop' must not block sending
+      function finish(blob) { if (done) return; done = true; cancel(guard); again(); res(blob); }
+      var guard = after(2000, function () { finish(null); });   // a recorder that never reports 'stop' must not block sending
       r.onstop = function () { finish(new Blob(chunks, { type: r.mimeType || st.recMime || 'audio/webm' })); };
       try { r.stop(); } catch (e) { finish(null); }
     });
@@ -315,10 +629,19 @@
     }
     return Math.sqrt(sum / n);
   }
-  function tick() {
-    var now = performance.now(), dt = Math.min(200, now - st.lastTick); st.lastTick = now;
-    if (st.muted || !st.analyser) return;
-    var rms = readRms(), ev;
+  function poll() {                 // second clock: only while the audio thread is quiet (not there, or the context stopped)
+    if (!st.stream || !st.analyser) return;
+    var now = performance.now();
+    if (now - st.lastFrame < 200 || now - st.lastTick < TICK_MS - 5) return;    // worker and page timer both call this
+    var running = st.ctx.state === 'running';
+    if (!running) resumeAudio();
+    tick(running ? readRms() : 0, Math.min(200, now - st.lastTick));
+  }
+  function tick(rms, dt) {          // one step of the listening loop: `rms` of the last `dt` ms of the microphone
+    var now = performance.now(), ev;
+    if (st.hidden) { st.hidden.ticks++; st.hidden.gap = Math.max(st.hidden.gap, now - st.lastTick); }
+    st.lastTick = now;
+    if (st.muted || !st.stream) return;
     if (st.state === 'listening' || st.state === 'hearing') {
       ev = vadListen.push(rms, dt);
       if (vadListen.inSpeech && rms > vadListen.thresholds().stop) {   // voiced frame: feeds the silence timeout + segment stats
@@ -420,6 +743,7 @@
     if (gen !== st.accGen || id0 !== st.turnId || !st.stream) return;
     if (!blob || blob.size < 1500) { evaluate(); return; }
     var idx = st.acc.addSegment(performance.now());
+    if (st.hidden) st.hidden.segs++;
     if (stt) recognizeSegment(blob, idx, voiced, gen); else postSegment(blob, idx, voiced, gen);
     renderAcc();
   }
@@ -430,7 +754,7 @@
   async function postSegment(blob, idx, voiced, gen, local) {   // audio -> /api/segment, or a local transcript
     var ctl = new AbortController(), t0 = performance.now();
     st.segCtl.add(ctl);
-    var timer = setTimeout(function () { try { ctl.abort(); } catch (e) { /* ignore */ } }, SEG_REQUEST_TIMEOUT_MS);
+    var timer = after(SEG_REQUEST_TIMEOUT_MS, function () { try { ctl.abort(); } catch (e) { /* ignore */ } });
     try {
       var onDevice = !!local && local.location === 'device';
       var headers = { 'Content-Type': blob.type || 'audio/webm', 'X-Seg': String(idx), 'X-Seg-Voiced-Ms': String(Math.round(voiced)) };
@@ -458,7 +782,7 @@
     } catch (e) {
       if (gen !== st.accGen) return;        // cancelled by Clear / hang-up / send
       st.acc.fail(idx); notice('Could not understand a part of what you said (connection). Please repeat it.');
-    } finally { clearTimeout(timer); st.segCtl.delete(ctl); }
+    } finally { cancel(timer); st.segCtl.delete(ctl); }
     if (gen !== st.accGen) return;
     console.log('segment', idx, 'done in', Math.round(performance.now() - t0), 'ms');
     renderAcc(); evaluate();
@@ -593,8 +917,10 @@
     if (!AC || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       notice('Microphone access needs a secure (https) page in a modern browser.'); return;
     }
+    setInCall(true);
     st.ctx = new AC();
     unlockAudio(st.ctx);                            // synchronously inside the tap, before any await
+    startNotification();
     try {
       st.stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
@@ -602,7 +928,7 @@
     } catch (e) {
       notice('Microphone not available: ' + (e.name === 'NotAllowedError' ? 'permission denied.' : e.message));
       try { st.ctx.close(); } catch (e2) { /* ignore */ }
-      st.ctx = null; return;
+      st.ctx = null; setInCall(false); stopNotification(); return;
     }
     var src = st.ctx.createMediaStreamSource(st.stream);
     st.analyser = st.ctx.createAnalyser(); st.analyser.fftSize = 1024;
@@ -614,8 +940,13 @@
     st.muted = false; st.turnId++;
     st.callStart = Date.now();
     st.clockTimer = setInterval(function () { el.timer.textContent = fmt(Date.now() - st.callStart); }, 500);
-    st.lastTick = performance.now();
-    st.vadTimer = setInterval(tick, 30);
+    st.lastTick = performance.now(); st.lastFrame = 0;
+    st.micSrc = src;
+    startClockWorker();
+    st.vadTimer = setInterval(poll, TICK_MS);
+    startAudioClock(st.ctx, src);
+    st.ctx.onstatechange = function () { noteStates(); resumeAudio(); };
+    st.stream.getAudioTracks().forEach(function (t) { t.onmute = t.onended = noteStates; });
     el.call.textContent = 'Hang up'; el.call.classList.add('active');
     el.mute.disabled = false; el.mute.textContent = 'Mute'; el.mute.classList.remove('on');
     el.news.disabled = false; el.news.title = '';
@@ -626,16 +957,22 @@
   function hangUp() {
     st.turnId++;
     accDiscard();                                   // forget accumulated text, cancel segment uploads in flight
+    reportVisibility(true, true); st.hidden = null;   // only when hung up while hidden (notification, lost session)
     if (st.abort) { try { st.abort.abort(); } catch (e) { /* ignore */ } st.abort = null; }
     stopPlayback(); discardRecorder();
     if (st.outAnalyser) { st.outAnalyser.disconnect(); st.outAnalyser = null; }
     clearInterval(st.vadTimer); clearInterval(st.clockTimer);
+    stopClockWorker(); stopNotification();
+    if (st.micNode) { st.micNode.port.onmessage = null; st.micNode.disconnect(); }
+    st.micNode = null; st.micSrc = null;
+    if (st.ctx) st.ctx.onstatechange = null;
     if (st.stream) st.stream.getTracks().forEach(function (t) { t.stop(); });
     if (st.ctx) { try { st.ctx.close(); } catch (e) { /* ignore */ } }
     if (st.wake) { try { st.wake.release(); } catch (e) { /* ignore */ } st.wake = null; }
     var secs = st.callStart ? fmt(Date.now() - st.callStart) : '';
     st.stream = null; st.ctx = null; st.analyser = null; st.muted = false; st.pending = 0; st.streamDone = true;
     setState('idle'); renderAcc();
+    setInCall(false);
     el.call.textContent = 'Call'; el.call.classList.remove('active');
     el.mute.disabled = true; el.mute.classList.remove('on'); el.mute.textContent = 'Mute';
     el.news.disabled = true; el.news.title = 'Start a call first';
@@ -703,12 +1040,19 @@
     })();
   };
   document.addEventListener('visibilitychange', function () {
+    if (st.stream && document.visibilityState === 'hidden') {
+      st.hidden = { since: performance.now(), ticks: 0, gap: 0, segs: 0, ctx: '', mic: '' };
+      noteStates(); reportVisibility(true); resumeAudio();
+    }
     if (document.visibilityState !== 'visible' || !st.ctx) return;
-    if (st.ctx.state !== 'running') { try { st.ctx.resume(); } catch (e) { /* ignore */ } }
+    noteStates(); reportVisibility(false); st.hidden = null;
+    resumeAudio();
+    if (keeper && keeper.paused) playKeeper();      // another player took over for a while
     if (st.stream && st.stream.getAudioTracks().every(function (t) { return t.readyState === 'ended'; })) {
       notice('The microphone stopped while the page was in the background. Hang up and call again.');
     }
-    if (st.wake === null && st.stream && navigator.wakeLock) {
+    // the system releases the lock whenever the page is hidden, so take it again
+    if ((!st.wake || st.wake.released) && st.stream && navigator.wakeLock) {
       navigator.wakeLock.request('screen').then(function (w) { st.wake = w; }, function () { /* optional */ });
     }
   });

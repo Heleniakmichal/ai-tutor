@@ -63,11 +63,14 @@ def main() -> int:
             r = page.goto(f"http://127.0.0.1:{PORT}/")
             print("1. first visit without token ->", r.status, "(login stub, expected 401)")
             page.goto(f"http://127.0.0.1:{PORT}/#t={token}")
+            if page.locator("#go").count():       # recognition in the browser is on: the download notice waits for a tap
+                page.click("#go")
             page.wait_for_selector("#callBtn", timeout=10000)
             print("2. after fragment exchange -> page loaded:", page.title(), "| url now:", page.url.split("#")[0],
                   "| fragment cleared:", "#" not in page.url)
             errors.clear()  # the 401 console error above is the intentional unauthenticated first visit
             page.wait_for_function("() => document.querySelectorAll('#voice option').length > 1", timeout=10000)
+            page.evaluate("document.getElementById('opts').open = true")     # phone width: the options start closed
             print("   heading:", repr(page.inner_text("h1")), "| context button visible:", page.is_visible("#newsBtn"),
                   "| interview option:", repr(page.inner_text("#mode option[value=interview]")))
             print("   model default:", page.input_value("#model"), "| models:",
@@ -81,6 +84,7 @@ def main() -> int:
                 page.select_option("#model", os.environ["AL_E2E_PICK_MODEL"])
                 page.reload()                       # the choice must survive a reload (localStorage)
                 page.wait_for_selector("#callBtn", timeout=10000)
+                page.evaluate("document.getElementById('opts').open = true")
                 print("   model after reload (remembered per browser):", page.input_value("#model"))
                 page.wait_for_function("() => document.querySelectorAll('#voice option').length > 1", timeout=10000)
             if os.environ.get("AL_E2E_PICK_VOICE"):

@@ -312,7 +312,7 @@ class PasswordLoginTests(ServerBase):
         st, r, data = self.login({"password": PW})
         self.assertEqual(st, 200, data)
         cookie = r.getheader("Set-Cookie")
-        for flag in ("HttpOnly", "SameSite=Strict", f"Max-Age={vcs.COOKIE_MAX_AGE}", "Path=/"):
+        for flag in ("HttpOnly", "SameSite=Lax", f"Max-Age={vcs.COOKIE_MAX_AGE}", "Path=/"):
             self.assertIn(flag, cookie)
         self.assertNotIn("Secure", cookie)                                   # localhost host: as for the token
         self.assertNotIn(PW, cookie)

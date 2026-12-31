@@ -1,7 +1,7 @@
 # Third-party software, models and voices
 
-ai-tutor itself is MIT-licensed (see [LICENSE](LICENSE)). It **does not contain or redistribute** any of the software or
-model files below: `scripts/setup.sh` installs them from their official sources onto *your* machine, and each keeps its own
+ai-tutor itself is MIT-licensed (see [LICENSE](LICENSE)). Apart from one font ([below](#font-shipped-in-this-repository)) it
+**does not contain or redistribute** any of the software or model files below: `scripts/setup.sh` installs them from their official sources onto *your* machine, and each keeps its own
 licence. Checked on 2026-12-12 against the project pages, PyPI metadata and model cards linked here. This is a plain
 summary, not legal advice - read the linked licences if you plan to redistribute anything or use it commercially.
 
@@ -32,9 +32,9 @@ summary, not legal advice - read the linked licences if you plan to redistribute
 | av 17.1.0 | BSD-3-Clause | PyAV; its wheel bundles FFmpeg shared libraries under their own licences (see the package's `licenses/` and `sboms/`) |
 | numpy 2.2.6 and the other pure-Python helpers | BSD-3-Clause / MIT / Apache-2.0 / similar | see each package's metadata |
 
-The browser page (`web/`) uses **no** third-party code, fonts or CDN assets, except when recognition in the browser is
-switched on (`AI_TUTOR_DEVICE_STT=1`). Then your own server also serves these files, fetched by
-`scripts/download_models.py --with stt-browser` and not part of this repository:
+The browser page (`web/`) uses **no** third-party code or CDN assets (its only third-party file is the font below), except for recognition
+in the browser (the default; `AI_TUTOR_DEVICE_STT=0` turns it off). For it your own server also serves these files, fetched
+by `scripts/setup.sh` (or `scripts/download_models.py --with stt-browser`) and not part of this repository:
 
 | File set `stt-browser` (pinned) | Licence | Role |
 |---|---|---|
@@ -53,6 +53,15 @@ Optional packages (`requirements-optional.txt`, not installed by `setup.sh`):
 The Supertonic 3 **model** (`scripts/download_models.py --with supertonic-3`, https://huggingface.co/Supertone/supertonic-3) is
 under **BigScience Open RAIL-M**: commercial use is allowed with use restrictions (listed in its `LICENSE`, downloaded next to
 the model), and people who hear the speech must be told it is machine-generated. Read it before offering the voice to others.
+
+## Font (shipped in this repository)
+
+| Files | Licence | Notes |
+|---|---|---|
+| **Courier Prime** 400 and 700, Latin and Latin-extended subsets (`web/fonts/*.woff2`) | **SIL Open Font License 1.1** (full text: [web/fonts/OFL.txt](web/fonts/OFL.txt)) | Copyright 2015 The Courier Prime Project Authors (https://github.com/quoteunquoteapps/CourierPrime). The woff2 files are the unchanged ones of the npm package `@fontsource/courier-prime` 6.0.0; the licence text is from https://github.com/google/fonts/tree/main/ofl/courierprime. No Reserved Font Name is declared |
+
+Your own server serves it to the page; nothing is fetched from a font service. The OFL allows bundling and redistribution
+with software; keep `OFL.txt` with the font files, and do not sell the font on its own.
 
 ## Models and voices (downloaded by `scripts/download_models.py`, not in git)
 

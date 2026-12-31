@@ -329,9 +329,10 @@ TELEMETRY = (env("AI_TUTOR_TELEMETRY", default="off") or "off").lower()         
 TELEMETRY_FILE = env_path("AI_TUTOR_TELEMETRY_FILE", default=STATE_DIR / "telemetry.jsonl", is_dir=False)
 
 # ---- speech recognition in the browser (docs/adr/0001) ------------------------------------------------
-# Off by default. On: the page offers to run Moonshine base on the user's device (needs
-# `scripts/download_models.py --with stt-browser`); the server keeps recognising everything the device does not.
-DEVICE_STT = (env("AI_TUTOR_DEVICE_STT", default="") or "").lower() in ("1", "true", "yes", "on")
+# The default: the page runs Moonshine base on the user's device and the server only takes what the device cannot do.
+# Needs the files of `scripts/download_models.py --with stt-browser` (scripts/setup.sh fetches them); without them, or
+# with AI_TUTOR_DEVICE_STT=0, the server recognises everything.
+DEVICE_STT = (env("AI_TUTOR_DEVICE_STT", default="") or "").lower() not in ("0", "false", "no", "off")
 
 # ---- end-of-utterance phrase ---------------------------------------------------------------------
 # The learner ends a turn by saying this phrase (a pause only closes a speech segment); after END_TIMEOUT_MS of silence

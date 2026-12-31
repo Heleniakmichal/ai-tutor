@@ -2,6 +2,7 @@
 // Cache Storage. Started and stopped by stt-client.js; messages carry an id that the reply repeats.
 const WASM = 'lib/ort-wasm-simd-threaded';
 let transcriber = null;
+let bytesPerSecond = 0;                                            // download limit; 0 = none
 
 async function download(id, files, cacheName) {
   for (const name of await caches.keys()) {                        // files of an older version
@@ -21,7 +22,11 @@ async function download(id, files, cacheName) {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     let got = 0;
     const counted = res.body.pipeThrough(new TransformStream({
-      transform(chunk, out) { got += chunk.byteLength; loaded += chunk.byteLength; report(false); out.enqueue(chunk); },
+      async transform(chunk, out) {
+        got += chunk.byteLength; loaded += chunk.byteLength; report(false); out.enqueue(chunk);
+        // waiting here slows the network read too (backpressure)
+        if (bytesPerSecond) await new Promise((done) => setTimeout(done, (1000 * chunk.byteLength) / bytesPerSecond));
+      },
     }));
     await cache.put(file.url, new Response(counted, { headers: { 'Content-Length': String(file.size) } }));
     if (got !== file.size) { await cache.delete(file.url); throw new Error('the connection was cut off'); }
@@ -29,7 +34,7 @@ async function download(id, files, cacheName) {
   }
 }
 
-async function load(base, model, cacheName) {
+async function load(base, model, cacheName, threads) {
   const { pipeline, env } = await import(`${base}lib/transformers.web.min.js`);
   const cache = await caches.open(cacheName);
   Object.assign(env, {
@@ -45,6 +50,8 @@ async function load(base, model, cacheName) {
   if (!binary) throw new Error('a downloaded file is missing');
   env.backends.onnx.wasm.wasmPaths = { mjs: `${base}${WASM}.mjs`, wasm: `${base}${WASM}.wasm` };
   env.backends.onnx.wasm.wasmBinary = await binary.arrayBuffer();
+  // a cap, never more than the runtime would take by itself (half of the cores)
+  if (threads) env.backends.onnx.wasm.numThreads = Math.min(threads, Math.ceil((navigator.hardwareConcurrency || 2) / 2));
   transcriber = await pipeline('automatic-speech-recognition', model, {
     device: 'wasm',
     dtype: { encoder_model: 'fp32', decoder_model_merged: 'q8' },
@@ -54,11 +61,13 @@ async function load(base, model, cacheName) {
 
 self.onmessage = async ({ data: m }) => {
   try {
-    if (m.type === 'download') {
+    if (m.type === 'rate') {
+      bytesPerSecond = m.bytesPerSecond;
+    } else if (m.type === 'download') {
       await download(m.id, m.files, m.cacheName);
       self.postMessage({ id: m.id, type: 'done' });
     } else if (m.type === 'load') {
-      await load(m.base, m.model, m.cacheName);
+      await load(m.base, m.model, m.cacheName, m.threads);
       self.postMessage({ id: m.id, type: 'done', threads: self.crossOriginIsolated });
     } else if (m.type === 'run') {
       const t0 = performance.now();

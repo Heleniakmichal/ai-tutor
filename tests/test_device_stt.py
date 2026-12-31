@@ -11,12 +11,14 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -111,11 +113,43 @@ class AssetsTests(unittest.TestCase):
             self.assertTrue(f["dest"].startswith(device_stt.SET + "/"), f["dest"])
             self.assertRegex(f["url"], r"(@\d+\.\d+\.\d+/|/resolve/[0-9a-f]{40}/)", "URL is not pinned to a version")
 
-    def test_off_by_default(self):
-        self.assertFalse(config.DEVICE_STT)
+    def test_on_by_default_and_easy_to_turn_off(self):
+        self.assertTrue(config.DEVICE_STT)
+        code = "from ai_tutor import config; print(config.DEVICE_STT)"
+        for value, want in (("", "True"), ("1", "True"), ("0", "False"), ("off", "False"), ("No", "False")):
+            env = {**os.environ, "AI_TUTOR_DEVICE_STT": value, "PYTHONPATH": str(ROOT / "src")}
+            out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(out.stdout.strip(), want, repr(value))
+
+    def test_setup_downloads_the_files(self):
+        self.assertIn("--only stt-browser", (ROOT / "scripts" / "setup.sh").read_text(encoding="utf-8"))
+
+    def test_missing_files_mean_server_recognition_and_no_failure(self):
+        with mock.patch.object(config, "MODELS_DIR", self.tmp / "nothing"):
+            assets, line = vcs.load_device_stt()
+        self.assertIsNone(assets)
+        self.assertRegex(line, r"^info .*server recognises speech .*--with stt-browser")
+
+    def test_damaged_files_are_a_warning(self):
+        with mock.patch.object(config, "MODELS_DIR", self.tmp):      # the folder exists, the real files are not in it
+            assets, line = vcs.load_device_stt()
+        self.assertIsNone(assets)
+        self.assertTrue(line.startswith("warn "), line)
+
+    def test_switched_off(self):
+        with mock.patch.object(config, "DEVICE_STT", False):
+            assets, line = vcs.load_device_stt()
+        self.assertIsNone(assets)
+        self.assertIn("off (AI_TUTOR_DEVICE_STT=0)", line)
 
 
 class FeatureOffTests(ServerCase):
+    def test_sign_in_page_says_nothing_about_a_download(self):
+        st, _, data = self.req("GET", "/", headers={"Accept": "text/html"})
+        self.assertEqual(st, 401)
+        self.assertNotIn(b"downloads about", data)
+        self.assertNotIn(b'id="go"', data)
+
     def test_nothing_new_is_served(self):
         for path in ("/api/stt", "/stt-client.js", "/stt-worker.js", "/stt/abc/lib/ort.wasm.min.mjs"):
             st, r, _ = self.req("GET", path, headers=self.bearer())
@@ -156,6 +190,20 @@ class FeatureOnTests(ServerCase):
         st, _, data = self.req("POST", "/api/segment-text", body,
                                self.bearer({"Content-Type": "application/json", **(headers or {})}))
         return st, json.loads(data)
+
+    def test_sign_in_page_announces_the_download_before_entry(self):
+        st, _, data = self.req("GET", "/", headers={"Accept": "text/html"})
+        self.assertEqual(st, 401)
+        page = data.decode()
+        self.assertRegex(page, r"downloads about \d+ MB of speech recognition once and runs it on your device")
+        self.assertIn("your audio stays on your device", page)
+        self.assertIn('<button id="go" type="button" hidden>Continue</button>', page)
+
+    def test_no_way_to_turn_it_off_in_the_page(self):
+        client = (ROOT / "web" / "stt-client.js").read_text(encoding="utf-8")
+        page = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        for text in ("Turn off", "Use the server", "No, use", "get('sttChoice')"):
+            self.assertNotIn(text, client + page)
 
     def test_isolation_headers_and_strict_page_policy(self):
         st, r, data = self.req("GET", "/", headers=self.bearer())
@@ -239,7 +287,7 @@ class FeatureOnTests(ServerCase):
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
 class ClientHelperTests(unittest.TestCase):
-    def test_trim_text_limits_and_threshold(self):
+    def test_trim_text_limits_and_thresholds(self):
         script = r"""
 const assert = require('assert'), S = require(process.argv[1]);
 const tone = (n, a) => Float32Array.from({length: n}, (_, i) => a * Math.sin(i / 5));
@@ -260,6 +308,12 @@ assert.strictEqual(S.maxTokens(10), 65);
 assert.strictEqual(S.jobTimeoutMs(2), 8000);
 assert.strictEqual(S.jobTimeoutMs(20), 20000);
 assert.ok(S.testPassed(S.DEVICE_TEST_MAX_MS) && !S.testPassed(S.DEVICE_TEST_MAX_MS + 1));
+assert.ok(S.notTheDevice('Failed to fetch dynamically imported module: x') && S.notTheDevice('a downloaded file is missing'));
+assert.ok(!S.notTheDevice('timeout') && !S.notTheDevice('Array buffer allocation failed'));
+// phones get two recognition threads, a computer keeps the runtime's own choice
+assert.strictEqual(S.threadsFor('Mozilla/5.0 (Linux; Android 14) Chrome/130.0 Mobile Safari/537.36', false), 2);
+assert.strictEqual(S.threadsFor('Mozilla/5.0 (X11; Linux x86_64) Chrome/130.0 Safari/537.36', true), 2);   // "desktop site"
+assert.strictEqual(S.threadsFor('Mozilla/5.0 (X11; Linux x86_64) Chrome/130.0 Safari/537.36', false), 0);
 """
         r = subprocess.run(["node", "-e", script, str(ROOT / "web" / "stt-client.js")], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)

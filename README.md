@@ -3,7 +3,7 @@
 An **English-speaking voice tutor you call from your phone**. You open a private web page on an Android phone, tap **Call**, and
 talk; the tutor answers by voice, corrects you gently, and remembers the conversation. Everything runs on your own computer:
 
-* speech recognition: **faster-whisper** (`small.en`, CPU, no GPU),
+* speech recognition: **Moonshine base** in the phone's browser; **faster-whisper** (`small.en`, CPU, no GPU) on your computer when the phone is too weak,
 * the tutor's brain: an **[OpenCode](https://opencode.ai) agent** (Claude Sonnet by default, read-only by permission policy),
 * the tutor's voice: **Kokoro** (default, natural) or **Piper** (fast fallback),
 * the phone reaches your computer through **Tailscale** (`tailscale serve`, HTTPS, your tailnet only).
@@ -24,7 +24,7 @@ Polish version / wersja polska: [README.pl.md](README.pl.md)
 **Privacy in one sentence: your audio never leaves your machine.** Speech-to-text and text-to-speech are local; only the
 *text* of what you said and the tutor's text reply are sent to the model provider through OpenCode. (Exception you have to
 switch on: with a [second machine as voice worker](#supertonic-voice-worker-telemetry-and-load-test) the reply text also goes to it.)
-With [recognition on the phone](#speech-recognition-on-the-phone) (also off by default) your audio mostly does not even leave the phone.
+A capable phone [recognises your speech itself](#speech-recognition-on-the-phone) (the default), so your audio mostly does not even leave it.
 The tutor's voice is machine-generated. No analytics, no CDN assets.
 
 More: [architecture](docs/architecture.md) · [security model](docs/security.md) · [Tailscale details](docs/tailscale-serve.md) ·
@@ -43,7 +43,7 @@ More: [architecture](docs/architecture.md) · [security model](docs/security.md)
       (`opencode auth login` -> *Claude Agent*; check with `opencode auth list` and `opencode models | grep claude-agent`).
       Installed with npm: `npm install -g @opencode/cli` -> needs **Node.js** (v22 was used; install via [nvm](https://github.com/nvm-sh/nvm)). See https://opencode.ai/docs for other install methods.
       The program finds `opencode` itself, also when your shell has not loaded nvm - see [Where the program looks for `opencode`](#where-the-program-looks-for-opencode).
-- [ ] **Disk:** about **1.5 GB used** (measured: virtualenv 0.59 GB + models 0.86 GB: Whisper 0.46, Kokoro 0.34, Piper 0.06), keep **~3 GB free** while installing (download temp files, package cache). Optional extra Piper voices: +60..115 MB each.
+- [ ] **Disk:** about **1.6 GB used** (measured: virtualenv 0.59 GB + models 1.0 GB: Whisper 0.46, Kokoro 0.34, Piper 0.06, in-browser recognition 0.14), keep **~3 GB free** while installing (download temp files, package cache). Optional extra Piper voices: +60..115 MB each.
 - [ ] **CPU/RAM:** 4+ cores and 8+ GB RAM recommended. Measured on 4 vCPUs: ~**1.3-1.6 GB RSS** while idle (Whisper + Kokoro loaded), about **2.5 s of all-core CPU per spoken utterance** (speech recognition) plus ~0.4 s of CPU per second of tutor speech. **No GPU** needed.
 - [ ] `ffmpeg` is **not** needed: it comes bundled with the `imageio-ffmpeg` Python package (no sudo). `espeak-ng` also comes bundled (`espeakng-loader`).
 - [ ] Network for the one-time install (about 1 GB of downloads) and, later, for the model provider.
@@ -62,7 +62,7 @@ More: [architecture](docs/architecture.md) · [security model](docs/security.md)
 - [ ] **Microphone permission** for Chrome (allow when asked; or Settings -> Apps -> Chrome -> Permissions)
 - [ ] Battery: Settings -> Apps -> Manage apps -> **Chrome** and **Tailscale** -> Battery saver -> **No restrictions** (and allow Autostart for Tailscale)
 - [ ] Optional: Chrome menu -> **Add to Home screen**
-- [ ] **Keep the screen on during a call** - a locked screen ends the call
+- [ ] A call is built to go on with the [screen off or another app in front](#screen-off-or-another-app-during-a-call), but Android does not promise that to a web page: if yours stops, keep the screen on
 
 ### Optional
 
@@ -82,7 +82,7 @@ scripts/setup.sh
 ```
 
 `scripts/setup.sh` is safe to re-run. It creates `.venv/`, installs `requirements.txt` (uv, or pip if there is no uv), downloads
-Whisper `small.en`, Kokoro v1.0 and the Piper fallback voice into `models/` (SHA-256 checked; resumable), creates `.env`, installs the
+Whisper `small.en`, Kokoro v1.0, the Piper fallback voice and the in-browser recognition files into `models/` (SHA-256 checked; resumable), creates `.env`, installs the
 OpenCode agent `ai-tutor-voice` into `~/.config/opencode/agents/`, and finishes with `python -m ai_tutor --check`.
 Useful options: `--models-dir DIR`, `--from-models DIR` (reuse files you already have), `--with-voice piper:en_GB-alba-medium`,
 `--context-dir DIR`, `--public-host NAME`, `--python 3.10`, `--help`. It never uses sudo.
@@ -135,13 +135,19 @@ scripts/show-link.sh --base-url https://<machine>.<tailnet>.ts.net
 
 1. Send the link to the phone privately (note-to-self, password manager, `tailscale file cp`).
 2. Open it **once** in **Chrome** with Tailscale connected. The token in the `#t=` part is never sent to a server: the page swaps
-   it for a secure cookie (valid 90 days) and removes it from the address bar. Do this once per browser.
+   it for a secure cookie (valid 90 days) and removes it from the address bar. Do this once per browser. The page first
+   says that it will [download the speech recognition](#speech-recognition-on-the-phone); tap **Continue**.
    If you set a password (step 4b), you can also just open `https://<machine>.<tailnet>.ts.net/` with no token and sign in
    with the password - easier on a new device. Both ways give the same session.
-3. Tap **Call**, allow the microphone, and start talking. **Finish your turn by saying "that's over for now"** (see below). The orb shows *Listening -> Hearing you -> Thinking -> speaking*.
+3. Tap **Call**, allow the microphone, and start talking. **Finish your turn by saying "that's over for now"** (see below). The panel with the moving ribbons shows *Listening -> Hearing you -> Thinking -> speaking*; the ribbons follow your voice and the tutor's.
+   If they stand still, your device asks for reduced motion (on Android: *Remove animations*): **Options** ->
+   **Voice animation** turns them on anyway, or off for a still picture; the choice is remembered in that browser.
    Optional: Chrome menu -> **Add to Home screen**. **Hang up** ends the call; **Mute** pauses the microphone.
 
 ### In the page
+
+On a phone, the call buttons stay at the bottom and the settings are under **Options** (closed until you tap it). On a wide
+screen (about 900 px and up, or a phone held sideways) the conversation is on the left and the controls are in a sidebar.
 
 | Control | What it does |
 |---|---|
@@ -182,6 +188,22 @@ speech_end_to_first_audio_ms=6537`. `end=phrase|timeout|button` says how the tur
 days. A `timeout`/`button` turn with a small `phrase_edits` (about 8 or less) is probably a phrase that Whisper heard wrongly (the live bubble
 shows what it heard). Tips: [troubleshooting](docs/troubleshooting.md#my-end-phrase-is-not-recognised).
 
+### Screen off or another app during a call
+
+The page keeps the screen on by itself during a call. You can still press the power button or switch apps:
+
+* The listening loop runs from the audio thread, not from page timers (which a hidden page gets about once a second), so
+  pauses, the end phrase, the silence timeout and the spoken replies are meant to work as with the screen on.
+* On Android the call also shows as a media notification. **Pause there hangs up**, and so does the play/pause button of a
+  headset.
+* **No guarantee.** Android, the battery saver (MIUI is strict) or the browser can still stop the page or mute the
+  microphone. This was tested in headless Chromium with a hidden tab, **not on a phone with the screen off**.
+* To see what your phone does, the server logs one line when a running call is hidden and one when you come back:
+  `journalctl --user -u ai-tutor | grep 'call visibility'`. On the way back: `hidden_s` = seconds away, `ticks` = steps of
+  the listening loop meanwhile (about 30 per second is healthy), `gap_ms` = longest stall, `segs` = parts of speech sent,
+  `ctx` / `mic` = the worst state of the audio engine / microphone, `audio_clock=1` = the loop ran from the audio thread,
+  `ended=1` = the call was hung up while hidden. No line on the way back means the page did not live to send it.
+
 ### Always-on notes
 
 * **Linux:** `scripts/install-service.sh` + `sudo loginctl enable-linger $USER` keeps it running without a login.
@@ -217,7 +239,7 @@ systemctl --user disable ai-tutor       # do not start at login (add --now to st
 
 ### From the phone
 
-1. **The page's Restart button (recommended):** **Restart server** at the bottom of the page -> confirm. It hangs up an active call, shows *Restarting... (about 20 s)* and reloads when the server answers. It works only when the server runs as a systemd service (otherwise HTTP 409 with a message).
+1. **The page's Restart button (recommended):** **Options** -> **Restart server** -> confirm. It hangs up an active call, shows *Restarting... (about 20 s)* and reloads when the server answers. It works only when the server runs as a systemd service (otherwise HTTP 409 with a message).
    There is **no Stop button on purpose**: a stopped server cannot be started again from the page it serves.
 2. **From the OpenCode mobile app:** open a session of an agent that has **shell access on that computer** and send a plain message; the agent runs the `systemctl --user` commands above and reports back.
 
@@ -282,7 +304,7 @@ real environment variables win). The old prototype names still work as fallbacks
 | `AI_TUTOR_THREADS` (`AL_VOICE_THREADS`) | `4` | CPU threads for Whisper and Kokoro |
 | `AI_TUTOR_BEAM` (`AL_VOICE_BEAM`) | `5` | Whisper beam size |
 | `AI_TUTOR_VENV`, `AI_TUTOR_PYTHON_VERSION` | `./.venv`, `3.10` | used by the `scripts/*.sh` helpers |
-| `AI_TUTOR_DEVICE_STT` | `0` | `1` = offer [speech recognition on the phone](#speech-recognition-on-the-phone) |
+| `AI_TUTOR_DEVICE_STT` | `1` | [speech recognition on the phone](#speech-recognition-on-the-phone); `0` = on the server only |
 | `AI_TUTOR_SUPERTONIC_STEPS` | `8` | Supertonic synthesis steps (fewer = faster, rougher) |
 | `AI_TUTOR_WORKER_URL` | *(unset)* | second machine for more Supertonic capacity: address of the voice worker, `https://host[:port]` or `http://host:port` |
 | `AI_TUTOR_WORKER_SECRET` / `AI_TUTOR_WORKER_SECRET_FILE` | *(unset)* | shared secret (32+ characters) of the app and the worker |
@@ -292,26 +314,34 @@ real environment variables win). The old prototype names still work as fallbacks
 
 ### Speech recognition on the phone
 
-Optional and off by default ([ADR 0001](docs/adr/0001-on-device-speech-recognition.md)): the browser recognises your speech
-with Moonshine base on its CPU and sends only the text. The server still needs Whisper: it takes every part the device
-cannot do.
+Part of the app ([ADR 0001](docs/adr/0001-on-device-speech-recognition.md)): the browser (phone or computer) downloads the
+speech recognition once, about 143 MB, and runs it itself (Moonshine base on the CPU). Only the text is sent. Your computer
+still needs Whisper for what a device cannot do. Users cannot turn it off; as the owner of the server you can, with
+`AI_TUTOR_DEVICE_STT=0`.
+
+`scripts/setup.sh` downloads the files. On an existing install:
 
 ```bash
 .venv/bin/python scripts/download_models.py --with stt-browser     # once, ~143 MB, checksum-verified
-# .env: AI_TUTOR_DEVICE_STT=1        then restart the server; `python -m ai_tutor --check` shows whether it is on
+# then restart the server; `python -m ai_tutor --check` shows whether it is on (without the files it is simply off)
 ```
 
-On the phone, open the page as usual (it must be HTTPS, as with `tailscale serve`; `http://127.0.0.1` also works on the
-computer itself):
+The page must be HTTPS (as with `tailscale serve`; `http://127.0.0.1` also works on the computer itself).
 
-1. A box asks **Recognise your speech on this device?** **Download and test** fetches about 143 MB from your own server (127 MB
-   speech model, the rest the runtime; better on Wi-Fi, keep the page open) and runs a short speed test.
-   **No, use the server** changes nothing about how the app works; you can switch later.
-2. The line under the header says **Speech recognition: on this device** or **on the server** (with the reason).
-3. A device that needs more than `DEVICE_TEST_MAX_MS` (4 s, `web/stt-client.js`) for the test stays on the server; **Test this
-   device again** repeats it. The result is remembered in the browser.
-4. A single part goes to the server when the device hears nothing in it, errors or takes too long. After two failures in a
-   row the server takes over until you reload the page.
+1. The sign-in page says that the download will happen. With the private link you tap **Continue** once.
+2. On the first visit the page downloads about 143 MB from your own server (127 MB speech model, the rest the runtime),
+   **also on mobile data**, and then tests the device's speed. The line under the call buttons shows the progress. You can
+   call straight away: the server recognises your speech until the device is ready.
+3. So that a call is not disturbed, the download slows down while one is running, and the speed test waits until you hang up.
+4. The line then says **Speech recognition: on this device**, or **on the server** with the reason.
+5. A device is too weak, and stays on the server, when it needs more than `DEVICE_TEST_MAX_MS` (6 s, `web/stt-client.js`)
+   for the test, cannot run the model, or the page died while the model was running. The browser remembers this;
+   **Test this device again** repeats the test.
+6. The server also listens while the device is not ready yet, after a failed download (tried again on the next visit), in a
+   browser that cannot run the model, and for a single part in which the device hears nothing, errors or takes too long.
+   After two failures in a row the server takes over until you reload the page.
+7. On a phone the recognition is limited to two CPU threads, so that it does not take the processor from the page (and on
+   busy cores two are faster than four). A computer keeps the runtime's own choice.
 
 Accuracy can be lower than the server's. Measured word errors and times are in the ADR.
 
@@ -420,12 +450,12 @@ Run `.venv/bin/python -m ai_tutor --check` first. Full table: [docs/troubleshoot
 * **Slow first turn** -> models load on first use (the server pre-loads them at start); later turns need ~5 s to the first audio.
 * **My end phrase is not recognised** -> look at the dashed bubble: it shows what Whisper heard. `small.en` may mishear a short phrase with your accent; choose a longer, clearer phrase (`AI_TUTOR_END_PHRASE=I have finished my turn now`), tap **Send**, or wait for the 10 s timeout. Details: [troubleshooting](docs/troubleshooting.md#my-end-phrase-is-not-recognised).
 * **Words not recognised** -> the speech model is English-only (`small.en`); **Polish words are recognised poorly** (they come out as English-sounding guesses).
-* **Call stops when the screen locks** -> keep the screen on; Chrome/Tailscale battery "No restrictions".
+* **Call stops when the screen locks** -> set the browser's and Tailscale's battery to "No restrictions"; if it still stops, keep the screen on. The `call visibility` log lines show what happened ([Screen off](#screen-off-or-another-app-during-a-call)).
 * **Hangs on "Thinking..." / 502 / nothing answers** -> see [Operations](#operations-start-restart-stop) (Restart button, `systemctl --user restart ai-tutor`).
 
 ## 5. Security notes (short)
 
-* Binds **127.0.0.1 only**; every route needs the **token** (URL fragment -> HttpOnly SameSite=Strict cookie); rate limits and size caps; model from an allowlist.
+* Binds **127.0.0.1 only**; every route needs the **token** (URL fragment -> HttpOnly SameSite=Lax cookie); rate limits and size caps; model from an allowlist.
 * Exposure only through **`tailscale serve`** (tailnet-only). **Never `tailscale funnel`.** Set `AI_TUTOR_PUBLIC_HOST=<machine>.<tailnet>.ts.net` so the server only answers to that name (and localhost).
 * `requirements.txt` is **hash-pinned** and installed with `--require-hashes`; unusual packages (`httpx2`, `httpcore2`) are explained in [docs/security.md](docs/security.md#supply-chain).
 * `scripts/show-link.sh --rotate-token` invalidates every link and cookie at once (a running server notices immediately).
@@ -461,7 +491,7 @@ checksum downloader, and the end-phrase endpoints (`/api/segment`, `/api/text-tu
 * **The end phrase depends on Whisper hearing it.** Tested with synthetic speech in headless Chromium, not with a real accent or microphone. If it is often missed, use a longer phrase, **Send**, or the 10 s timeout (see "How to end your turn").
 * **Not tested on a real phone by me.** What was exercised: headless Chromium with a fake microphone (login by fragment, call, VAD,
   upload, streaming, playback, mute, hang-up) and the server/agent end to end. The real Redmi/Xiaomi battery-menu wording, Mi Browser, MIUI/HyperOS background
-  limits, Bluetooth headsets and real-room echo are **unverified**.
+  limits, a call with the screen off, Bluetooth headsets and real-room echo are **unverified**.
 * **iOS / Safari is untested.** The code accepts MP4/AAC and has iOS workarounds (audio unlock, separate cookie jar for home-screen apps -> paste the link
   into the login box), but it was never run on an iPhone.
 * **Barge-in ("Let me interrupt the tutor") is untested on real hardware** and without headphones the tutor can hear itself; the first ~0.3 s of the interrupting speech is lost.

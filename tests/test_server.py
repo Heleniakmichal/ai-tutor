@@ -24,6 +24,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import wave
 from pathlib import Path
 
@@ -149,7 +150,7 @@ class AuthTests(ServerCase):
         self.assertIn("frame-ancestors 'none'", r.getheader("Content-Security-Policy"))
 
     def test_static_files_served_when_authed(self):
-        for p in ("/", "/app.js", "/vad.js", "/turn.js", "/style.css", "/icon-192.png", "/icon-512.png", "/manifest.webmanifest"):
+        for p in ("/", "/app.js", "/vad.js", "/turn.js", "/call-clock.js", "/style.css", "/icon-192.png", "/icon-512.png", "/manifest.webmanifest"):
             with self.subTest(p=p):
                 st, _, data = self.req("GET", p, headers=self.bearer())
                 self.assertEqual(st, 200)
@@ -159,6 +160,20 @@ class AuthTests(ServerCase):
         _, _, man = self.req("GET", "/manifest.webmanifest", headers=self.bearer())
         self.assertEqual(json.loads(man)["display"], "standalone")
 
+    def test_font_is_self_hosted_same_origin_and_needs_the_token(self):
+        css = (ROOT / "web" / "style.css").read_text(encoding="utf-8")
+        fonts = re.findall(r"url\(([^)]+)\)", css)
+        self.assertEqual(len(fonts), 4)
+        for p in fonts:
+            with self.subTest(p=p):
+                st, r, data = self.req("GET", p, headers=self.bearer())
+                self.assertEqual((st, r.getheader("Content-Type")), (200, "font/woff2"))
+                self.assertEqual(data[:4], b"wOF2")
+                self.assertEqual(self.req("GET", p)[0], 401)
+        csp = self.req("GET", "/", headers=self.bearer())[1].getheader("Content-Security-Policy")
+        self.assertIn("font-src 'self';", csp)
+        self.assertNotIn("http", csp)
+
     def test_exchange_sets_secure_cookie_and_cookie_works(self):
         body = json.dumps({"token": "wrong"})
         st, _, _ = self.req("POST", "/auth/exchange", body=body, headers={"Content-Length": str(len(body))})
@@ -167,7 +182,7 @@ class AuthTests(ServerCase):
         st, r, _ = self.req("POST", "/auth/exchange", body=body, headers={"Host": "machine.tailnet-name.ts.net"})
         self.assertEqual(st, 200)
         cookie = r.getheader("Set-Cookie")
-        for flag in ("HttpOnly", "SameSite=Strict", "Secure", "Max-Age="):
+        for flag in ("HttpOnly", "SameSite=Lax", "Secure", "Max-Age="):
             self.assertIn(flag, cookie)
         self.assertNotIn(TOKEN, cookie)  # cookie is derived, not the raw token
         pair = cookie.split(";")[0]
@@ -1238,7 +1253,7 @@ class FrontendTests(unittest.TestCase):
         self.assertLess(js.index("hangUp();              // hang up first"), js.index("fetch('/api/admin/restart'"))
 
     def test_js_syntax(self):
-        for f in ("app.js", "vad.js", "turn.js"):
+        for f in ("app.js", "vad.js", "turn.js", "call-clock.js"):
             r = subprocess.run([self.node, "--check", str(ROOT / "web" / f)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
 
@@ -1615,6 +1630,104 @@ class TextTurnTests(ServerCase):
             low = f.read_text(encoding="utf-8").lower()
             for word in ("end_phrase", "text-turn", "api/segment", "text_turn"):
                 self.assertNotIn(word, low, f.name)
+
+
+class CallVisibilityTests(ServerCase):
+    """POST /api/call-visibility: one log line about a running call while the page was hidden."""
+
+    REPORT = {"hidden": 0, "ended": 0, "hidden_s": 50, "ticks": 1564, "gap_ms": 34, "segs": 5,
+              "ctx": "running", "mic": "live", "audio_clock": 1}
+
+    def setUp(self):
+        super().setUp()
+        self.app._visibility.clear()
+
+    def post(self, body, headers=None):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            status = self.req("POST", "/api/call-visibility", body=body,
+                              headers=self.bearer(headers) if headers != {} else {})[0]
+        return status, [ln for ln in err.getvalue().splitlines() if "call visibility" in ln and "POST" not in ln]
+
+    def test_needs_sign_in_and_same_origin(self):
+        body = json.dumps(self.REPORT)
+        self.assertEqual(self.post(body, headers={}), (401, []))
+        self.assertEqual(self.post(body, headers={"Origin": "https://elsewhere.example"}), (403, []))
+
+    def test_one_compact_line(self):
+        status, lines = self.post(json.dumps(self.REPORT))
+        self.assertEqual(status, 200)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].endswith("call visibility hidden=0 hidden_s=50 ticks=1564 gap_ms=34 segs=5 ctx=running "
+                                          "mic=live audio_clock=1 ended=0"), lines[0])
+
+    def test_only_numbers_and_listed_words_reach_the_log(self):
+        bad = dict(self.REPORT, ctx="running\nturn model=forged", mic=["x"], ticks=-5, gap_ms=10 ** 30, note="secret words")
+        status, lines = self.post(json.dumps(bad))
+        self.assertEqual(status, 200)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("ticks=0 gap_ms=10000000 ", lines[0])
+        self.assertIn("ctx=? mic=? ", lines[0])
+        self.assertNotIn("forged", lines[0])
+        self.assertNotIn("secret", lines[0])
+
+    def test_refuses_junk_big_bodies_and_floods(self):
+        for body in ("not json", "[1]", json.dumps(dict(self.REPORT, ticks="many")), '{"ticks": Infinity}'):
+            with self.subTest(body=body):
+                self.assertEqual(self.post(body), (400, []))
+        self.assertEqual(self.post("x" * (vcs.MAX_VISIBILITY_BODY + 1))[0], 413)
+        with mock.patch.object(vcs, "VISIBILITY_PER_MINUTE", len(self.app._visibility)):
+            self.assertEqual(self.post(json.dumps(self.REPORT)), (429, []))
+
+
+class CallClockTests(unittest.TestCase):
+    """The listening loop must not depend on the page's timers (hidden page / screen off)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.node = shutil.which("node")
+        if not cls.node:
+            raise unittest.SkipTest("node not installed")
+
+    def run_js(self, js):
+        r = subprocess.run([self.node, "-e", js, str(ROOT / "web" / "call-clock.js")], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_worklet_reports_loudness_and_time_from_the_audio(self):
+        self.run_js("""
+const assert = require('assert'); let Proc; const out = [];
+global.sampleRate = 48000;
+global.AudioWorkletProcessor = class { constructor() { this.port = { postMessage: (m) => out.push(m) }; } };
+global.registerProcessor = (name, c) => { assert.strictEqual(name, 'mic-level'); Proc = c; };
+require(process.argv[1]);
+const p = new Proc(), block = new Float32Array(128).fill(0.5);
+for (let i = 0; i < 24; i++) assert.strictEqual(p.process([[block]]), true);
+assert.deepStrictEqual(out, [{ rms: 0.5, ms: 32 }, { rms: 0.5, ms: 32 }]);
+for (let i = 0; i < 12; i++) p.process([[]]);                     // no input: silence, but time passes
+assert.deepStrictEqual(out[2], { rms: 0, ms: 32 });
+""")
+
+    def test_worker_keeps_time(self):
+        self.run_js("""
+const assert = require('assert'); const got = [];
+global.self = { postMessage: (m) => got.push(m) };
+require(process.argv[1]);
+self.onmessage({ data: { every: 5 } });
+self.onmessage({ data: { after: 20, id: 7 } });
+setTimeout(() => {
+  self.onmessage({ data: { every: 0 } });
+  const n = got.length;
+  assert(got.filter((m) => m.tick).length >= 3); assert.strictEqual(got.filter((m) => m.id === 7).length, 1);
+  setTimeout(() => assert.strictEqual(got.length, n), 30);
+}, 80);
+""")
+
+    def test_page_drives_the_loop_from_the_audio_thread(self):
+        js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("audioWorklet.addModule(CLOCK_URL)", js)
+        self.assertIn("new Worker(CLOCK_URL)", js)
+        self.assertNotRegex(js, r"setInterval\(tick")
+        self.assertIn("/api/call-visibility", js)
 
 
 class EndPhraseFrontendTests(unittest.TestCase):

@@ -1,6 +1,6 @@
-/* Speech recognition on this device (docs/adr/0001): consent, one-time download, speed test, one segment at a time.
- * Loaded by app.js only when the server offers it. Whatever the device cannot do (not ready, slow, error, nothing
- * heard) is reported back as such, and app.js sends that segment's audio to the server as before.
+/* Speech recognition on this device (docs/adr/0001): part of the app. One-time download and speed test start by themselves,
+ * then one segment at a time. Loaded by app.js only when the server offers it. Whatever the device cannot do (not ready,
+ * weak, slow, error, nothing heard) is reported back as such, and app.js sends that segment's audio to the server.
  * The pure helpers at the top also load under node (unit tests). */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
@@ -10,14 +10,18 @@
 
   var RATE = 16000;
   // The speed test: a fixed amount of work (this much audio, exactly this many tokens). Passing = not slower than
-  // DEVICE_TEST_MAX_MS. Measured phones needed 1.8 s and 3.1 s per sentence; 5.7 s was too slow for conversation.
-  var DEVICE_TEST_MAX_MS = 4000;
+  // DEVICE_TEST_MAX_MS. The test covers 8 s of speech, so at 6 s a device still keeps up with a speaker (an old phone measured 4.5 s).
+  var DEVICE_TEST_MAX_MS = 6000;
   var TEST_SECONDS = 8, TEST_TOKENS = 32;
   var MIN_JOB_TIMEOUT_MS = 8000;      // a segment may take max(this, its own length) before the server takes over
   var LOAD_TIMEOUT_MS = 90000, DOWNLOAD_STALL_MS = 60000;
   var MAX_QUEUE = 3;                  // segments waiting for the device; more go straight to the server
   var MAX_FAILURES = 2;               // consecutive errors / timeouts, then the server for the rest of this visit
   var SILENCE_RMS = 0.006, PREROLL = 4000;   // 250 ms kept before the first sound
+  // Caution, because an old test phone froze while a model was loading:
+  var TEST_DELAY_MS = 5000;           // quiet time before a speed test: the page settles, the crash marker reaches disk
+  var CALL_DOWNLOAD_BPS = 250000;     // download speed while a call is running, so that the call keeps the line
+  var LOCK = 'ai-tutor-stt';          // one tab at a time loads the model
 
   /* -> the audio from shortly before the first sound on, or null when there is no sound at all */
   function trimLeadingSilence(pcm) {
@@ -45,6 +49,13 @@
   function maxTokens(seconds) { return Math.max(8, Math.ceil(seconds * 6.5)); }
   function jobTimeoutMs(seconds) { return Math.max(MIN_JOB_TIMEOUT_MS, Math.round(seconds * 1000)); }
   function testPassed(ms) { return ms <= DEVICE_TEST_MAX_MS; }
+  // WASM threads wait for each other by spinning. On a phone (a few fast cores, the rest slow) four of them take every
+  // core from the page and, when the cores are busy, are slower than two. 0 = the runtime's own choice.
+  function threadsFor(userAgent, coarsePointer) { return coarsePointer || /Android|iPhone|iPad|iPod|Mobi/.test(userAgent || '') ? 2 : 0; }
+  // an error that says nothing about the device: not remembered, tried again on the next visit
+  function notTheDevice(message) {
+    return /failed to fetch|dynamically imported module|importing a module|networkerror|load failed|HTTP \d|file is missing/i.test(message);
+  }
   function testAudio() {             // the same quiet noise every time
     var out = new Float32Array(TEST_SECONDS * RATE), x = 12345, i;
     for (i = 0; i < out.length; i++) { x = (x * 1103515245 + 12345) % 2147483648; out[i] = (x / 2147483648 - 0.5) * 0.1; }
@@ -52,12 +63,16 @@
   }
 
   // ---------------------------------------------------------------- browser part
-  function create() {
+  /* options.inCall: a call is already running; app.js reports later changes with setInCall() */
+  function create(options) {
     var $ = function (id) { return document.getElementById(id); };
-    var el = { box: $('sttBox'), status: $('sttStatus'), offer: $('sttOffer'), offerText: $('sttOfferText'),
-               yes: $('sttYes'), no: $('sttNo'), bar: $('sttBar'), change: $('sttChange') };
+    var el = { box: $('sttBox'), status: $('sttStatus'), bar: $('sttBar'), change: $('sttChange') };
     var info = null, worker = null, waiting = {}, nextId = 1, session = 0;   // session: bumps when the worker is dropped
-    var phase = 'starting', note = '', failures = 0, queue = Promise.resolve(), queued = 0;
+    var phase = 'starting', failures = 0, queue = Promise.resolve(), queued = 0;
+    var inCall = !!(options && options.inCall), testing = null, waiters = [];  // testing: set while a speed test runs
+    var release = null, marked = false;                                        // this tab's lock and crash marker
+    // a part failed while the page was hidden (a phone slows it down then): the server until the page is looked at again
+    var hiddenSlow = false;
 
     function get(key) { try { return JSON.parse(localStorage.getItem('alcall.' + key)); } catch (e) { return null; } }
     function put(key, v) {
@@ -68,18 +83,37 @@
     var mb = function (bytes) { return Math.round(bytes / 1e6); };
     var cacheName = function () { return 'ai-tutor-stt-' + info.tag; };
 
-    var CHANGE = { ready: 'Use the server instead', declined: 'Use this device…', failed: 'Test this device again',
-                   broken: 'Try this device again', error: 'Try again', downloading: 'Cancel' };
+    // there is no way to turn it off; a button only appears to try again
+    var RETRY = { failed: 'Test this device again', broken: 'Try this device again', error: 'Try again' };
     function show(next, why) {
-      phase = next; note = why || '';
+      phase = next;
       var where = phase === 'ready' ? 'on this device' : 'on the server';
-      el.status.textContent = 'Speech recognition: ' + where + (note ? ' (' + note + ')' : '');
+      el.status.textContent = phase === 'loading' ? 'Speech recognition loading…'
+        : 'Speech recognition: ' + where + (why ? ' (' + why + ')' : '');
       el.box.classList.toggle('local', phase === 'ready');
-      el.offer.hidden = phase !== 'offer';
       el.bar.hidden = phase !== 'downloading';
-      el.change.hidden = !CHANGE[phase];
-      el.change.textContent = CHANGE[phase] || '';
+      el.change.hidden = !RETRY[phase];
+      el.change.textContent = RETRY[phase] || '';
     }
+    function failed(why) { put('sttTest', { tag: info.tag, ok: false, why: why }); show('failed', why); }
+
+    // ---------------------------------------------------------------- waiting, one tab at a time, crash marker
+    function blocked() { return inCall || document.hidden; }
+    function idle() { return new Promise(function (res) { if (blocked()) waiters.push(res); else res(); }); }
+    function wake() { if (!blocked()) waiters.splice(0).forEach(function (res) { res(); }); }
+    function claim() {                  // -> false when another tab is working on the model
+      if (release || !navigator.locks) return Promise.resolve(true);
+      return new Promise(function (answer) {
+        navigator.locks.request(LOCK, { ifAvailable: true }, function (lock) {
+          if (!lock) { answer(false); return; }
+          return new Promise(function (res) { release = res; answer(true); });
+        }).catch(function () { answer(true); });
+      });
+    }
+    function free() { if (release) release(); release = null; }
+    // the marker: still there on the next visit (and no tab holds the lock) = the page died while the model was running
+    function mark() { marked = true; put('sttBusy', info.tag); }
+    function unmark() { if (marked) { marked = false; put('sttBusy', null); } }
 
     // ---------------------------------------------------------------- worker
     function dropWorker() {
@@ -101,6 +135,7 @@
         Object.keys(waiting).forEach(function (id) { waiting[id].fail(new Error('the recognition worker crashed')); });
       };
     }
+    function pace() { if (worker) worker.postMessage({ type: 'rate', bytesPerSecond: inCall ? CALL_DOWNLOAD_BPS : 0 }); }
     function call(msg, timeoutMs, onProgress, transfer) {
       return new Promise(function (res, rej) {
         var id = nextId++, timer = 0;
@@ -122,40 +157,63 @@
       for (var i = 0; i < info.files.length; i++) if (!await cache.match(info.files[i].url)) return false;
       return true;
     }
-    async function start(test) {           // only after the user said yes
+    async function start(forceTest) {
       spawn();
-      var mine = session;
+      var mine = session, fresh = false;
+      pace();
+      var alone = await claim();           // one tab downloads and loads; the lock is held until the setup is over
+      if (mine !== session) return;
+      if (!alone) { dropWorker(); return show('error', 'another tab is setting this up'); }
       try {
         if (!await downloaded()) {
           var total = info.files.reduce(function (a, f) { return a + f.size; }, 0);
           var code = info.total_bytes - total;     // the scripts, loaded separately by the browser
+          var progress = function (loaded) {
+            el.bar.value = loaded;
+            el.status.textContent = 'Speech recognition: on the server (downloading it once, ' + mb(loaded + code) + ' of ' +
+              mb(info.total_bytes) + ' MB' + (inCall ? ', slowly during the call' : '') +
+              '; then it runs on this device and your audio stays here)';
+          };
+          if (mine !== session) return;
           el.bar.max = total; el.bar.value = 0;
-          show('downloading', 'downloading for this device, ' + mb(info.total_bytes) + ' MB');
-          await call({ type: 'download', files: info.files, cacheName: cacheName() }, DOWNLOAD_STALL_MS, function (p) {
-            el.bar.value = p.loaded;
-            el.status.textContent = 'Speech recognition: on the server (downloading for this device: ' +
-              mb(p.loaded + code) + ' of ' + mb(info.total_bytes) + ' MB)';
-          });
+          show('downloading');
+          progress(0);
+          await call({ type: 'download', files: info.files, cacheName: cacheName() }, DOWNLOAD_STALL_MS,
+                     function (p) { progress(p.loaded); });
+          fresh = true;
         }
       } catch (e) {
         if (mine !== session) return;
-        dropWorker();
-        show('error', 'the download failed: ' + e.message);
-        return;
+        dropWorker(); free();
+        var full = /quota/i.test(e.name + ' ' + e.message);        // tried again on the next visit, like any failed download
+        return show('error', 'the download failed: ' + (full ? 'not enough storage' : e.message));
       }
       if (mine !== session) return;
-      var stored = get('sttTest'), needTest = test || !stored || stored.tag !== info.tag;
-      var hidden = document.hidden, watch = function () { hidden = hidden || document.hidden; };
-      document.addEventListener('visibilitychange', watch);
+      var stored = get('sttTest'), needTest = forceTest || !stored || stored.tag !== info.tag || !stored.ok;
+      // A speed test (and the first load after a download) never starts during a call or in a hidden page.
+      while ((needTest || fresh) && blocked()) {
+        show('waiting', 'downloaded, ' + mb(info.total_bytes) + ' MB; this device is ' +
+          (needTest ? 'tested' : 'set up') + ' after the call');
+        await idle();
+        if (mine !== session) return;
+      }
       try {
-        put('sttBusy', info.tag);        // still there on the next visit = the page died while the model was running
-        show('loading', needTest ? 'testing this device…' : 'loading the model…');
-        await call({ type: 'load', base: info.base, model: info.model, cacheName: cacheName() }, LOAD_TIMEOUT_MS);
+        mark();
+        if (needTest) {
+          testing = { force: forceTest };
+          show('testing', 'testing this device…');
+          await new Promise(function (res) { setTimeout(res, TEST_DELAY_MS); });
+          if (mine !== session) return;
+        } else show('loading');
+        var coarse = !!window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
+        await call({ type: 'load', base: info.base, model: info.model, cacheName: cacheName(),
+                     threads: threadsFor(navigator.userAgent, coarse) }, LOAD_TIMEOUT_MS);
         if (needTest) {
           var audio = testAudio();
           var r = await call({ type: 'run', audio: audio, maxTokens: TEST_TOKENS, minTokens: TEST_TOKENS },
                              DEVICE_TEST_MAX_MS * 4, null, [audio.buffer]);
-          if (!testPassed(r.ms)) throw new Error('too slow: ' + (r.ms / 1000).toFixed(1) + ' s in the speed test');
+          if (mine !== session) return;
+          if (!testPassed(r.ms)) { dropWorker(); return failed('too slow: ' + (r.ms / 1000).toFixed(1) + ' s in the speed test'); }
           put('sttTest', { tag: info.tag, ok: true, ms: Math.round(r.ms) });
         }
         if (mine !== session) return;
@@ -164,14 +222,21 @@
       } catch (e) {
         if (mine !== session) return;
         dropWorker();
-        var why = e.message === 'timeout' ? 'this device was too slow' : e.message;
-        if (hidden) { show('error', 'the test was interrupted: keep this page open'); return; }   // not the device's fault
-        put('sttTest', { tag: info.tag, ok: false, why: why.slice(0, 200) });
-        show('failed', why);
+        console.warn('on-device recognition: the model did not start:', e.message);
+        if (notTheDevice(e.message)) show('error', 'could not load the model');
+        else failed(e.message === 'timeout' ? 'this device was too slow' : 'the model could not run on this device');
       } finally {
-        document.removeEventListener('visibilitychange', watch);
-        if (mine === session || !worker) put('sttBusy', null);
+        if (mine === session || !worker) { testing = null; unmark(); free(); }
       }
+    }
+    // A call or a hidden page would slow the speed test (and a loaded old phone may freeze): stop it, redo it later.
+    function interrupt() {
+      if (!testing) return;
+      var force = testing.force;
+      testing = null;
+      dropWorker(); unmark();            // the lock stays: the new start() needs it at once
+      show('waiting', 'this device is tested after the call');
+      start(force);
     }
     async function init() {
       el.box.hidden = false;
@@ -182,30 +247,26 @@
         if (!r.ok) throw new Error('HTTP ' + r.status);
         info = await r.json();
       } catch (e) { return show('unsupported', 'on-device recognition is unavailable'); }
-      el.offerText.textContent = 'Recognise your speech on this device? Your audio then stays here and only the text is sent ' +
-        '(a part it cannot understand still goes to the server). The first use downloads about ' + mb(info.total_bytes) +
-        ' MB (' + mb(info.model_bytes) + ' MB of it is the speech model): better on Wi-Fi. A short speed test follows.';
-      var choice = get('sttChoice'), stored = get('sttTest');
-      if (get('sttBusy') === info.tag) {
-        put('sttBusy', null);
-        stored = { tag: info.tag, ok: false, why: 'the page closed while the model was running' };
-        put('sttTest', stored);
-      }
-      if (choice === 'no') return show('declined');
-      if (choice !== 'yes') return show('offer');
-      if (stored && stored.tag === info.tag && !stored.ok) return show('failed', stored.why);
-      if (!await downloaded()) return show('offer');     // the browser dropped the files: ask again before downloading
+      put('sttChoice', null);           // earlier versions could be turned off; that choice no longer counts
+      if (!await claim()) return show('error', 'another tab is setting this up');
+      var crashed = get('sttBusy') === info.tag;
+      if (crashed) put('sttTest', { tag: info.tag, ok: false, why: 'the page closed while the model was running' });
+      put('sttBusy', null);
+      var stored = get('sttTest');
+      if (stored && stored.tag !== info.tag) stored = null;
+      if (stored && !stored.ok) { free(); return show('failed', stored.why); }
       return start(false);
     }
 
-    el.yes.onclick = function () { put('sttChoice', 'yes'); put('sttTest', null); start(true); };
-    el.no.onclick = function () { put('sttChoice', 'no'); show('declined'); };
-    el.change.onclick = async function () {
-      if (phase === 'ready' || phase === 'downloading') { put('sttChoice', 'no'); dropWorker(); show('declined'); }
-      else if (phase === 'declined') { if (await downloaded()) el.yes.onclick(); else show('offer'); }
-      else el.yes.onclick();
+    el.change.onclick = function () {
+      var again = phase !== 'error';     // after a download or load error a passed test still counts
+      if (again) put('sttTest', null);
+      start(again);
     };
-    window.addEventListener('pagehide', function () { put('sttBusy', null); });   // closed normally: not a crash
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) interrupt(); else { hiddenSlow = false; wake(); }
+    });
+    window.addEventListener('pagehide', function () { unmark(); free(); });   // closed normally: not a crash
 
     // ---------------------------------------------------------------- segments
     async function decode(blob) {                      // any recorder format -> 16 kHz mono
@@ -228,7 +289,7 @@
     }
     async function job(blob, isStale) {
       if (isStale()) return { location: 'stale' };
-      if (phase !== 'ready') return { location: 'fallback' };
+      if (phase !== 'ready' || (hiddenSlow && document.hidden)) return { location: 'fallback' };
       var mine = session, pcm, speech;
       try { pcm = await decode(blob); speech = trimLeadingSilence(pcm); }
       catch (e) { console.warn('on-device recognition: cannot decode the recording', e); return { location: 'fallback' }; }
@@ -242,7 +303,9 @@
         return { location: 'device', text: r.text, ms: Math.round(r.ms), audioS: +audioS.toFixed(2), rms: +rms.toFixed(5) };
       } catch (e) {
         console.warn('on-device recognition failed:', e.message);
-        if (mine === session && phase === 'ready') {
+        // slow because the screen is off says nothing about the device: not counted, and no model reload in the background
+        if (document.hidden) hiddenSlow = true;
+        else if (mine === session && phase === 'ready') {
           if (++failures >= MAX_FAILURES) { dropWorker(); show('broken', 'this device was too slow or failed'); }
           else restart();
         }
@@ -258,6 +321,11 @@
     init().catch(function (e) { console.warn(e); show('unsupported', 'on-device recognition is unavailable'); });
 
     return {
+      setInCall: function (value) {
+        inCall = !!value;
+        pace();
+        if (inCall) interrupt(); else wake();
+      },
       /* -> {location:'device', text, ms, audioS, rms} | {location:'fallback'|'server'|'stale'} */
       recognize: function (blob, isStale) {
         // after a failure on this device (broken, or the worker is restarting) the server is a fallback
@@ -273,5 +341,6 @@
   }
 
   return { create: create, trimLeadingSilence: trimLeadingSilence, usableText: usableText, maxTokens: maxTokens,
-           jobTimeoutMs: jobTimeoutMs, testPassed: testPassed, DEVICE_TEST_MAX_MS: DEVICE_TEST_MAX_MS };
+           jobTimeoutMs: jobTimeoutMs, testPassed: testPassed, DEVICE_TEST_MAX_MS: DEVICE_TEST_MAX_MS,
+           notTheDevice: notTheDevice, threadsFor: threadsFor };
 });

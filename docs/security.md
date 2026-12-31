@@ -24,8 +24,10 @@ the network path is hostile and keeps the agent as weak as possible.
 * A 256-bit random token is generated on the first start into `state/voice-call-token` (chmod 600). It is never logged and
   never put in a query string.
 * The private link carries it in the URL **fragment**: `https://<machine>.<tailnet>.ts.net/#t=<token>`. Browsers never send
-  fragments to servers. The page exchanges it once (`POST /auth/exchange`) for an **HttpOnly, SameSite=Strict, Secure (on https)**
+  fragments to servers. The page exchanges it once (`POST /auth/exchange`) for an **HttpOnly, SameSite=Lax, Secure (on https)**
   cookie valid for 90 days, and removes the fragment from the address bar. The cookie holds an HMAC of the token, not the token.
+  `Lax`, not `Strict`: an app opened from the home screen or a link must send the cookie on that first page load;
+  cross-site POSTs still do not carry it, and every POST also has a same-origin check.
 * **Every** route and method needs the cookie (or `Authorization: Bearer`); otherwise 401. The only unauthenticated endpoint is
   `/auth/exchange`, which itself needs the token.
 * Failed attempts are throttled (then 429) but a valid token always works, so nobody can lock you out. Behind `tailscale serve`
@@ -65,6 +67,13 @@ the 43-character token. The token link keeps working; both give the same cookie.
 * **Residual risk, stated plainly:** a human passphrase is far weaker than the token, so the real defences are tailnet-only exposure,
   the 12+ character passphrase and the throttle. Do not use this app with `tailscale funnel` while a password is enabled; treat a
   leaked password like a leaked token (`scripts/set-password.sh` again, or `--clear-password` + rotate the token).
+
+## Calls with the screen off
+
+* The page's CSP allows `media-src blob:` for one thing: the silent audio the page builds itself, which gives a call its
+  Android notification.
+* `POST /api/call-visibility` (same sign-in and same-origin rules, 512 bytes, 60/min) writes one log line when a running
+  call is hidden or shown again. Only clamped integers and state words from a fixed list reach the log.
 
 ## Resource limits
 
@@ -160,9 +169,9 @@ read-only) is the stronger fix and is not part of this project.
   `httpx2<3,>=2.0.0`** (checked in its PyPI metadata and in the installed `Requires-Dist`); that is how they enter this project (via
   `faster-whisper` and `tokenizers` -> `huggingface-hub`). Do not remove them while `huggingface-hub` 2.x is used.
 
-## Speech recognition in the browser (off by default)
+## Speech recognition in the browser (the default)
 
-`AI_TUTOR_DEVICE_STT=1`, see [ADR 0001](adr/0001-on-device-speech-recognition.md).
+On unless `AI_TUTOR_DEVICE_STT=0` (or the files are not downloaded), see [ADR 0001](adr/0001-on-device-speech-recognition.md).
 
 * **The transcript from the browser is untrusted input.** `POST /api/segment-text` needs the same sign-in and same-origin
   check as audio, shares the segment rate limit, is limited to 32 KB and 4000 characters, is cleaned (control characters) and
@@ -171,7 +180,7 @@ read-only) is the stronger fix and is not part of this project.
 * **Third-party code runs in the page's origin:** Transformers.js and ONNX Runtime Web, self-hosted, pinned by version and
   SHA-256 in `scripts/models.manifest.json`, never loaded from a CDN. The server hashes them again at start and refuses to
   serve altered files. One change is made while serving: the runtime import is pointed at the CPU-only build.
-* **CSP:** the page's policy is unchanged. Only the worker script and the library scripts it loads allow
+* **CSP:** recognition changes nothing in the page's policy. Only the worker script and the library scripts it loads allow
   `'wasm-unsafe-eval'` (WebAssembly, not JavaScript `eval`), with `connect-src 'self'`.
 * **Headers:** with the feature on, every response carries `Cross-Origin-Opener-Policy: same-origin` and
   `Cross-Origin-Embedder-Policy: require-corp` (needed for multi-threaded WASM).

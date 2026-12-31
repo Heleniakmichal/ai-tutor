@@ -13,6 +13,7 @@
 Sets (see scripts/models.manifest.json for URLs, sizes, checksums and licences):
     default:  whisper-small.en  kokoro  piper:en_US-lessac-medium
     extra:    piper:en_GB-alba-medium  piper:en_GB-cori-high  piper:en_US-lessac-high
+    extra:    supertonic-3 (voice tiers)  stt-browser (recognition in the browser; scripts/setup.sh fetches it)
 
 The fallback voice (default set: piper:en_US-lessac-medium, research-only licence) can be swapped for any other Piper
 set of the manifest with `--fallback-voice NAME` or `AI_TUTOR_FALLBACK_VOICE=NAME` (environment or .env); the default

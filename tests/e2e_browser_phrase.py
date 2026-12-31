@@ -143,6 +143,8 @@ def main() -> int:
                     events.append(f"{T():6.2f}s -> POST /api/turn (OLD audio path!)")
             page.on("request", on_request)
             page.goto(f"http://127.0.0.1:{PORT}/#t={token}")
+            if page.locator("#go").count():       # recognition in the browser is on: the download notice waits for a tap
+                page.click("#go")
             page.wait_for_selector("#callBtn", timeout=10000)
             page.wait_for_function("() => document.querySelectorAll('#voice option').length > 1", timeout=10000)
             errors.clear()   # the 401 console line of the intentional first visit without cookie is not an error of the page

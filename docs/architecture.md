@@ -16,13 +16,17 @@
                                                └─────────────────────────────────────────┘
 ```
 
-**Audio never leaves the machine.** Speech recognition and speech synthesis are local. What leaves the machine is only the
-*text* of what you said (the Whisper transcript) and the tutor's reply text, sent by OpenCode to your model provider.
+**Audio never leaves your devices.** Speech recognition (on the phone, else on the computer) and speech synthesis are local.
+What leaves them is only the *text* of
+what you said (the transcript) and the tutor's reply text, sent by OpenCode to your model provider.
 The phone <-> computer hop is encrypted by Tailscale/HTTPS and only reachable inside your tailnet.
 
 ## One turn
 
-1. The page listens with a small energy-based voice-activity detector (`web/vad.js`). Speech for ~120 ms starts a
+1. The page listens with a small energy-based voice-activity detector (`web/vad.js`). A hidden page (screen off) gets
+   its timers about once a second, so the detector is fed by the audio thread (`web/call-clock.js` as an AudioWorklet,
+   the loudness every ~30 ms); the same file as a dedicated worker is the second clock and times the call's timeouts.
+   Speech for ~120 ms starts a
    *segment*; **0.9 s of silence only closes the segment** (350 ms minimum voiced time, a segment is cut after 30 s). A pause never ends
    the turn: the turn ends with the **end phrase** (`AI_TUTOR_END_PHRASE`, default "that's over for now"), the **silence timeout**
    (`AI_TUTOR_END_TIMEOUT_MS`, default 10 s) or the **Send** button.
@@ -49,7 +53,14 @@ The phone <-> computer hop is encrypted by Tailscale/HTTPS and only reachable in
    decodes and plays the chunks gaplessly with WebAudio, then listens again.
 7. One log line per turn with numbers only (`turn model=... effort=... mode=... stt_ms=... first_audio_ms=... end=phrase segments=3 phrase_edits=0 since_speech_end_ms=... speech_end_to_first_audio_ms=...`); never transcripts, replies, audio or the token. `end=` is `phrase`, `timeout`, `button` or `limit`; count them to see how well your phrase is recognised. Segments log `segment idx=.. audio_s=.. stt_ms=.. chars=.. dropped=..`.
 
-With `AI_TUTOR_DEVICE_STT=1` (ADR 0001) step "segment -> server" has a second path: the page decodes the segment to 16 kHz,
+By default (ADR 0001; `AI_TUTOR_DEVICE_STT=0` or missing files = server only) step "segment -> server" is only the
+fallback. The page sets the model up by itself (`web/stt-client.js`): download into Cache Storage (paced to 250 kB/s while
+a call runs; `sw.js` leaves `/stt/` alone so that the pacing reaches the network), then a speed test, which never runs
+during a call or in a hidden page. A Web Lock keeps the setup to one tab; a marker in `localStorage` turns a page that
+died with the model running into "stay on the server". The page has no switch to turn this off; the sign-in page announces
+the download, and the private link waits for a tap there.
+
+Once ready, the page decodes the segment to 16 kHz,
 cuts the leading silence and runs Moonshine base in a Web Worker (`web/stt-client.js`, `web/stt-worker.js`), then sends the
 text to `POST /api/segment-text`, which replies like `/api/segment`. Not ready, empty, error or too slow -> the audio goes to
 `/api/segment` with `X-Stt-Fallback: 1`. One segment runs at a time; the accumulator keeps the order, so the end phrase works
