@@ -62,7 +62,7 @@ class RemoteTTS:
             sock = conn.sock                       # getresponse() may drop conn.sock ("Connection: close")
             res = conn.getresponse()
             data = bytearray()
-            while True:
+            while not res.isclosed():               # closed = all read; its socket must not be touched any more
                 left = deadline - time.monotonic()
                 if left <= 0:
                     raise RemoteUnavailable("timeout")

@@ -108,6 +108,21 @@ class Worker(WorkerCase):
         self.assertEqual(self.synth.calls, [("Hello there.", "supertonic:F3", 5, 1.1)])
         self.assertTrue(self.client().health())
 
+    def test_a_response_that_closes_its_socket_with_the_last_byte(self):
+        # Python 3.12 (the server's) does that; touching the socket afterwards then fails with "Bad file descriptor"
+        read1 = http.client.HTTPResponse.read1
+
+        def closing_read1(res, n=-1):
+            data = read1(res, n)
+            if res.length == 0 and not res.isclosed():
+                res._close_conn()
+            return data
+
+        with mock.patch.object(http.client.HTTPResponse, "read1", closing_read1):
+            client = self.client()
+            self.assertTrue(client.health())
+            self.assertEqual(client.synth("Hello there.", "F1", 8, 0.95), (wav_bytes(), 0.5, 0.25))
+
     def test_needs_the_secret(self):
         self.assertEqual(self.reason(self.client(secret="x" * 40)), "auth")
         self.assertFalse(self.client(secret="x" * 40).health())

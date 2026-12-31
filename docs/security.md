@@ -309,6 +309,46 @@ files.
 * Limits: 4 KB body, 600 characters, installed Supertonic voices from the catalogue only, steps and speed within the app's ranges, a bounded queue (`503` beyond it), 16 connections.
 * The app trusts the worker only for audio: the answer is size-capped and must parse as WAV.
 
+### The worker of the public server (reverse SSH tunnel)
+
+Set up by `scripts/deploy-worker.sh` and, as root on the worker machine, `scripts/worker-setup.sh`. The worker machine
+connects **out** to the server and opens `127.0.0.1:8766` there. The server gets no route and no login into the home
+network.
+
+**On the server**
+
+* **The tunnel account** `aivoicetunnel` has no shell and no password; root owns its `authorized_keys`, so it cannot
+  change them. The key line is
+  `restrict,port-forwarding,permitlisten="127.0.0.1:8766",permitopen="127.0.0.1:1",command="/bin/false"`.
+  Checked: no command, shell, pty or SFTP; no other listen port or address; no outgoing forward to a TCP port or a Unix
+  socket.
+* **One thing the key options cannot stop:** `permitlisten` covers TCP only. Whoever holds the key can also make the
+  server *listen* on a Unix socket in a world-writable folder such as `/tmp`. The socket is mode 600 and belongs to
+  `aivoicetunnel`, so only that account and root can connect to it. Closing this needs an sshd change (not made), in a
+  file under `/etc/ssh/sshd_config.d/`: `Match User aivoicetunnel` / `AllowStreamLocalForwarding no`.
+* **The port is open to every local process** (loopback). Without the secret it gets `401`. While the tunnel is down,
+  another local process could listen on 8766 and receive the secret and reply text from the app; so could another SSH
+  key of the server that is allowed to forward ports without a `permitlisten` limit.
+
+**On the worker machine**
+
+* **Its own account** `ai-tutor-worker`: no password, no shell, no `sudo`, no `docker` or other group. Code, Python and
+  models are under `/opt/ai-tutor-worker`, owned by root: neither this account nor an ordinary user can change them.
+* **Secret and tunnel key** are root's files, mode 600, in `/etc/ai-tutor-worker/`. Each service gets only its own one,
+  as a systemd credential, and sees only its own processes (both run as one account). The server's copy of the secret is `/etc/ai-tutor/worker-secret` (mode 600, user
+  `ai-tutor`). The tunnel encrypts it on the way.
+* **System services, sandboxed:** read-only file system, no home folders, no Plane or Docker data or socket, no devices,
+  private `/tmp`, no capabilities, system call filter, memory and CPU limits. The worker has **no network except
+  loopback**; the tunnel cannot reach private or link-local addresses (public IPv6 addresses of home devices are not
+  covered).
+* **Loopback stays open to both:** like any local user, the account can connect to services of that machine that listen
+  on `127.0.0.1` or on all addresses (including other software's web pages). Nothing in the code does.
+* **The server's host key is pinned** (`StrictHostKeyChecking yes`, copied over the root connection, not scanned).
+* **Root runs** only `setup.sh`, by hand, with the owner's password. It takes the code from an archive whose checksum is
+  given on the command line, a pinned `uv` with a pinned checksum, and hash-pinned wheels (no package code runs while
+  installing). The script itself lies in the owner's home folder: check its checksum before running it.
+* **The worker machine is trusted with the reply text** (one sentence per request) and can send any audio back.
+
 ## Telemetry (off by default)
 
 `AI_TUTOR_TELEMETRY=jsonl|console` writes OpenTelemetry spans and metrics locally (the file is created `0600`). Recorded:

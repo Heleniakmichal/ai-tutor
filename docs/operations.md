@@ -181,6 +181,65 @@ p50 / p95 time to first text ([ADR 0008](adr/0008-api-usage-records.md)). Record
 
 The database has one writer in mind: run one tutor server against it at a time, or one can show stale conversations.
 
+### Voice worker (a second machine that speaks faster)
+
+A machine at home synthesises the voice for the public server ([ADR 0004](adr/0004-second-machine-for-voice-capacity.md),
+[security](security.md#voice-worker-a-second-machine-off-by-default)). It connects out to the server with a reverse SSH
+tunnel; nothing on the server can reach the home network. When it is off, the server speaks everything itself.
+
+Installing or updating takes two steps, from the computer with the repository, after `deploy-vps.sh`:
+
+```bash
+scripts/deploy-worker.sh <worker-host> <ssh-host>                     # 1. server side; code put on the worker
+ssh -t <worker-host> 'sudo ai-tutor-worker-setup/setup.sh <checksum>' # 2. the owner of that machine; step 1 prints it
+scripts/deploy-worker.sh <worker-host> <ssh-host> --status
+scripts/deploy-worker.sh <worker-host> <ssh-host> --off               # the server stops using it
+```
+
+**Every update of the worker's code needs step 2 again**, with the machine owner's sudo password: the code there belongs
+to root, and nobody has passwordless root. Step 1 says when the installed code differs from the repository; the old
+worker keeps serving until step 2. Step 1 alone restarts `ai-tutor` on the server only when the worker settings or the
+secret changed. `deploy-vps.sh` keeps those settings.
+
+`setup.sh` ([source](../scripts/worker-setup.sh)) creates the account `ai-tutor-worker`, installs two system services
+and checks the result (`SELF-CHECK: OK`). The new services replace the running ones only once they work; if they do not,
+the previous ones are started again. Running it twice is harmless. To check the file before running it:
+`ssh <worker-host> 'sha256sum ai-tutor-worker-setup/setup.sh'` against `sha256sum scripts/worker-setup.sh`.
+
+On the worker machine:
+
+```bash
+systemctl status ai-tutor-tts-worker ai-tutor-tts-tunnel
+journalctl -u ai-tutor-tts-worker -f          # one line per sentence: numbers only
+journalctl -u ai-tutor-tts-tunnel -n 30
+```
+
+| What happens | What the server does |
+|---|---|
+| Worker machine off, or both services stopped | the connection is refused at once; everything is spoken on the server |
+| Only the worker service stopped | the same: the tunnel closes the connection at once |
+| Worker machine loses the network or power | the server holds the tunnel port until its sshd notices (`ClientAliveInterval` x `ClientAliveCountMax`, about 90 to 150 s). A sentence sent there in that time waits `AI_TUTOR_WORKER_TIMEOUT` (6 s) first, at most once per 30 s |
+| Back again | the tunnel reconnects by itself (retry every 10 s); the server tries the worker again within 30 s |
+
+On the server, `journalctl -u ai-tutor | grep '\[voice\]'` shows "remote voice worker unavailable (...)" and "is back".
+A turn that had to do without the worker has `voice_fallback=<reason>` in its log line.
+
+**Stopping the services too**, after `--off`: `ssh -t <worker-host> 'sudo ai-tutor-worker-setup/setup.sh --off'`.
+Switching on again is steps 1 and 2.
+
+**Removing all of it:** first both `--off` commands. Then on the server
+`userdel aivoicetunnel && rm -rf /var/lib/aivoicetunnel /etc/ai-tutor/worker-secret`, and as root on the worker machine:
+
+```bash
+rm /etc/systemd/system/ai-tutor-tts-{worker,tunnel}.service && systemctl daemon-reload
+userdel ai-tutor-worker
+rm -rf /etc/ai-tutor-worker /opt/ai-tutor-worker /var/lib/ai-tutor-worker
+```
+
+Before rolling the app back to a release older than 2026-12-31 (`deploy-vps.sh --rollback`), switch the worker off:
+older releases cannot read the worker's answers on the server's Python 3.12, so they would wait for it and then speak
+the sentence themselves.
+
 ### Install cloudflared (once, on the server, as root)
 
 Create the tunnel in the Cloudflare dashboard first and keep its **token** (the long string in the install command shown

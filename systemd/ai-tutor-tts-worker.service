@@ -1,0 +1,78 @@
+# The voice worker (docs/adr/0004): a systemd SYSTEM unit on the second machine, installed by scripts/worker-setup.sh.
+# Synthesises Supertonic for the public server; listens on 127.0.0.1:8766 only, reached through
+# ai-tutor-tts-tunnel.service.
+[Unit]
+Description=ai-tutor: voice synthesis worker (127.0.0.1:8766)
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=ai-tutor-worker
+Group=ai-tutor-worker
+ExecStart=/opt/ai-tutor-worker/current/venv/bin/python -m ai_tutor.tts_worker
+WorkingDirectory=/opt/ai-tutor-worker/current
+Environment=AI_TUTOR_ENV_FILE=/etc/ai-tutor-worker/env
+Environment=PYTHONPATH=/opt/ai-tutor-worker/current/src
+Environment=HF_HUB_OFFLINE=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+# the secret stays a root-only file; systemd hands this service its own copy
+LoadCredential=secret:/etc/ai-tutor-worker/secret
+Environment=AI_TUTOR_WORKER_SECRET_FILE=%d/secret
+StateDirectory=ai-tutor-worker
+StateDirectoryMode=0700
+Restart=always
+RestartSec=5
+
+# The machine also runs other services: at most half of its 8 threads, a low share when they are busy, and a memory
+# ceiling; under memory pressure the kernel takes the worker first.
+CPUQuota=400%
+CPUWeight=30
+MemoryHigh=1500M
+MemoryMax=2G
+MemorySwapMax=0
+TasksMax=128
+OOMScoreAdjust=500
+
+# Sandbox: read-only system, no home folders, no data of the other services, no devices, no network but loopback.
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=-/opt/plane -/opt/containerd -/var/lib/docker -/var/lib/containerd -/run/docker.sock -/run/containerd -/var/backups -/mnt -/media
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+# Both services run as one account: without its own process tree, one could read the other's secret or key through /proc.
+PrivatePIDs=yes
+# as the first process of that tree it ignores a SIGTERM that comes before it has a handler; it keeps no state
+KillSignal=SIGKILL
+SuccessExitStatus=SIGKILL
+RemoveIPC=yes
+KeyringMode=private
+LimitCORE=0
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

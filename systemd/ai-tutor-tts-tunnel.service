@@ -1,0 +1,67 @@
+# A systemd SYSTEM unit on the voice worker's machine (docs/adr/0004), installed by scripts/worker-setup.sh. It connects
+# OUT to the public server and opens one port there on loopback: server 127.0.0.1:8766 -> this machine 127.0.0.1:8766.
+# The server's address and pinned host key are in /etc/ai-tutor-worker/.
+[Unit]
+Description=ai-tutor: reverse SSH tunnel from the voice worker to the public server
+After=network-online.target ai-tutor-tts-worker.service
+Wants=network-online.target ai-tutor-tts-worker.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=ai-tutor-worker
+Group=ai-tutor-worker
+# the key stays a root-only file; systemd hands this service its own copy
+LoadCredential=key:/etc/ai-tutor-worker/tunnel_ed25519
+ExecStart=/usr/bin/ssh -F /etc/ai-tutor-worker/ssh_config -i %d/key -N -T server
+# Also covers "no network yet" after a boot, and a port that the server still holds for a connection that has died
+# (its sshd drops that one after its ClientAlive timeout).
+Restart=always
+RestartSec=10
+
+MemoryMax=128M
+CPUQuota=50%
+TasksMax=16
+
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=-/opt/plane -/opt/containerd -/var/lib/docker -/var/lib/containerd -/run/docker.sock -/run/containerd -/var/backups -/mnt -/media -/var/lib/ai-tutor-worker
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+# Both services run as one account: without its own process tree, one could read the other's secret or key through /proc.
+PrivatePIDs=yes
+# as the first process of that tree it would ignore SIGTERM; it keeps no state
+KillSignal=SIGKILL
+SuccessExitStatus=SIGKILL
+RemoveIPC=yes
+KeyringMode=private
+LimitCORE=0
+# the server is on the internet: no private or local address is reachable (the DNS stub is on loopback). Public IPv6
+# addresses of devices at home are not covered.
+IPAddressAllow=localhost
+IPAddressDeny=10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fc00::/7 link-local multicast
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

@@ -213,6 +213,10 @@ fi
 
 say "Checking and starting"
 remote "$RELEASE" "$PUBLIC_HOST" <<'EOF'
+# a voice worker set up by scripts/deploy-worker.sh stays configured, also when the settings file was made anew
+if [ -f "$CONF/worker.env" ] && ! grep -q '^AI_TUTOR_WORKER_URL=' "$CONF/env"; then
+  cat "$CONF/worker.env" >>"$CONF/env"
+fi
 rel="$APP/releases/$1"
 grep -qx "AI_TUTOR_PUBLIC_HOST=$2" "$CONF/env" || die "$CONF/env names another public host than $2: edit it there first"
 grep -qx "AI_TUTOR_PUBLIC_MODE=cloudflare" "$CONF/env" || die "$CONF/env does not set AI_TUTOR_PUBLIC_MODE=cloudflare"

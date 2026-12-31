@@ -484,6 +484,10 @@ uv pip install --python .venv/bin/python --require-hashes -r requirements-option
   sentence itself and does not ask the worker again for `AI_TUTOR_WORKER_COOLDOWN` seconds (then by one sentence). The
   listener is not told; the log and telemetry record why. `--check` reports whether the worker is reachable.
 
+  For a public server with a worker at home, `scripts/deploy-worker.sh` (and once, as root on the worker,
+  `scripts/worker-setup.sh`) sets up both sides with a reverse SSH tunnel
+  ([operations](docs/operations.md#voice-worker-a-second-machine-that-speaks-faster)).
+
   The worker listens on loopback only. To reach it from another machine either publish it inside your tailnet
   (`tailscale serve --bg --https=8766 8766` on the worker, never `funnel`) or set `AI_TUTOR_WORKER_HOST` to its private
   VPN address.
