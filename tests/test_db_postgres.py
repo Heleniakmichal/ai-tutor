@@ -25,7 +25,9 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hermetic  # noqa: E402,F401  (neutral environment first, see tests/hermetic.py)
 
-from ai_tutor import api_agent, config, db, saved  # noqa: E402
+from ai_tutor import api_agent, config, db, saved, telemetry  # noqa: E402
+
+import test_usage  # noqa: E402
 
 URL = os.environ.get("TUTOR_TEST_DATABASE_URL", "")
 THROWAWAY = URL.split("?")[0].endswith("_test")
@@ -51,7 +53,7 @@ class PostgresCase(unittest.TestCase):
         return self.db._run("read", run)
 
     def drop_tables(self):
-        self.sql("DROP TABLE IF EXISTS notes, messages, conversations, users, schema_migrations")
+        self.sql("DROP TABLE IF EXISTS api_usage, notes, messages, conversations, users, schema_migrations")
 
 
 class SchemaTests(PostgresCase):
@@ -199,6 +201,46 @@ class StoreOnPostgresTests(PostgresCase):
             self.assertEqual(len(again.open(conv)["messages"]), 4)
             again.delete(conv)
             self.assertEqual(again.list(), [])
+
+
+class UsageTests(PostgresCase):
+    def test_the_new_migration_keeps_what_version_1_has(self):
+        self.drop_tables()
+        with mock.patch.object(db, "MIGRATIONS", db.MIGRATIONS[:1]):
+            self.db.migrate()
+            uid = self.db.user_id("owner")
+            self.db.put_note(uid, "p.md", "one")
+        self.assertEqual(self.db.migrate(), [2])
+        self.assertEqual(self.db.notes(uid), [("p.md", "one")])
+        with mock.patch.object(db, "MIGRATIONS", db.MIGRATIONS[:1]):     # the previous release after a rollback
+            self.assertEqual(self.db.migrate(), [])
+            self.assertEqual(self.db.user_id("owner"), uid)
+
+    def test_records_written_once_read_back_and_reported(self):
+        first = test_usage.record(day=telemetry.now_iso()[:10])
+        old = test_usage.record(day="2001-01-01", wait=None)
+        for r in (first, first, old):
+            self.db.add_usage(r)
+        self.assertEqual(self.db.usage_since("2000-01-01T00:00:00.000+00:00"), [old, first])
+        self.assertEqual(self.db.usage_since("2020-01-01T00:00:00.000+00:00"), [first])
+        state = Path(tempfile.mkdtemp(prefix="ai-tutor-test-"))
+        self.addCleanup(shutil.rmtree, state, True)
+        out = io.StringIO()
+        with mock.patch.multiple(config, DATABASE_URL=URL, STATE_DIR=state, TELEMETRY_FILE=state / "telemetry.jsonl"), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(db.main(["usage"]), 0)
+        self.assertIn("total: 1 API requests", out.getvalue())
+
+    def test_the_recorder_writes_through_a_real_database(self):
+        state = Path(tempfile.mkdtemp(prefix="ai-tutor-test-"))
+        self.addCleanup(shutil.rmtree, state, True)
+        self.drop_tables()                                  # it migrates by itself
+        log = telemetry.UsageLog(state / "telemetry.jsonl", db.Database(URL))
+        log.record(test_usage.record())
+        self.assertTrue(log.flush())
+        log.close()
+        self.assertEqual(len(self.db.usage_since("2000-01-01T00:00:00.000+00:00")), 1)
+        self.assertFalse(log.path.exists())
 
 
 class CommandTests(PostgresCase):

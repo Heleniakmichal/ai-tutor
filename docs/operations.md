@@ -166,6 +166,19 @@ cd /opt/ai-tutor/current && runuser -u ai-tutor -- env AI_TUTOR_ENV_FILE=/etc/ai
 
 (`--show-link --base-url https://<domain>` prints the private link the same way. It contains the token.)
 
+### Usage, cost and latency
+
+On the server, as root (`--days` counts today too; default 30; days are UTC):
+
+```bash
+cd /opt/ai-tutor/current && runuser -u ai-tutor -- env AI_TUTOR_ENV_FILE=/etc/ai-tutor/env PYTHONPATH=src \
+  venv/bin/python -m ai_tutor.db usage --days 7
+```
+
+It only reads. Per day and model: requests, those not `ok`, tokens, searches, cost, cost per request, cache hit share and
+p50 / p95 time to first text ([ADR 0008](adr/0008-api-usage-records.md)). Records the database did not take are in
+`telemetry.jsonl` in the state folder and are included.
+
 The database has one writer in mind: run one tutor server against it at a time, or one can show stale conversations.
 
 ### Install cloudflared (once, on the server, as root)

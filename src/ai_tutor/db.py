@@ -1,4 +1,5 @@
-"""Postgres storage for saved conversations and notes (docs/adr/0006). ALL SQL is in this file.
+"""Postgres storage for saved conversations and notes (docs/adr/0006) and the API usage records (docs/adr/0008).
+ALL SQL is in this file.
 
 Rules: every statement that touches a person's data names the user id; values are always passed as parameters; an error
 is reported as a class name and SQLSTATE only, because a driver message can quote the values (the conversation).
@@ -8,6 +9,8 @@ is reported as a class name and SQLSTATE only, because a driver message can quot
     python -m ai_tutor.db import-note FILE [NAME]  save a text / markdown file as a note; the same name replaces it
     python -m ai_tutor.db notes                    list the notes (names and sizes)
     python -m ai_tutor.db delete-note NAME
+    python -m ai_tutor.db usage [--days N]         tokens, cost and latency per day and model (default 30); reads only,
+                                                   works without a database too
 """
 from __future__ import annotations
 
@@ -18,8 +21,9 @@ import socket
 import sys
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 
-from . import config
+from . import config, telemetry
 
 # (version, name, SQL). Never edit one that has been released: add the next number.
 MIGRATIONS = [
@@ -64,7 +68,31 @@ MIGRATIONS = [
             PRIMARY KEY (user_id, name)
         );
     """),
+    # no user id and no foreign keys on purpose: numbers only, kept with or without consent to save conversations
+    (2, "api usage records", """
+        CREATE TABLE api_usage (
+            id                                     uuid PRIMARY KEY,
+            started_at                             timestamptz NOT NULL,
+            gen_ai_request_model                   text NOT NULL,
+            gen_ai_request_reasoning_level         text NOT NULL,
+            ai_tutor_mode                          text NOT NULL,
+            gen_ai_conversation_id                 text,
+            gen_ai_usage_input_tokens              bigint NOT NULL,
+            gen_ai_usage_cache_read_input_tokens   bigint NOT NULL,
+            gen_ai_usage_cache_write_input_tokens  bigint NOT NULL,
+            gen_ai_usage_output_tokens             bigint NOT NULL,
+            ai_tutor_web_searches                  integer NOT NULL,
+            ai_tutor_usage_estimated               boolean NOT NULL,
+            ai_tutor_cost_usd                      double precision NOT NULL,
+            ai_tutor_time_to_first_text            double precision,
+            gen_ai_client_inference_duration       double precision NOT NULL,
+            ai_tutor_outcome                       text NOT NULL CHECK (ai_tutor_outcome IN ('ok', 'error', 'aborted')),
+            error_type                             text
+        );
+        CREATE INDEX api_usage_started ON api_usage (started_at);
+    """),
 ]
+USAGE_SCHEMA = 2                    # the first version that has api_usage
 
 _NOTE_NAME = re.compile(r"(?=.*\S)[\w .-]{1,100}")     # it appears inside the tutor's instructions
 # A tunnel that stops forwarding still acknowledges what is sent to it, so neither TCP nor the server's own timeouts end
@@ -121,6 +149,10 @@ SQL_NOTE_DELETE = "DELETE FROM notes WHERE user_id = %s AND name = %s"
 SQL_COUNTS = """
     SELECT (SELECT count(*) FROM users WHERE id = %(u)s), (SELECT count(*) FROM conversations WHERE user_id = %(u)s),
            (SELECT count(*) FROM messages WHERE user_id = %(u)s), (SELECT count(*) FROM notes WHERE user_id = %(u)s)"""
+_USAGE_COLUMNS = ", ".join(f.replace(".", "_") for f in telemetry.USAGE_FIELDS)
+SQL_USAGE_ADD = (f"INSERT INTO api_usage ({_USAGE_COLUMNS}) VALUES ({', '.join(['%s'] * len(telemetry.USAGE_FIELDS))}) "
+                 "ON CONFLICT (id) DO NOTHING")
+SQL_USAGE_SINCE = f"SELECT {_USAGE_COLUMNS} FROM api_usage WHERE started_at >= %s ORDER BY started_at"
 
 
 class DbError(Exception):
@@ -300,6 +332,19 @@ class Database:
         row = self._rows("read", SQL_COUNTS, {"u": user_id})[0]
         return dict(zip(("users", "conversations", "messages", "notes"), row))
 
+    # -- usage of the model API (no user data: numbers and names, see telemetry.USAGE_FIELDS)
+    def add_usage(self, record: dict) -> None:
+        self._count("write", SQL_USAGE_ADD, [record[f] for f in telemetry.USAGE_FIELDS])
+
+    def usage_since(self, since: str) -> list[dict]:
+        out = []
+        for row in self._rows("read", SQL_USAGE_SINCE, (since,)):
+            record = dict(zip(telemetry.USAGE_FIELDS, row))
+            record["id"] = str(record["id"])
+            record["started_at"] = record["started_at"].astimezone(timezone.utc).isoformat(timespec="milliseconds")
+            out.append(record)
+        return out
+
     def ping(self) -> None:
         self._rows("read", "SELECT 1")
 
@@ -323,7 +368,8 @@ USER_HANDLE = "owner"       # one account today (one password); everything is st
 
 
 MAX_NOTE_CHARS = 200_000
-_USAGE = "usage: python -m ai_tutor.db migrate | status | import-note FILE [NAME] | notes | delete-note NAME"
+_USAGE = ("usage: python -m ai_tutor.db migrate | status | import-note FILE [NAME] | notes | delete-note NAME | "
+          "usage [--days N]")
 _ARGS = {"migrate": (0, 0), "status": (0, 0), "import-note": (1, 2), "notes": (0, 0), "delete-note": (1, 1)}
 
 
@@ -345,9 +391,48 @@ def read_note(path: str) -> str:
     return text
 
 
+def usage_command(rest: list[str]) -> int:
+    """The usage report: the database's records and those that had to go to the local file."""
+    if len(rest) == 1 and rest[0].startswith("--days="):
+        rest = rest[0].split("=", 1)
+    days = 30
+    if rest:
+        if len(rest) != 2 or rest[0] != "--days" or not re.fullmatch(r"[1-9][0-9]{0,3}", rest[1]):
+            print(_USAGE, file=sys.stderr)
+            return 2
+        days = int(rest[1])
+    since = f"{(datetime.now(timezone.utc) - timedelta(days=days - 1)).date().isoformat()}T00:00:00.000+00:00"
+    path = telemetry.usage_file(config.STATE_DIR)
+    code, records = 0, []
+    if config.DATABASE_URL:
+        db = Database(config.DATABASE_URL)
+        try:
+            if db.schema_version() >= USAGE_SCHEMA:
+                records = db.usage_since(since)
+            else:
+                print("warn the database has no usage table yet: run `python -m ai_tutor.db migrate` or start the server",
+                      file=sys.stderr)
+        except DbError as e:
+            print(f"error: database: {e.kind}; only the records in the local file are shown", file=sys.stderr)
+            code = 1
+        finally:
+            db.close()
+    try:
+        local = telemetry.read_usage(path, since)
+    except OSError as e:
+        print(f"error: cannot read {path.name} ({type(e).__name__})", file=sys.stderr)
+        local, code = [], 1
+    print(telemetry.usage_report(records + local))
+    if config.DATABASE_URL and local:
+        print(f"includes {len(local)} records from {path.name} (written while the database did not take them)")
+    return code
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     command, rest = (args[0], args[1:]) if args else ("", [])
+    if command == "usage":
+        return usage_command(rest)
     low, high = _ARGS.get(command, (1, 0))
     if not low <= len(rest) <= high:
         print(_USAGE, file=sys.stderr)

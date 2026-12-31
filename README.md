@@ -352,7 +352,7 @@ real environment variables win). The old prototype names still work as fallbacks
 | `AI_TUTOR_WORKER_SECRET` / `AI_TUTOR_WORKER_SECRET_FILE` | *(unset)* | shared secret (32+ characters) of the app and the worker |
 | `AI_TUTOR_WORKER_TIMEOUT` / `AI_TUTOR_WORKER_COOLDOWN` | `8` / `30` | seconds per sentence before it is spoken locally / seconds a failed worker is left alone |
 | `AI_TUTOR_WORKER_HOST` / `AI_TUTOR_WORKER_PORT` / `AI_TUTOR_WORKER_QUEUE` | `127.0.0.1` / `8766` / `4` | worker side: bind address, port, requests held at once (more get `503`) |
-| `AI_TUTOR_TELEMETRY` / `AI_TUTOR_TELEMETRY_FILE` | `off` / `<state>/telemetry.jsonl` | `jsonl` or `console`: OpenTelemetry spans and metrics |
+| `AI_TUTOR_TELEMETRY` / `AI_TUTOR_TELEMETRY_FILE` | `off` / `<state>/telemetry.jsonl` | `jsonl` or `console`: OpenTelemetry spans and metrics. The file also takes the `api` backend's [usage records](docs/adr/0008-api-usage-records.md) when there is no database (also with `off`); report: `python -m ai_tutor.db usage` |
 
 ### The Claude API backend (`AI_TUTOR_AGENT=api`)
 

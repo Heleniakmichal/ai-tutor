@@ -7,7 +7,8 @@ Differences from the OpenCode backend (agent.py):
   * the model has NO tools on a normal turn: no files, no shell. The news button is the one exception: it may search the
     web, and that request carries none of the conversation, so nothing you said can end up in a search query;
   * a hard daily cap on turns and on estimated cost (<state>/api-usage.json);
-  * no text is logged: names and numbers only.
+  * no text is logged: names and numbers only;
+  * every API request leaves one usage record, also numbers only (telemetry.UsageLog, docs/adr/0008).
 """
 from __future__ import annotations
 
@@ -18,9 +19,10 @@ import re
 import secrets
 import threading
 import time
+import uuid
 from pathlib import Path
 
-from . import claude_api, config, prompts
+from . import claude_api, config, prompts, telemetry
 from .agent import AgentError, log, write_private
 
 NEWS_SEARCHES = 1                   # web searches per news question
@@ -265,13 +267,16 @@ NEWS_SYSTEM = (
 
 class ApiAgent:
     def __init__(self, state_dir: Path, model=None, api_key: str | None = None, history: HistoryStore | None = None,
-                 budget: Budget | None = None):
-        """`model`: see claude_api (tests pass a fake). `history` can be shared with the server."""
+                 budget: Budget | None = None, usage: telemetry.UsageLog | None = None):
+        """`model`: see claude_api (tests pass a fake). `history` can be shared with the server. `usage`: where the
+        per-request records go; without one, only the file in the state folder."""
+        self.usage = usage or telemetry.UsageLog(telemetry.usage_file(state_dir))
         self.history = history or HistoryStore(state_dir / "conversations")
         self.budget = budget or Budget(state_dir / "api-usage.json")
         self._key = config.ANTHROPIC_API_KEY if api_key is None else api_key
         self._model = model
         self._replies: set = set()
+        self._aborted: set = set()          # replies that abort_all() cut off
         self._lock = threading.Lock()
 
     def problem(self) -> str | None:
@@ -293,9 +298,18 @@ class ApiAgent:
     def abort_all(self) -> int:
         with self._lock:
             replies = list(self._replies)
+            self._aborted.update(replies)
         for r in replies:
             r.close()
         return len(replies)
+
+    def close(self, wait_s: float = 2.0) -> None:
+        """At shutdown: cancel what is running, give it a moment to leave its record, write the records."""
+        self.abort_all()
+        deadline = time.monotonic() + wait_s
+        while self._replies and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.usage.close()
 
     def run(self, text: str, mode: str, ping=None, model: str = claude_api.DEFAULT_MODEL, info: dict | None = None,
             effort: str = "default"):
@@ -328,6 +342,7 @@ class ApiAgent:
                               search_uses=NEWS_SEARCHES if news else 0)
         events: queue.Queue = queue.Queue()
         t0 = time.time()
+        started_at, ended = telemetry.now_iso(), []      # ended: when the API was done, not when we had spoken it
 
         def reader() -> None:
             try:
@@ -341,6 +356,7 @@ class ApiAgent:
                 events.put(("error", claude_api.ModelError(type(e).__name__, "Something went wrong while asking "
                                                                              "Claude. Try again.")))
             finally:
+                ended.append(time.time())
                 events.put(("end",))
 
         with self._lock:
@@ -350,13 +366,14 @@ class ApiAgent:
         buffer, said_back, stop, failure = "", [], None, None
         cited, found = {}, {}               # url -> title, in the order they came
         received = 0
-        finished = cancelled = False
+        finished = cancelled = timed_out = False
         deadline = t0 + config.AGENT_TIMEOUT
         try:
             while not finished:
                 if ping:
                     ping()                  # raises when the page hung up
                 if time.time() > deadline:
+                    timed_out = True
                     raise ApiTurnError(f"Claude did not answer within {config.AGENT_TIMEOUT}s")
                 try:
                     batch = [events.get(timeout=POLL_S)]
@@ -407,8 +424,6 @@ class ApiAgent:
             raise
         finally:
             reply.close()
-            with self._lock:
-                self._replies.discard(reply)
             while not events.empty():       # cut off while speaking: the final counts may already be here
                 event = events.get_nowait()
                 if event[0] == "usage":
@@ -419,7 +434,27 @@ class ApiAgent:
                     finished = True
             complete = finished and failure is None and stop not in (None, "refusal") and bool(said_back)
             status = failure.kind if failure else "cancelled" if cancelled else "ok" if complete else "incomplete"
-            self._account(model, info, usage, complete, failure, system, messages, received, status)
+            with self._lock:
+                aborted = reply in self._aborted
+            # for the usage record: how the API request ended (a hang-up after the whole reply had come is "ok")
+            error = (failure.kind if failure else None if complete or aborted or cancelled else
+                     "timeout" if timed_out else "refusal" if stop == "refusal" else
+                     "incomplete" if stop is None else "empty_reply")
+            record = {
+                "id": str(uuid.uuid4()), "started_at": started_at,
+                "gen_ai.request.model": claude_api.MODEL_IDS[model], "gen_ai.request.reasoning.level": effort,
+                "ai_tutor.mode": "news" if news else prompts.normalize_mode(mode),
+                "gen_ai.conversation.id": conv or None,
+                "ai_tutor.time_to_first_text": info.get("first_text_s"),
+                "gen_ai.client.inference.duration": (ended[0] if ended else time.time()) - t0,
+                "ai_tutor.outcome": "error" if error else "ok" if complete else "aborted", "error.type": error,
+            }
+            try:
+                self._account(model, info, usage, complete, failure, system, messages, received, status, record)
+            finally:
+                with self._lock:
+                    self._replies.discard(reply)
+                    self._aborted.discard(reply)
             # Remember what was said. A cancelled reply keeps the question and what had been passed on; a request that
             # failed without any reply is not remembered (the learner will say it again).
             if said_back or cancelled:
@@ -435,17 +470,28 @@ class ApiAgent:
                     log(f"api history could not be saved ({type(e).__name__})")
 
     def _account(self, model: str, info: dict, usage: dict, complete: bool, failure, system: str, messages: list,
-                 received: int, status: str) -> None:
-        """Count the cost of a request, also one that was cancelled or failed half way, and log it: every request has
-        its own line, whether or not the page stayed for the reply. Where the API did not report a number (a cancelled
-        stream has no final usage), it is estimated on the high side from the text length."""
+                 received: int, status: str, record: dict) -> None:
+        """Count the cost of a request, also one that was cancelled or failed half way, log it and record it: every
+        request has its own line, whether or not the page stayed for the reply. Where the API did not report a number
+        (a cancelled stream has no final usage), it is estimated on the high side from the text length."""
         refused = failure is not None and not usage and received == 0      # nothing was generated: not billed
+        reported = dict(usage)
         if not complete and not refused:
             chars = sum(len(b["text"]) for b in system) if isinstance(system, list) else len(system)
             chars += sum(len(m["content"]) for m in messages)
             usage.setdefault("input_tokens", chars // 3)
             usage["output_tokens"] = max(usage.get("output_tokens", 0), received // 3 + 1)
+        # refusal and empty_reply ended normally, so their counts are final unless the line above raised them
+        unfinished = not complete and record["error.type"] not in ("refusal", "empty_reply")
+        estimated = not refused and (unfinished or usage != reported)
         cost = claude_api.cost_usd(model, usage)
+        fresh, out, read, write, searches = (usage.get(k) or 0 for k in claude_api.USAGE_KEYS)
+        record.update({
+            "gen_ai.usage.input_tokens": fresh + read + write,      # the convention counts cached tokens as input
+            "gen_ai.usage.cache_read.input_tokens": read, "gen_ai.usage.cache_write.input_tokens": write,
+            "gen_ai.usage.output_tokens": out, "ai_tutor.web_searches": searches,
+            "ai_tutor.usage.estimated": estimated, "ai_tutor.cost_usd": round(cost, 8),
+        })
         info["usage"] = {k: usage.get(k, 0) for k in claude_api.USAGE_KEYS}
         info["cost_usd"] = round(cost, 6)
         try:
@@ -453,6 +499,10 @@ class ApiAgent:
         except ApiTurnError as e:
             log(f"api usage not recorded: {e}")
         log(f"api request model={model} status={status} {usage_log(info)}")
+        try:
+            self.usage.record(record)
+        except Exception as e:  # noqa: BLE001 - recording never breaks a reply
+            log(f"api usage record dropped ({type(e).__name__})")
 
 
 def usage_log(info: dict) -> str:

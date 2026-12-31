@@ -117,14 +117,14 @@ Only the first ~800 characters of a reply are spoken; the rest stays text on the
 | `tts.py` | voice catalogue (`kokoro:*`, `piper:*`, `supertonic:*`), synthesis, fallbacks, sharing with a voice worker (`speak`); one synthesis at a time per machine, first come first served |
 | `remote_tts.py` | client of the voice worker (deadline per sentence, circuit breaker) and the choice of machine for a sentence |
 | `tts_worker.py` | `python -m ai_tutor.tts_worker`: Supertonic for an app on another machine; bearer secret, bounded queue, loopback by default |
-| `telemetry.py` | optional OpenTelemetry spans / metrics to JSONL or stderr; numbers only |
+| `telemetry.py` | numbers only: optional OpenTelemetry spans / metrics to JSONL or stderr; the usage record of every API request and its report (ADR 0008) |
 | `speech_text.py` | markdown/URL/emoji stripping and number/abbreviation normalisation for speech |
 | `prompts.py` | tutor persona, modes (chat / tutor / strict / interview), optional context-project text |
 | `agent.py` | `opencode run` driver, model + effort allowlists, registry of running agent processes (aborted on a requested restart), session store, fallback to Sonnet on `provider.no-route`, fail-closed agent check |
 | `agent_policy.py` | renders/installs the read-only OpenCode agent from `agents/ai-tutor-voice.md.template` |
 | `api_agent.py` | the `api` backend: conversation history, daily cap, sentence chunks, cancel, the news question |
 | `claude_api.py` | the only module that talks to the Claude API: model ids, prices, request, stream events, user messages for errors |
-| `db.py` | Postgres: migrations and every SQL statement; `python -m ai_tutor.db` (migrate, status, notes) |
+| `db.py` | Postgres: migrations and every SQL statement; `python -m ai_tutor.db` (migrate, status, notes, usage) |
 | `saved.py` | saved conversations and notes: memory cache, outbox, background writer, consent, what to do when the database is away |
 
 Frontend (`web/`): `index.html`, `app.js` (call lifecycle, recorder, playback), `chat-store.js` (the stored transcript), `saved.js` (saved conversations; only with a database), `vad.js` (VAD + NDJSON parser, unit-tested with node), `turn.js` (end-phrase matcher + segment accumulator, unit-tested with node: `tests/turn_logic_test.js`),

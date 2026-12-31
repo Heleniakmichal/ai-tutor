@@ -473,7 +473,10 @@ class App:
         if api is None and agent is None and config.BACKEND == "api":
             if config.DATABASE_URL:             # saved conversations and notes (docs/adr/0006)
                 self.history = saved.SavedStore(self.history, db.Database(config.DATABASE_URL), state_dir)
-            api = api_agent.ApiAgent(state_dir, history=self.history)
+            # usage records (docs/adr/0008): a connection of their own, so they never make a deletion or a save wait
+            usage = telemetry.UsageLog(telemetry.usage_file(state_dir),
+                                       db.Database(config.DATABASE_URL) if config.DATABASE_URL else None)
+            api = api_agent.ApiAgent(state_dir, history=self.history, usage=usage)
         self.api = api
         self.store = self.history if isinstance(self.history, saved.SavedStore) else None
         self.conversations = self.history if api else self.sessions      # what the tutor remembers
@@ -2167,6 +2170,8 @@ def main(argv: list[str] | None = None) -> int:
         pass
     finally:
         srv.server_close()
+        if app.api:
+            app.api.close()
     return 0
 
 
