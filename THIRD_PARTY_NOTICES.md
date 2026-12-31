@@ -29,6 +29,7 @@ summary, not legal advice - read the linked licences if you plan to redistribute
 | phonemizer 3.6.0 | **GPL-3.0-or-later** | text to phonemes for Kokoro |
 | piper-tts 1.8.0 | **GPL-3.0-or-later** | Piper voice runtime (https://github.com/OHF-voice/piper1-gpl) |
 | imageio-ffmpeg 0.8.2 | BSD-2-Clause | wheel ships a static `ffmpeg` executable built `--enable-gpl --enable-version3` (**GPL-3.0**); only run as a separate process to decode the browser's audio |
+| psycopg 3.3.11, psycopg-binary 3.3.11 | **LGPL-3.0-only** | Postgres driver for saved conversations and notes; the binary wheel bundles `libpq` and its dependencies under their own licences |
 | av 17.1.0 | BSD-3-Clause | PyAV; its wheel bundles FFmpeg shared libraries under their own licences (see the package's `licenses/` and `sboms/`) |
 | numpy 2.2.6 and the other pure-Python helpers | BSD-3-Clause / MIT / Apache-2.0 / similar | see each package's metadata |
 

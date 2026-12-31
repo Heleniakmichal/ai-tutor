@@ -77,7 +77,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import agent as agentmod
-from . import agent_policy, api_agent, auth, claude_api, config, device_stt, prompts, speech_text, stt, telemetry, tts
+from . import agent_policy, api_agent, auth, claude_api, config, db, device_stt, prompts, saved, speech_text, stt, telemetry, tts
 from .agent import (AgentError, DEFAULT_EFFORT, DEFAULT_MODEL, EFFORTS, MODEL_LABELS, MODELS, SessionStore,  # noqa: F401
                     log, parse_effort, parse_model, resolve_effort, run_agent_stream, voice_agent_problem)
 from .prompts import MODES, DEFAULT_MODE, build_prompt, normalize_mode  # noqa: F401
@@ -436,8 +436,11 @@ class App:
         # OpenCode backend, so that "New conversation" / sign-out remove what an earlier run has stored.
         self.history = api.history if api else api_agent.HistoryStore(state_dir / "conversations")
         if api is None and agent is None and config.BACKEND == "api":
+            if config.DATABASE_URL:             # saved conversations and notes (docs/adr/0006)
+                self.history = saved.SavedStore(self.history, db.Database(config.DATABASE_URL), state_dir)
             api = api_agent.ApiAgent(state_dir, history=self.history)
         self.api = api
+        self.store = self.history if isinstance(self.history, saved.SavedStore) else None
         self.conversations = self.history if api else self.sessions      # what the tutor remembers
         self.default_model = claude_api.DEFAULT_MODEL if api else DEFAULT_MODEL
         # (with the api backend or an injected agent there is no OpenCode to ask)
@@ -502,12 +505,17 @@ class App:
             return ""
         return conv
 
-    def claim_conversation(self, login: str) -> str:
+    def claim_conversation(self, login: str, wanted: str = "") -> str:
+        """`wanted`: the conversation the page shows (saved conversations only; see saved.SavedStore.claim)."""
+        cwd = str(agent_policy.workdir_for(CONTEXT_DIR))
+        if self.api:
+            return self.history.claim(self._tag("session-owner"), login, cwd, wanted)
         self.remembered_conversation(login)                 # drops a session that OpenCode no longer has
-        return self.conversations.claim(self._tag("session-owner"), login, str(agent_policy.workdir_for(CONTEXT_DIR)))
+        return self.sessions.claim(self._tag("session-owner"), login, cwd)
 
     def forget_conversation(self) -> None:
-        """"New conversation" and sign-out: whatever either backend keeps about the talk goes."""
+        """"New conversation" and sign-out: whatever either backend keeps about the talk goes. Saved conversations
+        (in the database) stay; deleting those is a separate, explicit request."""
         self.sessions.clear()
         self.history.clear()
 
@@ -706,6 +714,7 @@ STATIC_ROUTES = {
     "/vad.js": "vad.js",
     "/turn.js": "turn.js",
     "/chat-store.js": "chat-store.js",
+    "/saved.js": "saved.js",                   # asked for only when this server has a database
     "/call-clock.js": "call-clock.js",
     "/mic-warning.mp3": "mic-warning.mp3",     # spoken by the page when the system silences the microphone
     "/sw.js": "sw.js",
@@ -981,8 +990,15 @@ class Handler(BaseHTTPRequestHandler):
                 })
             if path == "/api/conversation":
                 login = self._login_tag()
+                if app.store:
+                    app.store.wait_ready()
                 conversation = app.remembered_conversation(login)
-                return self._json(200, {"user": app.transcript_owner(login), "conversation": conversation})
+                extra = {"store": app.store.status()} if app.store else {}
+                return self._json(200, {"user": app.transcript_owner(login), "conversation": conversation, **extra})
+            if app.store and path == "/api/store":
+                return self._json(200, app.store.status())
+            if app.store and (path == "/api/conversations" or path.startswith("/api/conversations/")):
+                return self._conversations(path)
             if path == "/api/voices":
                 return self._json(200, {
                     "default": tts.default_voice().id,
@@ -1010,6 +1026,8 @@ class Handler(BaseHTTPRequestHandler):
                 if CONTEXT_DIR is None and not app.api:      # feature off: nothing to ask about
                     return self._reject_and_close(404, "no context project configured (AI_TUTOR_CONTEXT_DIR)")
                 return self._turn(news=True)
+            if app.store and path in ("/api/saving", "/api/conversations/delete", "/api/conversations/delete-all"):
+                return self._store_post(path)
             if path == "/api/reset":
                 app.forget_conversation()
                 self._drain_small_body()
@@ -1034,6 +1052,54 @@ class Handler(BaseHTTPRequestHandler):
             self.rfile.read(n)
         elif n > MAX_LOGIN_BODY:
             self.close_connection = True
+
+    # -- saved conversations (only with a database; signed in like everything else, POSTs same-origin)
+    def _conversations(self, path: str) -> None:
+        """GET /api/conversations (the list) and /api/conversations/<id> (one, with its messages)."""
+        store = self.app.store
+        try:
+            if path == "/api/conversations":
+                rows = store.list()
+                return self._json(200, {"conversations": rows, "store": store.status()})
+            conv = saved.parse_id(path.rsplit("/", 1)[1])
+            found = store.open(conv) if conv else None
+        except saved.Unavailable as e:
+            return self._json(503, {"error": str(e)})
+        if found is None:
+            return self._json(404, {"error": "no such conversation", "gone": True})
+        return self._json(200, {**found, "store": store.status()})
+
+    def _store_post(self, path: str) -> None:
+        """POST /api/saving {"on": bool} (the answer to "save my conversations?"), /api/conversations/delete {"id"}
+        and /api/conversations/delete-all {"all": true}."""
+        app = self.app
+        try:
+            n = int(self.headers.get("Content-Length") or "")
+        except ValueError:
+            return self._reject_and_close(411, "Content-Length required")
+        if n <= 0 or n > MAX_LOGIN_BODY:
+            return self._reject_and_close(413, "bad body size")
+        try:
+            obj = json.loads(self.rfile.read(n))
+        except (ValueError, RecursionError):
+            obj = None
+        obj = obj if isinstance(obj, dict) else {}
+        out: dict = {"ok": True}
+        try:
+            if path == "/api/saving" and isinstance(obj.get("on"), bool):
+                out["conversation"] = app.store.set_saving(obj["on"], app._tag("session-owner"), self._login_tag())
+                log("saving conversations turned " + ("on" if obj["on"] else "off"))
+            elif path == "/api/conversations/delete" and saved.parse_id(obj.get("id")):
+                app.store.delete(saved.parse_id(obj["id"]))
+                log("one saved conversation deleted")
+            elif path == "/api/conversations/delete-all" and obj.get("all") is True:
+                app.store.delete_all()
+                log("all saved conversations deleted")
+            else:
+                return self._json(400, {"error": "bad request"})
+        except saved.Unavailable as e:
+            return self._json(503, {"error": str(e)})
+        return self._json(200, {**out, "store": app.store.status()})
 
     # -- routes
     def _restart(self) -> None:
@@ -1255,7 +1321,8 @@ class Handler(BaseHTTPRequestHandler):
                 with telemetry.span("ai_tutor.turn"):
                     question = api_agent.NEWS_QUESTION if app.api else CONTEXT_NEWS_TEXT
                     self._run_turn(body, mode, t_in, voice_id, fixed_text=question if news else user_text,
-                                   model=model, meta=meta, effort=effort, news=news)
+                                   model=model, meta=meta, effort=effort, news=news,
+                                   wanted=(self.headers.get("X-Conversation") or "")[:40])
                 self.wfile.write(b"0\r\n\r\n")
             except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
                 log("client went away mid-turn")
@@ -1401,7 +1468,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _run_turn(self, body: bytes, mode: str, t_in: float, voice_id: str | None = None,
                   fixed_text: str | None = None, model: str = DEFAULT_MODEL, meta: dict | None = None,
-                  effort: str = "default", news: bool = False) -> None:
+                  effort: str = "default", news: bool = False, wanted: str = "") -> None:
         app = self.app
         try:
             voice = tts.resolve(voice_id)   # unknown / uninstalled ids fall back to the default
@@ -1430,8 +1497,13 @@ class Handler(BaseHTTPRequestHandler):
             text = (st.get("text") or "").strip()
             if len(re.sub(r"[^A-Za-z0-9]", "", text)) < 2:
                 return self._emit({"type": "empty"})
+        conv = app.claim_conversation(self._login_tag(), wanted)
+        kept: dict = {}
+        if app.store:
+            timings["store_wait_ms"] = round(1000 * app.store.store_wait_s)      # added before the request to the model
+            kept = {"store": app.store.status(), "memory": app.store.memory_ok(conv)}
         self._emit({"type": "transcript", "text": text, "model": model, "effort": resolve_effort(effort),
-                    "conversation": app.claim_conversation(self._login_tag())})
+                    "conversation": conv, **kept})
         self._emit({"type": "state", "state": "thinking"})
 
         t_agent = time.time()
@@ -1523,10 +1595,9 @@ class Handler(BaseHTTPRequestHandler):
             # duration = time spent waiting for the agent (the synthesis in between is not counted)
             agent_span.set(duration_s=round(agent_wait, 4), first_text_s=first_text)
             agent_span.end()
-        if info.get("sources"):                        # where a news reply comes from: shown, not spoken
-            label = "Sources: " if info.get("sources_cited") else "Web search results: "
-            self._emit({"type": "reply", "seq": seq, "spoken": False,
-                        "text": label + " · ".join(f"{title} {url}" for title, url in info["sources"])})
+        links = api_agent.sources_line(info)         # where a news reply comes from: shown, not spoken
+        if links:
+            self._emit({"type": "reply", "seq": seq, "spoken": False, "text": links})
             seq += 1
         timings["agent_first_text_s"] = round(first_text, 2) if first_text is not None else None
         timings["first_audio_s"] = round(first_audio, 2) if first_audio is not None else None
@@ -1562,7 +1633,9 @@ class Handler(BaseHTTPRequestHandler):
         if info.get("usage"):
             timings.update(info["usage"], cost_usd=info.get("cost_usd"))
             api_log = " backend=api " + api_agent.usage_log(info)
-        self._emit({"type": "done", "timings": timings})
+        if app.store:
+            api_log += f" store_wait_ms={timings['store_wait_ms']}"
+        self._emit({"type": "done", "timings": timings, **({"store": app.store.status()} if app.store else {})})
         # one line per turn, numbers and names only: never the transcript, the reply, the token or audio
         log("turn model={} effort={} mode={} stt_ms={} agent_first_text_ms={} agent_total_ms={} tts_first_ms={} "
             "first_audio_ms={} total_ms={} sentences={} reply_chars={}{}{}{}".format(
@@ -1643,6 +1716,17 @@ def preflight() -> tuple[bool, list[str]]:
     if config.BACKEND == "api":
         problem = api_agent.ApiAgent(state_dir_default()).problem()
         row(problem is None, f"Claude API backend: {problem or 'API key set, anthropic package installed'}")
+        if config.DATABASE_URL:
+            database = db.Database(config.DATABASE_URL)
+            try:
+                version = database.schema_version()     # reads only
+                row(True, f"database: reachable, schema version {version} of {db.MIGRATIONS[-1][0]}")
+            except db.DbError as e:
+                lines.append(f"warn database not reachable ({e.kind}): conversations are not saved until it is")
+            finally:
+                database.close()
+        else:
+            lines.append("info database: not configured (AI_TUTOR_DATABASE_URL), no saved conversations or notes")
         lines.append(f"info daily limit: {config.API_DAILY_TURNS} replies, ${config.API_DAILY_USD:.2f} "
                      "(AI_TUTOR_API_DAILY_TURNS / _USD)")
     else:
@@ -1716,6 +1800,9 @@ def security_notes() -> list[str]:
                    "(set it to your tailnet name, see docs/security.md)")
     if config.BACKEND == "api":
         out.append("info api backend: the text of your conversation is sent to Anthropic (docs/security.md)")
+        if config.DATABASE_URL:
+            out.append("info database: saved notes (also sent to Anthropic) and, once you agree on the page, your "
+                       "conversations are stored there")
         return out
     w = agentmod.service_file_warning()
     if w:

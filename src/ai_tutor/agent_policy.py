@@ -180,7 +180,8 @@ def hardened_env(base: dict | None = None) -> dict:
     for k in list(env):
         if k in GIT_ENV_DROP or re.fullmatch(r"GIT_CONFIG_(KEY|VALUE)_\d+", k):
             del env[k]
-    env.pop("AI_TUTOR_ANTHROPIC_API_KEY", None)      # config takes it out of os.environ already; never pass it on
+    for secret in ("AI_TUTOR_ANTHROPIC_API_KEY", "AI_TUTOR_DATABASE_URL"):
+        env.pop(secret, None)                        # config takes them out of os.environ already; never pass them on
     env.update(git_env_pairs())
     return env
 

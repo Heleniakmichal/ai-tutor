@@ -76,10 +76,16 @@ the 43-character token. The token link keeps working; both give the same cookie.
 | `state/voice-call-session.json` (chmod 600) | OpenCode session id and folder, a random conversation id, a tag of the credential and, behind `tailscale serve`, of the tailnet login. No text, no login name | **New conversation**, **Sign out** |
 | `state/conversations/<id>.json` (dir 700, files 600; `api` backend only) | **the text** of the last turns (up to `AI_TUTOR_API_HISTORY_CHARS`), the conversation id, a tag of the credential and of the tailnet login. Not encrypted | **New conversation**, **Sign out**, a different sign-in |
 | `state/api-usage.json` (chmod 600; `api` backend only) | today's date, number of turns, estimated cost | overwritten the next day |
+| Postgres (`AI_TUTOR_DATABASE_URL`; only after consent) | **the text** of every saved conversation, titles, times, model names; a user id on every row; no sign-in name. Not encrypted by the app | **Delete** / **Delete all** under **Chats**; backups expire after 60 days |
+| Postgres, table `notes` | **the text** of the imported notes | `python -m ai_tutor.db delete-note NAME`, or a re-import; backups as above |
+| `state/db-outbox.json` (chmod 600) | **the text** of messages the database does not have yet | removed once written, or with the conversation |
+| `state/db-refused.json` (chmod 600) | **the text** of messages the database refused (should not happen) | with the conversation or **Delete all** |
+| `state/db-saving.json` (chmod 600) | whether saving is on. No text | |
+| The browser's `localStorage` (`alcall.conv`) | the id of the saved conversation on screen | **New conversation** and deleting replace it |
 | OpenCode's own database on the computer | the whole session history, as for any OpenCode session | only OpenCode removes it (`opencode session delete <id>`). **New conversation** and **Sign out** stop using a session, they do not delete it |
 
 * With the OpenCode backend the server stores no conversation text of its own; with the `api` backend it keeps the history file
-  above. Neither backend writes conversation text to the log or to telemetry.
+  or the database rows above. No conversation or note text is written to the log or to telemetry.
 * A browser never gets a transcript that belongs to another sign-in: the page shows nothing before `GET /api/conversation`
   has told whose it is (a tag that changes with the token, the password and the tailnet login), and the server does not
   continue a session for another tag. This is a privacy guard, not authentication: there is one account, whoever has the
@@ -87,6 +93,26 @@ the 43-character token. The token link keeps working; both give the same cookie.
 * Stored messages are put on the page as text, never as HTML.
 * `opencode run -s <id>` does not fail for a session that no longer exists, so before a restore and before every turn the
   server asks `opencode session export <id>` whether it is there (output discarded). Only "Session not found" counts.
+
+## Saved conversations and notes (optional, [ADR 0006](adr/0006-conversations-and-notes-in-postgres.md))
+
+* **Consent first.** No conversation is written to the database until the signed-in user accepts on the page. Refusing is
+  recorded too, and keeps the behaviour without a database. Notes are imported by the operator on the computer and are used
+  independently of that answer.
+* **The password** is part of `AI_TUTOR_DATABASE_URL` in `.env` (keep it mode 600). The variable is taken out of the process
+  environment at start, so no child process inherits it. Database errors are logged as a class name and SQLSTATE only: a
+  driver message can quote the values, which are the conversation.
+* **Transport:** the app adds no encryption of its own. Use an SSH tunnel (the server then talks to `127.0.0.1`) or require
+  TLS in the URL (`?sslmode=verify-full`). Never expose Postgres to the internet for this.
+* **SQL:** every statement is a constant in `db.py` with parameters; a test checks that each one that touches personal data
+  names the user id. The database role should own only this database and must not be a superuser.
+* **Routes** (`/api/conversations`, `/api/conversations/<id>`, `/api/store`, `/api/saving`, `/api/conversations/delete`,
+  `.../delete-all`) follow the rules of all others: sign-in, and same-origin for POST.
+* **One account.** Everything belongs to the one user. Whoever has the password or the token sees all saved conversations,
+  also from another tailnet login (unlike the temporary file history).
+* **Deleting** removes rows at once (messages go with their conversation). Backups made before are kept up to 60 days, and
+  Postgres itself may keep deleted data on disk until it reuses the space.
+* **Another device** keeps its copy of a deleted conversation in the browser until the page is opened there again.
 
 ## Calls with the screen off
 
@@ -259,8 +285,9 @@ text, audio, exception messages. Nothing is exported over the network.
   back. In every other setup the synthesised voice never leaves the machine either.
 * **To your model provider (via OpenCode):** the text transcript of each utterance, the tutor prompt, the tutor's replies, and any file
   text the agent reads from the context project.
-* **With the `api` backend, to Anthropic directly:** the transcript of each utterance, the tutor prompt and the kept history. For
-  the news button: a fixed question, from which Anthropic's web search tool makes a search query.
+* **With the `api` backend, to Anthropic directly:** the transcript of each utterance, the tutor prompt, the kept history and
+  the saved notes. For the news button: a fixed question, from which Anthropic's web search tool makes a search query.
+* **With `AI_TUTOR_DATABASE_URL`, to your database server:** the notes, and after consent the conversations.
 * **Not collected:** no analytics, no CDN, nothing is reported to anyone (the optional telemetry above stays in a local file).
   Logs hold timings and model names only.
 
@@ -273,6 +300,7 @@ text, audio, exception messages. Nothing is exported over the network.
 - [ ] You did not set `AI_TUTOR_AGENT` to a full-power agent.
 - [ ] With the `api` backend: `.env` is mode 600, the Claude account has prepaid credit without automatic top-up, and a spend
       limit is set in the Console.
+- [ ] With a database: it is reached through a tunnel or with verified TLS, the role is not a superuser, backups expire.
 - [ ] `AI_TUTOR_PUBLIC_HOST` is set to your `<machine>.<tailnet>.ts.net` name.
 - [ ] `~/.local/state/opencode/service.json` (OpenCode service URL + password, read by the "hang up" helper) is mode 600: the server
       warns at start and in `--check` if it is readable by group/others.

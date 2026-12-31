@@ -150,7 +150,7 @@ class AuthTests(ServerCase):
         self.assertIn("frame-ancestors 'none'", r.getheader("Content-Security-Policy"))
 
     def test_static_files_served_when_authed(self):
-        for p in ("/", "/app.js", "/vad.js", "/turn.js", "/chat-store.js", "/call-clock.js", "/mic-warning.mp3", "/style.css", "/icon-192.png", "/icon-512.png", "/manifest.webmanifest"):
+        for p in ("/", "/app.js", "/vad.js", "/turn.js", "/chat-store.js", "/saved.js", "/call-clock.js", "/mic-warning.mp3", "/style.css", "/icon-192.png", "/icon-512.png", "/manifest.webmanifest"):
             with self.subTest(p=p):
                 st, _, data = self.req("GET", p, headers=self.bearer())
                 self.assertEqual(st, 200)

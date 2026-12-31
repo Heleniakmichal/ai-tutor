@@ -25,7 +25,8 @@ English version: [README.md](README.md)
 modelu (przez OpenCode) trafia wyłącznie *tekst* tego, co powiedziałaś/powiedziałeś, oraz tekst odpowiedzi lektora. Widoczny czat
 zostaje w przeglądarce ([odświeżenie](#odświeżenie-strony-i-nowa-rozmowa)), a sama rozmowa w historii OpenCode na Twoim komputerze
 (z [backendem Claude API](#backend-claude-api-ai_tutor_agentapi) tekst idzie prosto do Anthropic, a historia jest prywatnym
-plikiem serwera). Bez analityki, bez zasobów z CDN.
+plikiem serwera albo, [jeśli to skonfigurujesz i się zgodzisz](#zapisane-rozmowy-i-notatki-backend-api-z-postgresem), wierszami
+w Twojej bazie Postgres). Bez analityki, bez zasobów z CDN.
 
 Więcej: [architektura](docs/architecture.md) · [model bezpieczeństwa](docs/security.md) · [szczegóły Tailscale](docs/tailscale-serve.md) ·
 [obsługa: start / restart / stop](#obsługa-start-restart-stop) · [rozwiązywanie problemów](docs/troubleshooting.md) · [benchmark (Sonnet vs Haiku)](docs/benchmark.md) · [licencje składników](THIRD_PARTY_NOTICES.md)
@@ -159,7 +160,8 @@ scripts/show-link.sh --base-url https://<maszyna>.<tailnet>.ts.net
 | **Voice** | zainstalowane głosy Kokoro/Piper (domyślnie `kokoro:af_heart`); zapamiętywane w przeglądarce |
 | **Szybkość** | po stronie serwera: `AI_TUTOR_SPEED` (domyślnie 0,95; 1,0 = ustawienie modelu) |
 | **Let me interrupt the tutor** | przerwanie lektora głosem (używaj słuchawek; domyślnie wyłączone; eksperymentalne) |
-| **New conversation** | najpierw pyta, potem usuwa wiadomości ze strony i zaczyna nową sesję OpenCode ([odświeżenie](#odświeżenie-strony-i-nowa-rozmowa)) |
+| **New conversation** | najpierw pyta, potem usuwa wiadomości ze strony i zaczyna nową sesję OpenCode ([odświeżenie](#odświeżenie-strony-i-nowa-rozmowa)). Z [zapisanymi rozmowami](#zapisane-rozmowy-i-notatki-backend-api-z-postgresem) o nic nie pyta: poprzednia zostaje |
+| **Chats** (góra strony) | tylko z bazą: zapisane rozmowy (otwórz, kontynuuj, usuń, usuń wszystkie, nowa) |
 | **Sign out** | najpierw pyta, potem wylogowuje tę przeglądarkę, usuwa zapisane wiadomości i kończy rozmowę po stronie lektora |
 | **What's new in my project?** | widoczny tylko z projektem kontekstowym: lektor zagląda do folderu i streszcza ostatnie zmiany |
 
@@ -285,6 +287,8 @@ prawdziwe zmienne środowiskowe mają pierwszeństwo). Stare nazwy z prototypu n
 | `AI_TUTOR_ANTHROPIC_API_KEY` | *(brak)* | klucz backendu `api`. Nie trafia do logów, do przeglądarki ani do procesów potomnych |
 | `AI_TUTOR_API_DAILY_TURNS` / `AI_TUTOR_API_DAILY_USD` | `200` / `0.50` | twarde dzienne limity backendu `api` (`0` = nic nie wysyłaj) |
 | `AI_TUTOR_API_HISTORY_CHARS` | `24000` | ile rozmowy backend `api` przechowuje i wysyła (2000..200000) |
+| `AI_TUTOR_DATABASE_URL` | *(brak)* | backend `api`: `postgresql://użytkownik:hasło@host:port/baza` dla [zapisanych rozmów i notatek](#zapisane-rozmowy-i-notatki-backend-api-z-postgresem). Traktowany jak klucz API (nie trafia do logów ani do procesów potomnych) |
+| `AI_TUTOR_NOTES_CHARS` | `8000` | ile znaków notatek trafia do instrukcji lektora (0..100000; `0` = żadne) |
 | `AI_TUTOR_AGENT_DIR` | `~/.config/opencode/agents` | gdzie instalowany jest plik agenta |
 | `AI_TUTOR_OPENCODE_BIN` | *(wyszukiwany, patrz niżej)* | pełna ścieżka do `opencode`. Gdy jest ustawiona, to **jedyny** kandydat: błędna wartość jest zgłaszana, a nie po cichu pomijana |
 | `AI_TUTOR_OPENCODE_STANDALONE` | `0` | `1` = `opencode run --standalone` (prywatny serwer na turę; wolniej, izolowanie) |
@@ -392,6 +396,40 @@ Reguły uprawnień są generowane ze ścieżki - tryb tylko-do-odczytu wymusza p
 Bez tej zmiennej nie ma żadnego prawa odczytu i model nie zobaczy niczego Twojego poza tym, co powiesz.
 
 ---
+
+### Zapisane rozmowy i notatki (backend `api` z Postgresem)
+
+Opcjonalnie ([ADR 0006](docs/adr/0006-conversations-and-notes-in-postgres.md)). Wiele zapisanych rozmów, te same na każdym
+urządzeniu, na którym się logujesz, oraz Twoje notatki dla lektora.
+
+```bash
+# w .env (chmod 600); baza i rola muszą istnieć, rola musi móc tworzyć tabele
+AI_TUTOR_DATABASE_URL=postgresql://USER:PASSWORD@127.0.0.1:PORT/DATABASE    # np. lokalny koniec tunelu SSH
+
+.venv/bin/python -m ai_tutor.db migrate                        # utwórz / zaktualizuj tabele (serwer też to robi)
+.venv/bin/python -m ai_tutor.db status                         # wersja schematu, liczba wierszy, czas jednego zapytania
+.venv/bin/python -m ai_tutor.db import-note notatki.md [NAZWA] # tekst lub markdown; ta sama nazwa zastępuje notatkę
+.venv/bin/python -m ai_tutor.db notes                          # lista; delete-note NAZWA usuwa
+```
+
+Po zmianie `.env` zrestartuj serwer. `python -m ai_tutor --check` pokazuje, czy baza jest osiągalna.
+
+* **Nic nie jest zapisywane bez Twojej zgody.** Strona pyta raz. **Not now** zostawia wszystko tak jak bez bazy. W **Chats**
+  możesz włączyć zapisywanie później albo je wyłączyć (zapisane rozmowy zostają, dopóki ich nie usuniesz). Rozmowa otwarta
+  w chwili zgody staje się pierwszą zapisaną.
+* **Źródłem prawdy jest baza**, przeglądarka trzyma tylko kopię rozmowy widocznej na ekranie. **New conversation** i **Sign
+  out** nie usuwają niczego, co zapisane.
+* **Usuwanie** (jednej albo wszystkich, w **Chats**) od razu usuwa wiersze. Notatek nie usuwa. Kopie zapasowe bazy trzymane
+  są w tej instalacji 60 dni, więc po tym czasie usunięta rozmowa znika całkowicie.
+* **Tytuły** to Twoje pierwsze słowa; bez dodatkowego wywołania modelu.
+* **Gdy baza albo tunel nie działa**, rozmowa działa dalej. Wiadomości czekają w `state/db-outbox.json` (tryb 600), są
+  zapisywane po powrocie, a strona mówi, że jeszcze nie są zapisane. Lista, otwieranie i usuwanie mówią, że się nie da.
+  Rozmowa, której serwer nie ma w pamięci, jest kontynuowana bez wcześniejszych wiadomości i strona też to mówi.
+* **Notatki** są wysyłane do Anthropic z każdą odpowiedzią, w kolejności nazw, do `AI_TUTOR_NOTES_CHARS` znaków (reszta jest
+  ucinana). Działają od importu (w ciągu minuty), także bez zgody na zapisywanie rozmów.
+* **Koszt:** długie rozmowy i notatki oznaczają więcej wysyłanego tekstu. Do zapytania trafia tylko ostatnie
+  `AI_TUTOR_API_HISTORY_CHARS` znaków rozmowy; w bazie zostaje całość.
+* Jeden proces serwera na bazę: odpowiada z pamięci i tylko on zapisuje rozmowy.
 
 ## 4. Rozwiązywanie problemów (skrót)
 

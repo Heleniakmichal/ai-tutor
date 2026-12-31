@@ -25,7 +25,8 @@ Polish version / wersja polska: [README.pl.md](README.pl.md)
 *text* of what you said and the tutor's text reply are sent to the model provider through OpenCode. The chat you see is
 kept in your browser ([reload](#reload-and-starting-over)); the conversation itself is in OpenCode's history on your computer
 (with the [Claude API backend](#the-claude-api-backend-ai_tutor_agentapi) the text goes to Anthropic directly and the history
-is a private file of the server). (Exception you have to
+is a private file of the server, or, [if you set it up and agree](#saved-conversations-and-notes-api-backend-with-postgres),
+rows in your Postgres database). (Exception you have to
 switch on: with a [second machine as voice worker](#supertonic-voice-worker-telemetry-and-load-test) the reply text also goes to it.)
 A capable phone [recognises your speech itself](#speech-recognition-on-the-phone) (the default), so your audio mostly does not even leave it.
 The tutor's voice is machine-generated. No analytics, no CDN assets.
@@ -163,7 +164,8 @@ screen (about 900 px and up, or a phone held sideways) the conversation is on th
 | **Voice** | the installed Kokoro/Piper voices (default `kokoro:af_heart`); remembered per browser |
 | **Speed** | server-side: `AI_TUTOR_SPEED` (default 0.95; 1.0 = model default) |
 | **Let me interrupt the tutor** | speak over the tutor to stop it (use headphones; off by default; experimental) |
-| **New conversation** | asks first, then removes the messages from the page and starts a fresh OpenCode session ([reload](#reload-and-starting-over)) |
+| **New conversation** | asks first, then removes the messages from the page and starts a fresh OpenCode session ([reload](#reload-and-starting-over)). With [saved conversations](#saved-conversations-and-notes-api-backend-with-postgres) it asks nothing: the previous one is kept |
+| **Chats** (top of the page) | only with a database: the saved conversations (open, continue, delete, delete all, new) |
 | **Sign out** | asks first, then signs this browser out, removes the stored messages and ends the conversation for the tutor |
 | **What's new in my project?** | only visible with a context project: the tutor looks at the folder and summarises recent changes |
 
@@ -321,6 +323,8 @@ real environment variables win). The old prototype names still work as fallbacks
 | `AI_TUTOR_ANTHROPIC_API_KEY` | *(none)* | key of the `api` backend. Never logged, never sent to the browser, not passed to child processes |
 | `AI_TUTOR_API_DAILY_TURNS` / `AI_TUTOR_API_DAILY_USD` | `200` / `0.50` | hard daily limits of the `api` backend (`0` = send nothing) |
 | `AI_TUTOR_API_HISTORY_CHARS` | `24000` | how much of the conversation the `api` backend keeps and sends (2000..200000) |
+| `AI_TUTOR_DATABASE_URL` | *(unset)* | `api` backend: `postgresql://user:password@host:port/database` for [saved conversations and notes](#saved-conversations-and-notes-api-backend-with-postgres). Treated like the API key (never logged, not passed to child processes) |
+| `AI_TUTOR_NOTES_CHARS` | `8000` | how many characters of the saved notes go into the tutor's instructions (0..100000; `0` = none) |
 | `AI_TUTOR_AGENT_DIR` | `~/.config/opencode/agents` | where the agent file is installed |
 | `AI_TUTOR_OPENCODE_BIN` | *(searched, see below)* | full path to `opencode`. When set it is the **only** candidate: a wrong value is reported, not silently ignored |
 | `AI_TUTOR_OPENCODE_STANDALONE` | `0` | `1` = `opencode run --standalone` (private server per turn; slower, isolated) |
@@ -367,7 +371,7 @@ ai_tutor --check`, and restart the server.
 * **Models:** Haiku (`claude-haiku-5-5`, the default) or Sonnet (`claude-sonnet-5-6`). A browser where you once chose a model
   keeps that choice.
 * **Effort:** Low / Medium / High are the API's `output_config.effort`; **Default** means Low here (or `AI_TUTOR_EFFORT`).
-* **Memory:** the server keeps the conversation in `state/conversations/` (mode 600). About the last 24,000 characters are sent
+* **Memory** (without a database, or until you agree to saving): the server keeps the conversation in `state/conversations/` (mode 600). About the last 24,000 characters are sent
   with a turn (`AI_TUTOR_API_HISTORY_CHARS`); older turns are dropped, without a notice on the page. **New conversation** and
   **Sign out** delete the file.
 * **Cost:** billed per token to your API key. Every request has a log line with token counts and an estimated cost. A hard daily
@@ -382,6 +386,42 @@ ai_tutor --check`, and restart the server.
 * **Privacy:** Anthropic receives the text of each turn, the tutor instructions and the kept history. It deletes API inputs and
   outputs within 30 days, with exceptions (usage policy violations: up to 2 years; legal requirements). Anyone else who uses
   your instance should be told this.
+
+### Saved conversations and notes (`api` backend with Postgres)
+
+Optional ([ADR 0006](docs/adr/0006-conversations-and-notes-in-postgres.md)). Several saved conversations, the same ones on every
+device where you sign in, and your own notes for the tutor.
+
+```bash
+# in .env (chmod 600); the database and its role must exist, the role must be able to create tables
+AI_TUTOR_DATABASE_URL=postgresql://USER:PASSWORD@127.0.0.1:PORT/DATABASE    # e.g. the local end of an SSH tunnel
+
+.venv/bin/python -m ai_tutor.db migrate                        # create / update the tables (the server does it too)
+.venv/bin/python -m ai_tutor.db status                         # schema version, row counts, time of a round trip
+.venv/bin/python -m ai_tutor.db import-note notes.md [NAME]    # text or markdown; the same name replaces the note
+.venv/bin/python -m ai_tutor.db notes                          # list; delete-note NAME removes one
+```
+
+Restart the server after changing `.env`. `python -m ai_tutor --check` says whether the database is reachable.
+
+* **Nothing is saved before you agree.** The page asks once. **Not now** leaves everything as without a database. Under
+  **Chats** you can turn saving on later, or off again (what is saved stays until you delete it). The conversation that is
+  open when you accept becomes the first saved one.
+* **The database is the record**, the browser only keeps a copy of the conversation on screen. **New conversation** and
+  **Sign out** delete nothing that is saved.
+* **Deleting** (one or all, under **Chats**) removes the rows at once. It does not remove notes. Database backups are
+  expected to expire after 60 days (the page says so); a deleted conversation is completely gone after that. Set your backup
+  retention accordingly.
+* **Titles** are the first words you say; no extra model call.
+* **If the database or the tunnel is down** the call still works. Messages wait in `state/db-outbox.json` (mode 600), are
+  written when it is back, and the page says they are not saved yet. Listing, opening and deleting say they cannot be done.
+  A conversation that is not in the server's memory continues without its earlier messages, and the page says that too.
+* **Notes** are sent to Anthropic with every reply, in the order of their names, up to `AI_TUTOR_NOTES_CHARS` characters
+  (the rest is cut). They are in use as soon as they are imported (within a minute), also if you did not agree to saving
+  conversations.
+* **Cost:** long conversations and notes make each reply send more. Only the last `AI_TUTOR_API_HISTORY_CHARS` characters
+  of a conversation go into a request; the database keeps all of it.
+* One server process per database: it answers from memory and is the only one that writes conversations.
 
 ### Speech recognition on the phone
 
@@ -541,7 +581,11 @@ Run `.venv/bin/python -m ai_tutor --check` first. Full table: [docs/troubleshoot
 ## 6. Tests
 
 ```bash
-.venv/bin/python -m unittest discover -s tests            # ~330 tests, ~45 s; real-engine tests skip without models / optional packages
+.venv/bin/python -m unittest discover -s tests            # ~470 tests, ~50 s; real-engine tests skip without models / optional packages
+# the database layer against a THROWAWAY Postgres (every test drops its tables; the database name must end in _test):
+docker run -d --name tutor-test-pg -e POSTGRES_PASSWORD=test -e POSTGRES_DB=tutor_test -p 127.0.0.1:55432:5432 postgres:17
+TUTOR_TEST_DATABASE_URL=postgresql://postgres:test@127.0.0.1:55432/tutor_test .venv/bin/python -m unittest discover -s tests -p test_db_postgres.py
+docker rm -f tutor-test-pg
 .venv/bin/python -m unittest tests/test_server.py -v      # one file
 # against a running server, real agent, one model turn (costs a turn on your subscription):
 AI_TUTOR_PORT=8766 AI_TUTOR_STATE_DIR=/tmp/tutor-test .venv/bin/python -m ai_tutor &
@@ -572,7 +616,7 @@ checksum downloader, and the end-phrase endpoints (`/api/segment`, `/api/text-tu
 * Tested only with Python 3.10 on Linux x86_64 (WSL2 Ubuntu) and OpenCode 2.4.5; the pip fallback of `setup.sh` was exercised only up to `pip install -r requirements.txt` in a uv-made venv (the test machine has no `python3-venv`).
 * The Windows Task Scheduler auto-start idea and WSL NAT-mode port forwarding are **untested**; `tailscale serve` was verified on Windows with WSL mirrored networking (Tailscale 1.84.2).
 * The systemd unit was generated and syntax-read, but `systemctl --user enable --now` was not executed on the build machine (see [troubleshooting](docs/troubleshooting.md#a-note-on-systemd-analyze-on-wsl) for why).
-* One conversation at a time, one turn at a time, one user.
+* One turn at a time, one user. Several conversations only with a database (`api` backend); two devices do not update each other live: a device shows the other's messages when you come back to the page.
 * The fallback Piper voice `en_US-lessac-medium` is **research-use-only** data - see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## 8. License

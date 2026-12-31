@@ -35,6 +35,24 @@ The phone <-> computer hop is encrypted by Tailscale/HTTPS and only reachable in
   cache_read_tokens= cache_write_tokens= searches= cost_usd= api_first_text_ms=`; a completed turn has the same numbers on its
   `turn` line.
 
+## Saved conversations and notes (`api` backend + `AI_TUTOR_DATABASE_URL`)
+
+[ADR 0006](adr/0006-conversations-and-notes-in-postgres.md). `db.py` holds the schema (numbered migrations, recorded in
+`schema_migrations`) and all SQL: `users`, `conversations`, `messages`, `notes`, each row with the user id. `saved.py` sits
+in front of the file history of `api_agent.py` and offers the same methods:
+
+* **Reads** happen at server start and when a conversation is opened. A turn in a conversation that is in memory asks the
+  database nothing; one that is not waits at most 1.5 s and otherwise goes on without the earlier messages.
+* **Writes** happen after the reply in a background thread, one statement per turn (safe to repeat: the server chooses the
+  message ids). Until then the turn is in `state/db-outbox.json`. A call that gets no answer for 10 s is cut: through a
+  tunnel that stopped forwarding, no other timeout fires.
+* The page sends `X-Conversation: <id> | new` with a turn, gets the id back in the `transcript` event, and a `store` object
+  (`saving`, `reachable`, `pending`, ...) in that event, in `done` and from `GET /api/store`. `web/saved.js` (the list, the
+  question, the "not saved" line) is loaded only when `GET /api/conversation` contains `store`, so the page also works with
+  a server without it.
+* **Notes** are read at start and about once a minute, and become the first block of the `system` prompt, together with the
+  persona and with a cache breakpoint of its own; the mode text follows. Changing the mode does not invalidate the notes.
+
 ## One turn
 
 1. The page listens with a small energy-based voice-activity detector (`web/vad.js`). A hidden page (screen off) gets
@@ -106,8 +124,10 @@ Only the first ~800 characters of a reply are spoken; the rest stays text on the
 | `agent_policy.py` | renders/installs the read-only OpenCode agent from `agents/ai-tutor-voice.md.template` |
 | `api_agent.py` | the `api` backend: conversation history, daily cap, sentence chunks, cancel, the news question |
 | `claude_api.py` | the only module that talks to the Claude API: model ids, prices, request, stream events, user messages for errors |
+| `db.py` | Postgres: migrations and every SQL statement; `python -m ai_tutor.db` (migrate, status, notes) |
+| `saved.py` | saved conversations and notes: memory cache, outbox, background writer, consent, what to do when the database is away |
 
-Frontend (`web/`): `index.html`, `app.js` (call lifecycle, recorder, playback), `chat-store.js` (the stored transcript), `vad.js` (VAD + NDJSON parser, unit-tested with node), `turn.js` (end-phrase matcher + segment accumulator, unit-tested with node: `tests/turn_logic_test.js`),
+Frontend (`web/`): `index.html`, `app.js` (call lifecycle, recorder, playback), `chat-store.js` (the stored transcript), `saved.js` (saved conversations; only with a database), `vad.js` (VAD + NDJSON parser, unit-tested with node), `turn.js` (end-phrase matcher + segment accumulator, unit-tested with node: `tests/turn_logic_test.js`),
 `style.css`, icons. No external dependencies; the server injects the tutor name and the "context project on/off" flag into `index.html`.
 
 ## Modes

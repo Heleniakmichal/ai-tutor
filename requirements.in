@@ -37,6 +37,8 @@ pathvalidate==3.3.1
 phonemizer==3.6.0
 piper-tts==1.8.0
 protobuf==7.37.0
+psycopg==3.3.11
+psycopg-binary==3.3.11
 pydantic==2.14.4
 pydantic-core==2.50.5
 pyyaml==6.0.4

@@ -230,6 +230,9 @@ AGENT_NAME = "ai-tutor-voice" if _AGENT.lower() in ("api", "opencode") else _AGE
 # The key spends money. It is taken OUT of the process environment here, so no child process (OpenCode, ffmpeg, git ...)
 # inherits it; only this module holds it.
 ANTHROPIC_API_KEY = (os.environ.pop("AI_TUTOR_ANTHROPIC_API_KEY", "") or "").strip()
+# Saved conversations and notes (docs/adr/0006; api backend only). Holds a password: treated like the key above.
+# Empty = no database, the conversation lives in files as before.
+DATABASE_URL = (os.environ.pop("AI_TUTOR_DATABASE_URL", "") or "").strip()
 # Only the SYNTAX is checked here (~name, $UNDEFINED); whether the file exists / is executable is reported by
 # ai_tutor.opencode_locator ("AI_TUTOR_OPENCODE_BIN points to a missing/non-executable file: ...").
 _bin = env_path("AI_TUTOR_OPENCODE_BIN", default=None, is_dir=False)
@@ -281,6 +284,8 @@ def _limit(name: str, default: float) -> float:
 API_DAILY_TURNS = int(_limit("AI_TUTOR_API_DAILY_TURNS", 200))
 API_DAILY_USD = _limit("AI_TUTOR_API_DAILY_USD", 0.50)
 API_HISTORY_CHARS = max(2000, min(200_000, env_int("AI_TUTOR_API_HISTORY_CHARS", default=24_000)))
+# how many characters of the saved notes go into the system prompt (0 = none)
+NOTES_CHARS = max(0, min(100_000, env_int("AI_TUTOR_NOTES_CHARS", default=8000)))
 
 # ---- persona / optional context project --------------------------------------------------------
 TUTOR_NAME = env("AI_TUTOR_NAME", default="Al") or "Al"

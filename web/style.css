@@ -130,6 +130,37 @@ html.covered .orb .ring::after { animation:none; }
 .link:disabled { color:var(--faint); cursor:default; }
 .sttbox .link { margin-left:auto; }
 
+/* ---- saved conversations (saved.js): the button in the hero, the list / question over the page, the "not saved" line ---- */
+.chats { flex:none; min-height:2rem; padding:.1rem .7rem; border:1px solid #3a4558; border-radius:1rem; background:#07090d;
+  color:var(--text); font-size:.85rem; cursor:pointer; }
+.storenote { flex:none; max-height:5.5rem; overflow-y:auto; border:1px solid var(--amber); border-radius:.6rem;
+  padding:.4rem .7rem; color:var(--amber); font-size:.82rem; }
+.shelf { position:fixed; inset:0; z-index:5; display:flex; align-items:center; justify-content:center; background:rgba(3,5,8,.85);
+  padding: max(.6rem, env(safe-area-inset-top)) max(.6rem, env(safe-area-inset-right))
+           max(.6rem, env(safe-area-inset-bottom)) max(.6rem, env(safe-area-inset-left)); }
+.sheet { display:flex; flex-direction:column; gap:.6rem; width:100%; max-width:32rem; max-height:100%; overflow-y:auto;
+  overscroll-behavior:contain; padding:.9rem; border:1px solid var(--line); border-radius:1rem; background:#0f131a; }
+.sheet > * { flex:none; }
+.sheet h2 { flex:1; margin:0; font-size:1.05rem; }
+.sheet .head { display:flex; align-items:center; gap:.6rem; }
+.sheet p { margin:0; font-size:.9rem; }
+.sheet p:empty { display:none; }
+.sheet .dim { color:var(--dim); font-size:.82rem; }
+.sheet .error { color:#ff8a8f; }
+.sheet .btn { flex:none; }
+.sheet .controls .btn { flex:1; }
+.sheet .close { min-height:2.4rem; }
+.convs { display:flex; flex-direction:column; gap:.4rem; margin:0; padding:0; list-style:none; }
+.convs li { display:flex; gap:.4rem; }
+.conv { flex:1; min-width:0; padding:.5rem .7rem; border:1px solid transparent; border-radius:.6rem; background:var(--card);
+  color:var(--text); text-align:left; overflow-wrap:anywhere; cursor:pointer; }
+.conv.on { border-color:var(--link); }
+.conv:disabled { cursor:default; }
+.conv small { display:block; color:var(--dim); }
+.del { flex:none; min-width:4.2rem; border:0; border-radius:.6rem; background:var(--grey); color:#fff; font-size:.82rem; cursor:pointer; }
+.sheet .foot { display:flex; flex-direction:column; align-items:flex-start; gap:.3rem; }
+.sheet .foot .link { min-height:2.2rem; text-align:left; }
+
 /* short phone screens: a lower hero */
 @media (max-height: 600px) and (max-width: 899px) {
   .orb { flex-basis:6.5rem; }

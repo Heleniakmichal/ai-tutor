@@ -1,8 +1,9 @@
 """The second agent backend (AI_TUTOR_AGENT=api): the tutor calls the model API itself (docs/adr/0005).
 
 Differences from the OpenCode backend (agent.py):
-  * the server keeps the conversation: one private file per conversation id in <state>/conversations/ (dir 700,
-    files 600), bounded, deleted on "New conversation" and "Sign out";
+  * the server keeps the conversation: with AI_TUTOR_DATABASE_URL and the user's consent in the database (saved.py),
+    otherwise one private file in <state>/conversations/ (dir 700, files 600), bounded, deleted on "New conversation"
+    and "Sign out";
   * the model has NO tools on a normal turn: no files, no shell. The news button is the one exception: it may search the
     web, and that request carries none of the conversation, so nothing you said can end up in a search query;
   * a hard daily cap on turns and on estimated cost (<state>/api-usage.json);
@@ -86,8 +87,9 @@ class HistoryStore:
         with self._lock:
             return any(d["messages"] for d in self._records())
 
-    def claim(self, cred: str, user: str, cwd: str = "") -> str:
-        """At the start of a turn: -> the id of the conversation this turn belongs to."""
+    def claim(self, cred: str, user: str, cwd: str = "", wanted: str = "") -> str:
+        """At the start of a turn: -> the id of the conversation this turn belongs to. (`wanted` is for saved
+        conversations, see saved.py: there is only one here.)"""
         with self._lock:
             d = self._find(cred, user)
             if d is None:
@@ -118,7 +120,7 @@ class HistoryStore:
             d = next((d for d in self._records() if d["conv"] == conv), None)
             if d is None:
                 return
-            d["messages"] = self._bounded(d["messages"] + entries)
+            d["messages"] = self._bounded(d["messages"] + [{"role": e["role"], "text": e["text"]} for e in entries])
             d["updated"] = int(time.time())
             self._write(d)
 
@@ -225,16 +227,30 @@ def split_ready(buffer: str, first: bool) -> tuple[str, str]:
 
 # --------------------------------------------------------------------------- the backend
 
-def system_prompt(mode: str) -> str:
+def system_prompt(mode: str, notes: str = ""):
+    """The `system` of a request: a string, or with saved notes two blocks. The first (persona and notes) has its own
+    cache breakpoint, so changing the mode does not make the notes be processed again."""
     modes = prompts.mode_prompts(None)          # no context project: this backend cannot read files
-    return "\n\n".join((
+    base = "\n\n".join((
         prompts.voice_prompt(),
-        "You remember this whole conversation, also after they hang up and call again, until they start a new one. "
-        "In it you have no tools: you cannot open their files or look anything up, so never pretend to. News stories "
-        "you told earlier in this conversation did come from a real web search made at that moment: do not take them "
-        "back.",
-        modes[prompts.normalize_mode(mode)],
+        "You remember this whole conversation, also after they hang up and call again. You do not see their other "
+        "conversations. In it you have no tools: you cannot open their files or look anything up, so never pretend "
+        "to. News stories you told earlier in this conversation did come from a real web search made at that moment: "
+        "do not take them back.",
     ))
+    mode_text = modes[prompts.normalize_mode(mode)]
+    if not notes:
+        return f"{base}\n\n{mode_text}"
+    return [{"type": "text", "text": f"{base}\n\n{notes}", "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": mode_text}]
+
+
+def sources_line(info: dict) -> str:
+    """Where a news reply comes from, as shown (not spoken) under it. "" when there is nothing to show."""
+    if not info.get("sources"):
+        return ""
+    label = "Sources: " if info.get("sources_cited") else "Web search results: "
+    return label + " · ".join(f"{title} {url}" for title, url in info["sources"])
 
 
 # Sent without the conversation and without the learner's name or language (see the module docstring).
@@ -304,7 +320,8 @@ class ApiAgent:
         said = NEWS_QUESTION if news else f"{prompts.LABEL}: {text.strip()}"
         messages = [] if news else [{"role": m["role"], "content": m["text"]} for m in history]
         messages.append({"role": "user", "content": said})
-        system = NEWS_SYSTEM if news else system_prompt(mode)
+        notes = "" if news else getattr(self.history, "notes_prompt", str)()
+        system = NEWS_SYSTEM if news else system_prompt(mode, notes)
 
         self.budget.reserve()
         reply = client.stream(model=model, system=system, messages=messages, effort=effort,
@@ -406,9 +423,12 @@ class ApiAgent:
             # Remember what was said. A cancelled reply keeps the question and what had been passed on; a request that
             # failed without any reply is not remembered (the learner will say it again).
             if said_back or cancelled:
-                entries = [{"role": "user", "text": said}]
+                # "text" is what the file history keeps; the other keys are for saved conversations
+                entries = [{"role": "user", "text": said, "shown": NEWS_QUESTION if news else text.strip(),
+                            "source": "news" if news else "speech"}]
                 if said_back:
-                    entries.append({"role": "assistant", "text": " ".join(said_back)})
+                    entries.append({"role": "assistant", "text": " ".join(said_back), "model": model,
+                                    "interrupted": cancelled or failure is not None, "links": sources_line(info)})
                 try:
                     self.history.append(conv, generation, entries)
                 except OSError as e:
@@ -421,7 +441,8 @@ class ApiAgent:
         stream has no final usage), it is estimated on the high side from the text length."""
         refused = failure is not None and not usage and received == 0      # nothing was generated: not billed
         if not complete and not refused:
-            chars = len(system) + sum(len(m["content"]) for m in messages)
+            chars = sum(len(b["text"]) for b in system) if isinstance(system, list) else len(system)
+            chars += sum(len(m["content"]) for m in messages)
             usage.setdefault("input_tokens", chars // 3)
             usage["output_tokens"] = max(usage.get("output_tokens", 0), received // 3 + 1)
         cost = claude_api.cost_usd(model, usage)
