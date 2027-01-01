@@ -466,6 +466,27 @@ class ApiServerTests(ApiServerCase):
         self.assertNotIn("private", self.log)
         self.assertNotIn(KEY, self.log + json.dumps(events))
 
+    def test_the_next_turn_is_accepted_as_soon_as_the_answer_has_arrived(self):
+        """A client may send its next turn the moment it has read the whole answer, so the turn lock has to be
+        free by then. The release is made slow here: released after the last bytes, the next turn would get 429."""
+        lock = self.app.turn_lock
+
+        class SlowRelease:
+            acquire = lock.acquire
+
+            def release(self):
+                time.sleep(0.2)
+                lock.release()
+
+        with mock.patch.object(self.app, "turn_lock", SlowRelease()):
+            self.turn()
+            self.turn()
+            with contextlib.redirect_stderr(io.StringIO()):
+                st, _, data = self.req("POST", "/api/text-turn", body="not json", headers=self.bearer(
+                    {"Content-Type": "application/json"}))
+            self.assertEqual(st, 400, data)
+            self.turn()
+
     def test_default_model_and_page(self):
         self.turn()
         self.assertEqual(self.client.requests[-1]["model"], "claude-haiku-5-5")

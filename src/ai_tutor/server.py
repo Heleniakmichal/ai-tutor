@@ -1488,6 +1488,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._reject_and_close(429, "too many turns, slow down")
         if not app.turn_lock.acquire(blocking=False):
             return self._reject_and_close(429, "another turn is still running")
+        held = True
+
+        def release() -> None:     # BEFORE the last bytes of an answer: the client may send its next turn at once
+            nonlocal held
+            if held:
+                held = False
+                app.turn_lock.release()
+
         try:
             body = self._read_exact(n)
             if body is None:
@@ -1500,6 +1508,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     user_text, meta = parse_text_turn(body)
                 except TextTurnError as e:
+                    release()
                     return self._reject_and_close(e.code, e.message)
             # the news summary is a plain recap: always "chat" mode (no tips, no interview question)
             mode = "chat" if news else normalize_mode(self.headers.get("X-Mode"), self.headers.get("X-Practice"))
@@ -1518,11 +1527,12 @@ class Handler(BaseHTTPRequestHandler):
                     self._run_turn(body, mode, t_in, voice_id, fixed_text=question if news else user_text,
                                    model=model, meta=meta, effort=effort, news=news,
                                    wanted=(self.headers.get("X-Conversation") or "")[:40])
+                release()
                 self.wfile.write(b"0\r\n\r\n")
             except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
                 log("client went away mid-turn")
         finally:
-            app.turn_lock.release()
+            release()
 
     def _segment(self) -> None:
         """POST /api/segment: ONE finished audio segment of an utterance that is still going on -> JSON
