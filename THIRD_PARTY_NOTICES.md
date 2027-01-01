@@ -1,6 +1,7 @@
 # Third-party software, models and voices
 
-ai-tutor itself is MIT-licensed (see [LICENSE](LICENSE)). Apart from one font ([below](#font-shipped-in-this-repository)) it
+ai-tutor itself is MIT-licensed (see [LICENSE](LICENSE)). Apart from one font ([below](#font-shipped-in-this-repository)) and
+one ported source file ([below](#code-ported-into-this-repository)) it
 **does not contain or redistribute** any of the software or model files below: `scripts/setup.sh` installs them from their official sources onto *your* machine, and each keeps its own
 licence. Checked on 2026-12-12 against the project pages, PyPI metadata and model cards linked here. This is a plain
 summary, not legal advice - read the linked licences if you plan to redistribute anything or use it commercially.
@@ -55,6 +56,16 @@ The Supertonic 3 **model** (`scripts/download_models.py --with supertonic-3`, ht
 the publisher's archive; the revision is pinned in the manifest) is
 under **BigScience Open RAIL-M**: commercial use is allowed with use restrictions (listed in its `LICENSE`, downloaded next to
 the model), and people who hear the speech must be told it is machine-generated. Read it before offering the voice to others.
+
+**The speed test page `/tts-test` sends the model itself to the signed-in browser**, which is distribution in the licence's
+sense (paragraph 4). The files are served unmodified, the licence file is served with them, and the page says before the
+download that the use restrictions (paragraph 5 and Attachment A) apply to whoever receives a copy. The page also uses the
+WebGPU build of ONNX Runtime Web 1.31.1 (file set `tts-test`, MIT).
+
+## Code ported into this repository
+
+`web/tts-test-pipeline.js` is ported from `web/helper.js` of https://github.com/supertone-oss-archive/supertonic
+(**MIT**, Copyright (c) 2025 Supertone Inc.; the full text is at the top of the file).
 
 ## Font (shipped in this repository)
 

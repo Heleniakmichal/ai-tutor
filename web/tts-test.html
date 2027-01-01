@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Speech synthesis speed test</title>
+<link rel="stylesheet" href="/tts-test.css">
+</head>
+<body>
+<main>
+<h1>Speech synthesis speed test</h1>
+<p>Measures whether this device can synthesise the Supertonic 3 voice (F1, 8 steps) itself. It changes nothing in the
+call.</p>
+<p class="warn">The test first downloads about <b id="size">400</b>&nbsp;MB and keeps it on this device until you delete
+it. Use Wi-Fi. While it runs, keep this page in front; the phone may get warm.</p>
+<p class="note">The Supertonic 3 model is by Supertone Inc., under the BigScience Open RAIL-M licence, and is served
+unmodified. Downloading it gives you a copy: the use restrictions in paragraph&nbsp;5 and Attachment&nbsp;A of the
+<a id="licence" target="_blank" rel="noopener">licence</a> apply to you and to anyone you give it to. The speech below is
+machine-generated.</p>
+<div class="buttons">
+<button id="download" type="button" disabled>Download</button>
+<button id="runBoth" type="button" disabled>Test WASM and WebGPU</button>
+<button id="runWasm" type="button" disabled>Only WASM</button>
+<button id="runGpu" type="button" disabled>Only WebGPU</button>
+<button id="stop" type="button" disabled>Stop</button>
+<button id="delete" type="button" disabled>Delete the downloaded files</button>
+</div>
+<p><label>CPU threads
+<select id="threads"><option value="0">default</option><option value="1">1</option><option value="2">2</option>
+<option value="4">4</option><option value="6">6</option></select></label></p>
+<progress id="bar" hidden></progress>
+<p id="status" role="status">Starting…</p>
+<table>
+<thead><tr><th>Backend</th><th>What</th><th>Audio</th><th>Time</th><th></th></tr></thead>
+<tbody id="rows"></tbody>
+</table>
+<div id="audio"></div>
+<p><a href="/">Back to the call</a></p>
+</main>
+<script src="/tts-test.js"></script>
+</body>
+</html>

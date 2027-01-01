@@ -294,6 +294,16 @@ On unless `AI_TUTOR_DEVICE_STT=0` (or the files are not downloaded), see [ADR 00
   `Cross-Origin-Embedder-Policy: require-corp` (needed for multi-threaded WASM).
 * The `/stt/...` files need the sign-in like everything else; the URL can only name a file of the manifest.
 
+## Speech synthesis speed test (`/tts-test`)
+
+A page for one measurement: can the phone synthesise Supertonic 3 itself? A call does not use it.
+
+* The page, its scripts, the files and `POST /api/tts-test-result` need the sign-in; the POST also the same origin. The
+  URL can only name a file of the model manifest; the code among them is hashed by the server before it is served.
+* A report becomes one log line of listed words and clamped numbers (backend, times, audio length, memory, operating
+  system, browser and its major version, cores, memory class). It is limited to 1 KB and 120 a minute.
+* Only its worker and library scripts allow `'wasm-unsafe-eval'`; every `/tts-test` response is cross-origin isolated.
+
 ## Voice worker (a second machine, off by default)
 
 `python -m ai_tutor.tts_worker` synthesises speech for an ai-tutor server on another machine. It runs no agent and serves no

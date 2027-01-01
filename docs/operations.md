@@ -166,6 +166,14 @@ cd /opt/ai-tutor/current && runuser -u ai-tutor -- env AI_TUTOR_ENV_FILE=/etc/ai
 
 (`--show-link --base-url https://<domain>` prints the private link the same way. It contains the token.)
 
+### Speech synthesis speed test (`/tts-test`)
+
+Sign in, open `/tts-test` on the phone, press *Download* (about 440 MB, use Wi-Fi), then *Test WASM and WebGPU* and keep
+the page in front. Each measurement is a log line starting `tts test` (`journalctl -u ai-tutor | grep 'tts test'` on the
+public server). `ev=run` has `synth_ms` and `audio_s`; `ev=error` has a short `code` (`page_died` = the browser closed the
+page, often for lack of memory). *Delete the downloaded files* frees the phone again. The server needs the file sets
+`supertonic-3`, `stt-browser` and `tts-test` (`scripts/deploy-vps.sh` fetches them).
+
 ### Usage, cost and latency
 
 On the server, as root (`--days` counts today too; default 30; days are UTC):

@@ -39,6 +39,8 @@ SECURITY MODEL (this controls an agent that can read files on this machine):
   * body size cap, utterance length cap, one turn at a time, turn + auth-failure rate limits;
   * POST /api/call-visibility takes a few numbers and two state words from a list, for one log line about a call while
     the page was hidden (same auth, same-origin, small body, rate limited; nothing else from it reaches the log);
+  * the speed test page /tts-test (tts_test.py) is not part of a call: same sign-in, its files are named by the model
+    manifest only, and POST /api/tts-test-result logs listed words and clamped numbers only;
   * the model (header X-Model) is picked from an allowlist (agent.MODELS); anything else is a 400; so is the reasoning
     effort (header X-Effort: default|low|medium|high, appended to the model id as an OpenCode variant `#low` ...);
   * PUBLIC MODE (AI_TUTOR_PUBLIC_MODE=cloudflare, docs/adr/0007; api backend only): the loopback peer is cloudflared, so
@@ -83,7 +85,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import agent as agentmod
-from . import agent_policy, api_agent, auth, claude_api, config, db, device_stt, prompts, saved, speech_text, stt, telemetry, tts
+from . import (agent_policy, api_agent, auth, claude_api, config, db, device_stt, prompts, saved, speech_text, stt, telemetry,
+               tts, tts_test)
 from .agent import (AgentError, DEFAULT_EFFORT, DEFAULT_MODEL, EFFORTS, MODEL_LABELS, MODELS, SessionStore,  # noqa: F401
                     log, parse_effort, parse_model, resolve_effort, run_agent_stream, voice_agent_problem)
 from .prompts import MODES, DEFAULT_MODE, build_prompt, normalize_mode  # noqa: F401
@@ -134,6 +137,7 @@ MAX_SEGMENT_BYTES = 2 * 1024 * 1024     # one segment (the page cuts at 30 s; ~6
 SEGMENTS_PER_MINUTE = 90                # a person cannot produce more than ~40 real segments a minute
 VISIBILITY_PER_MINUTE = 60              # per switch of a running call away / back, and every 15 s while hidden
 MAX_VISIBILITY_BODY = 1024
+TTS_TEST_REPORTS_PER_MINUTE = 120      # POST /api/tts-test-result: one line per measurement of the speed test page
 MAX_SEGMENTS_INFLIGHT = 4               # queued + running segment STT jobs (one shared Whisper thread)
 # why the page sent a segment's audio although it can recognise speech itself (web/stt-client.js, app.js); log only.
 # "no_text" is also on the line of a short segment that the page dropped itself instead of sending its audio
@@ -459,6 +463,9 @@ class App:
                  stt_assets: device_stt.Assets | None = None, session_alive=None, api=None):
         self.token = token
         self.stt_assets = stt_assets          # not None = the page may recognise speech on the device (docs/adr/0001)
+        self._tts_test: tts_test.Assets | None = None      # checked when the speed test page first asks
+        self._tts_test_lock = threading.Lock()
+        self._tts_test_reports: deque = deque()
         self.token_path = token_path          # when given, a rotated token file is picked up without a restart
         # Password files live next to the token file; without a token_path (unit tests) there is no password support,
         # so a stray file in a shared temp dir can never switch it on.
@@ -768,6 +775,23 @@ class App:
             self._visibility.append(now)
             return True
 
+    def tts_test_assets(self) -> tts_test.Assets:
+        """Raises tts_test.Unavailable; a failure is not remembered, so that a later download is enough."""
+        with self._tts_test_lock:
+            if self._tts_test is None:
+                self._tts_test = tts_test.load()
+            return self._tts_test
+
+    def tts_test_report_allowed(self) -> bool:
+        with self._tts_test_lock:
+            now = time.monotonic()
+            while self._tts_test_reports and now - self._tts_test_reports[0] > 60:
+                self._tts_test_reports.popleft()
+            if len(self._tts_test_reports) >= TTS_TEST_REPORTS_PER_MINUTE:
+                return False
+            self._tts_test_reports.append(now)
+            return True
+
     # -- auth
     def check_credentials(self, authorization: str | None, cookie_header: str | None) -> str:
         """'ok' | 'bad' (credentials presented but wrong) | 'none'."""
@@ -808,6 +832,12 @@ STATIC_ROUTES = {
     "/style.css": "style.css",
     "/icon-192.png": "icon-192.png",
     "/icon-512.png": "icon-512.png",
+    # the speech synthesis speed test (tts_test.py)
+    "/tts-test": "tts-test.html",
+    "/tts-test.js": "tts-test.js",
+    "/tts-test.css": "tts-test.css",
+    "/tts-test-worker.js": "tts-test-worker.js",
+    "/tts-test-pipeline.js": "tts-test-pipeline.js",
     # self-hosted Courier Prime (SIL OFL 1.1, the licence text is web/fonts/OFL.txt)
     **{f"/fonts/courier-prime-{subset}-{weight}.woff2": f"fonts/courier-prime-{subset}-{weight}.woff2"
        for subset in ("latin", "latin-ext") for weight in (400, 700)},
@@ -1048,7 +1078,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("X-Robots-Tag", "noindex, nofollow")
             self.send_header("Connection", "close")
         self.send_header("Cache-Control", cache)
-        if self.app.stt_assets:      # cross-origin isolation -> SharedArrayBuffer -> multi-threaded WASM
+        # cross-origin isolation -> SharedArrayBuffer -> multi-threaded WASM
+        if self.app.stt_assets or url_parts(getattr(self, "path", "")).path.startswith("/tts-test"):
             self.send_header("Cross-Origin-Opener-Policy", "same-origin")
             self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -1146,7 +1177,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if self.command in ("GET", "HEAD"):
             if path in STATIC_ROUTES:
-                return self._static(STATIC_ROUTES[path])
+                # workers compile WebAssembly (see STT_WORKER_CSP)
+                return self._static(STATIC_ROUTES[path], csp=STT_WORKER_CSP if path == "/tts-test-worker.js" else "")
+            if path == "/api/tts-test" or path.startswith("/tts-test/"):
+                return self._tts_test(path)
             if app.stt_assets:
                 if path in DEVICE_STT_ROUTES:
                     return self._static(DEVICE_STT_ROUTES[path], csp=STT_WORKER_CSP if path == "/stt-worker.js" else "")
@@ -1199,6 +1233,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._turn(text=True)
             if path == "/api/segment-text" and app.stt_assets:
                 return self._segment_text()
+            if path == "/api/tts-test-result":
+                return self._tts_test_result()
             if path == "/api/call-visibility":
                 return self._call_visibility()
             if path == "/api/context-news":
@@ -1308,8 +1344,21 @@ class Handler(BaseHTTPRequestHandler):
             pass
         app.schedule_restart()
 
+    def _tts_test(self, path: str) -> None:
+        """GET /api/tts-test and /tts-test/<tag>/...: what the speed test page needs."""
+        try:
+            assets = self.app.tts_test_assets()
+        except tts_test.Unavailable as e:
+            log(f"tts test not available: {e}")
+            return self._json(503 if path == "/api/tts-test" else 404, {"error": "the files are not on the server"})
+        if path == "/api/tts-test":
+            return self._json(200, assets.info(config.TTS_SPEED))
+        return self._asset(assets.lookup(path))
+
     def _stt_asset(self, path: str) -> None:
-        found = self.app.stt_assets.lookup(path)
+        self._asset(self.app.stt_assets.lookup(path))
+
+    def _asset(self, found: tuple[str, Path | bytes, int] | None) -> None:
         if not found:
             return self._json(404, {"error": "not found"})
         rel, source, length = found
@@ -1320,7 +1369,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(404, {"error": "not found"})
         try:
             self.send_response(200)
-            self.send_header("Content-Type", device_stt.CONTENT_TYPES.get(Path(rel).suffix, "application/octet-stream"))
+            ctype = ("text/plain; charset=utf-8" if rel.endswith("LICENSE")
+                     else device_stt.CONTENT_TYPES.get(Path(rel).suffix, "application/octet-stream"))
+            self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(length))
             # the big files are kept by the page in Cache Storage: no second copy in the HTTP cache
             self._security_headers(STT_WORKER_CSP if script else "", STT_CACHE_CONTROL if script else "no-store")
@@ -1653,6 +1704,29 @@ class Handler(BaseHTTPRequestHandler):
         dropped_by_page = not text and self.headers.get("X-Stt-Why") == "no_text"
         self._segment_reply(text, reason, num["stt_ms"], num["audio_s"], "device",
                             self._fallback_why() if dropped_by_page else "")
+
+    def _tts_test_result(self) -> None:
+        """POST /api/tts-test-result: one measurement of the speed test page -> one log line."""
+        try:
+            n = int(self.headers.get("Content-Length") or "")
+        except ValueError:
+            return self._reject_and_close(411, "Content-Length required")
+        if n <= 0 or "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            return self._reject_and_close(400, "empty body")
+        if n > tts_test.MAX_REPORT_BODY:
+            return self._reject_and_close(413, f"body too large (limit {tts_test.MAX_REPORT_BODY} bytes)")
+        if not self.app.tts_test_report_allowed():
+            return self._reject_and_close(429, "too many reports")
+        body = self._read_exact(n)
+        if body is None:
+            self.close_connection = True
+            return
+        try:
+            line = tts_test.report_line(body)
+        except ValueError as e:
+            return self._reject_and_close(400, str(e))
+        log(line)
+        self._json(200, {"ok": True})
 
     def _call_visibility(self) -> None:
         """POST /api/call-visibility: what happened to a running call while the page was hidden -> one log line."""
