@@ -47,11 +47,12 @@ Optional packages (`requirements-optional.txt`, not installed by `setup.sh`):
 
 | Package (pinned) | Licence | Role / note |
 |---|---|---|
-| supertonic 1.3.1 | MIT (code) | Supertonic 3 runtime (https://github.com/supertone-inc/supertonic-py) |
+| supertonic 1.3.1 | MIT (code) | Supertonic 3 runtime (https://github.com/supertone-oss-archive/supertonic-py, archived). The app never lets it download anything: the model files come from the manifest |
 | soundfile 0.14.0 | BSD-3-Clause | dependency of supertonic; its wheel bundles libsndfile (**LGPL-2.1**) |
 | opentelemetry-sdk / -api / -semantic-conventions | Apache-2.0 | telemetry |
 
-The Supertonic 3 **model** (`scripts/download_models.py --with supertonic-3`, https://huggingface.co/Supertone/supertonic-3) is
+The Supertonic 3 **model** (`scripts/download_models.py --with supertonic-3`, https://huggingface.co/supertone-oss-archive/supertonic-3,
+the publisher's archive; the revision is pinned in the manifest) is
 under **BigScience Open RAIL-M**: commercial use is allowed with use restrictions (listed in its `LICENSE`, downloaded next to
 the model), and people who hear the speech must be told it is machine-generated. Read it before offering the voice to others.
 
