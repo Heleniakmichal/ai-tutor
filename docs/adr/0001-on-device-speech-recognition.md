@@ -1,6 +1,6 @@
 # ADR 0001: Speech recognition runs on the user's device
 
-- Status: Accepted (not implemented yet)
+- Status: Accepted (implemented)
 - Date: 2026-12-29
 
 ## Context

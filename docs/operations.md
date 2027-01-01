@@ -1,7 +1,7 @@
 # Operations: start, restart, stop
 
-How to keep the tutor's server running, from the computer and from the phone. The short version is in the README
-(section *Operations: start, restart, stop*); this page has the details.
+How to keep the tutor's server running, from the computer and from the phone. The first part is about the
+[local setup](local-setup.md); [the public server](#the-public-server) has its own section.
 
 Names used below (change them if you installed differently):
 
@@ -81,13 +81,13 @@ Never `tailscale funnel` (public internet).
 
 WSL does not start with Windows. The systemd user service starts when the WSL distro starts, so: open the Ubuntu terminal (or run
 `wsl -d <distro>` in PowerShell) and keep WSL alive, wait about 20 s, then check
-`systemctl --user is-active ai-tutor`. See "Always-on notes" in the README for the keep-alive idea.
+`systemctl --user is-active ai-tutor`. See [always-on notes](local-setup.md#always-on-notes) for the keep-alive idea.
 
 ## From the phone
 
 ### 1. The *Restart server* button in the page (recommended)
 
-At the bottom of the page: **Restart server** -> confirm. The page hangs up an active call, asks the server to restart and shows
+**Options** -> **Restart server** -> confirm. The page hangs up an active call, asks the server to restart and shows
 *Restarting... (about 20 s)*; when `/api/status` answers again it reloads itself.
 
 What happens on the server (`POST /api/admin/restart`):
@@ -282,6 +282,6 @@ To take the site off the internet at once: `systemctl stop cloudflared-tunnel`.
 | Nothing works after a Windows reboot | WSL is not running | start the WSL distro (see above) |
 | `cannot bind 127.0.0.1:8765: Address already in use`, or the service restarts every 5 s | **another copy is already on that port** (the usual cause: a copy started by hand in a terminal while the service runs, or two services) | `ss -ltnp \| grep 8765` shows the owner. Stop the extra copy (Ctrl+C in its terminal, or `systemctl --user stop <other-unit>`), then `systemctl --user restart ai-tutor` |
 | *Restart server* answers "restart works only when the server runs as a systemd service" (409) | the server runs in a terminal | Ctrl+C and start it again, or install the service: `scripts/install-service.sh` |
-| `systemctl --user` says "Failed to connect to bus" | no systemd user session (WSL without `systemd=true`, or an `ssh` session without one) | see the README, "Windows host"; do not run `systemd-analyze --user` (see [troubleshooting](troubleshooting.md#a-note-on-systemd-analyze-on-wsl)) |
+| `systemctl --user` says "Failed to connect to bus" | no systemd user session (WSL without `systemd=true`, or an `ssh` session without one) | see [local setup](local-setup.md#on-the-windows-host-only-if-the-computer-is-windows--wsl2); do not run `systemd-analyze --user` (see [troubleshooting](troubleshooting.md#a-note-on-systemd-analyze-on-wsl)) |
 
 More: [troubleshooting](troubleshooting.md) · [Tailscale](tailscale-serve.md) · [security](security.md).

@@ -1,5 +1,8 @@
 # Architecture
 
+The diagram below is the **local setup** (one computer, OpenCode, Tailscale). The public server uses the same code with
+the Claude API, Postgres and a Cloudflare Tunnel: see the [README](../README.md#architecture-the-public-deployment).
+
 ```
  Phone (Chrome, Android)                      This computer (Linux / WSL2)                       Cloud
  ┌──────────────────────┐   HTTPS (Tailscale)  ┌─────────────────────────────────────────┐

@@ -3,7 +3,7 @@
 #
 #   scripts/setup.sh                       # venv in ./.venv, models in ./models, agent installed, checks run
 #   scripts/setup.sh --models-dir ~/tutor-models --from-models ~/old-models
-#   scripts/setup.sh --context-dir ~/notes # enable the optional read-only context project (see README)
+#   scripts/setup.sh --context-dir ~/notes # enable the optional read-only context project (docs/configuration.md)
 #   scripts/setup.sh --help
 #
 # What it does (idempotent - safe to re-run):
@@ -180,7 +180,7 @@ fi
 if "$PY" -m ai_tutor.opencode_locator; then
   :
 else
-  echo "WARNING: the tutor's brain needs OpenCode (README, step 1). Setup continues; the final check fails until it is found."
+  echo "WARNING: the tutor's brain needs OpenCode (docs/local-setup.md). Setup continues; the final check fails until it is found."
 fi
 
 # ---------------------------------------------------------------- 3. models
@@ -223,5 +223,5 @@ Done. Next steps:
   start it:       $PY -m ai_tutor          (listens on 127.0.0.1:8765 only; Ctrl+C stops it)
   always-on:      scripts/install-service.sh
   phone link:     scripts/show-link.sh --base-url https://<machine>.<tailnet>.ts.net
-  expose (tailnet only):  tailscale serve --bg 8765        (see README, never 'tailscale funnel')
+  expose (tailnet only):  tailscale serve --bg 8765        (docs/tailscale-serve.md; never 'tailscale funnel')
 EOF

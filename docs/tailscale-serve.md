@@ -66,5 +66,6 @@ or use Chrome's menu -> **Add to Home screen**.
 * Microphone permission for Chrome (and for the site: lock icon -> Permissions).
 * Settings -> Apps -> Manage apps -> **Chrome** and **Tailscale** -> Battery saver / "Battery usage" -> **No restrictions**; also allow
   "Autostart" for Tailscale on MIUI/HyperOS so the VPN is not killed in the background.
-* Keep the screen on during a call. A locked screen ends the microphone stream and the call.
+* Android usually silences the microphone once the screen is off: use the page's **Lock screen** button instead of the
+  power button ([screen off](using-the-app.md#screen-off-or-another-app-during-a-call)).
 * Optional: Add to Home screen for a full-screen "app" icon (on Android the Chrome shortcut should share Chrome's cookies - not tested here; if it shows the login box, paste the whole link into it).

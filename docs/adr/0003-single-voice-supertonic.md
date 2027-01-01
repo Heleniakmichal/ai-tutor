@@ -1,6 +1,6 @@
 # ADR 0003: One voice engine, Supertonic, on the VPS
 
-- Status: Accepted (not deployed to the VPS yet)
+- Status: Accepted (deployed)
 - Date: 2026-12-30
 - Supersedes: ADR 0002
 

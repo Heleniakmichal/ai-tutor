@@ -1,0 +1,63 @@
+# Korzystanie z aplikacji
+
+[README po polsku](../README.pl.md) · English: [using-the-app.md](using-the-app.md)
+
+Co robi strona podczas rozmowy. Wiersze o OpenCode, wariantach modelu i projekcie kontekstowym dotyczą domyślnego backendu (OpenCode); różnice przy Claude API opisuje [konfiguracja](configuration.pl.md#backend-claude-api-ai_tutor_agentapi).
+
+## Opcje na stronie
+
+| Element | Co robi |
+|---|---|
+| **Mode** | **Chat** (bez poprawek) · **Tutor** (domyślnie: powtarza Twoje zdanie poprawnie + najwyżej jedna krótka wskazówka) · **Strict** („Better: ...” przy każdym błędzie) · **Interview** (ćwiczenie rozmowy o pracę; korzysta z Twoich plików CV/przygotowania, jeśli ustawiono projekt kontekstowy, inaczej zaczyna od prośby o krótkie przedstawienie się) |
+| **Model** | **Sonnet** (domyślny) albo **Haiku**. Jedna sesja OpenCode obsługuje oba, więc zmiana w trakcie rozmowy zachowuje historię. Sonnet zostaje domyślny: w benchmarku pierwszy tekst pojawiał się ok. 1,5 s wcześniej, a pierwszy dźwięk ok. 0,9 s wcześniej ([benchmark](benchmark.md)) |
+| **Effort** | wysiłek rozumowania modelu: **Default** (bez wariantu) · **Low** · **Medium** · **High**; zapamiętywany w przeglądarce, widoczny w podpisie odpowiedzi (*Al · Sonnet · low*) i w linii stanu. Niższy wysiłek zwykle skraca czas do pierwszego tekstu; wypróbuj i zobacz, co Ci odpowiada (nie ma jeszcze zmierzonych liczb). Technicznie to *wariant* modelu w OpenCode: `--model claude-agent/sonnet#low` ([dokumentacja](https://opencode.ai/docs/models/), *Variants*). `xhigh` / `max` celowo nie są oferowane |
+| **End phrase** | fraza wysyłająca Twoją turę ([niżej](#jak-zakończyć-swoją-wypowiedź-fraza-końcowa)); puste = `AI_TUTOR_END_PHRASE` serwera |
+| **Restart server** | restartuje serwer na komputerze (okno potwierdzenia; ok. 20 s; tylko usługa systemd). Patrz [Obsługa](operations.pl.md) |
+| **Send** / **Clear** | widoczne, gdy coś czeka na wysłanie: wyślij od razu / wyrzuć |
+| **Voice** | zainstalowane głosy Kokoro/Piper (domyślnie `kokoro:af_heart`); zapamiętywane w przeglądarce |
+| **Szybkość** | po stronie serwera: `AI_TUTOR_SPEED` (domyślnie 0,95; 1,0 = ustawienie modelu) |
+| **Let me interrupt the tutor** | przerwanie lektora głosem (używaj słuchawek; domyślnie wyłączone; eksperymentalne) |
+| **New conversation** | najpierw pyta, potem usuwa wiadomości ze strony i zaczyna nową sesję OpenCode ([odświeżenie](#odświeżenie-strony-i-nowa-rozmowa)). Z [zapisanymi rozmowami](configuration.pl.md#zapisane-rozmowy-i-notatki-backend-api-z-postgresem) o nic nie pyta: poprzednia zostaje |
+| **Chats** (góra strony) | tylko z bazą: zapisane rozmowy (otwórz, kontynuuj, usuń, usuń wszystkie, nowa) |
+| **Sign out** | najpierw pyta, potem wylogowuje tę przeglądarkę, usuwa zapisane wiadomości i kończy rozmowę po stronie lektora |
+| **What's new in my project?** | widoczny tylko z projektem kontekstowym: lektor zagląda do folderu i streszcza ostatnie zmiany |
+
+## Odświeżenie strony i nowa rozmowa
+
+Odświeżenie strony albo zamknięcie i ponowne otwarcie zainstalowanej aplikacji zachowuje rozmowę: wiadomości wracają,
+a lektor nadal je pamięta. Nic nie jest wysyłane ani czytane ponownie.
+
+* **Wiadomości** są zapisane tylko w tej przeglądarce (`localStorage`, najnowsze 200, ok. 100 tys. znaków), bez szyfrowania:
+  kto ma odblokowany telefon, może je przeczytać. Gdy pamięć przeglądarki jest zablokowana albo pełna, aplikacja działa
+  jak dawniej, a po odświeżeniu strona jest pusta.
+* **Pamięć lektora** to sesja OpenCode na komputerze. Trwa po odświeżeniu i po restarcie serwera. Gdy nie da się jej
+  kontynuować (sesję usunięto z OpenCode, zmienił się folder kontekstu, **New conversation** na innym urządzeniu), na czacie
+  pojawia się informacja, że wiadomości powyżej nie są już pamiętane.
+* **New conversation** i **Sign out** usuwają wiadomości. Robi to też strona logowania (logowanie wygasło, zmieniono hasło
+  albo token). Inny użytkownik tailnetu logujący się w tej samej przeglądarce nie dostaje ani wiadomości, ani pamięci
+  lektora o nich. Dwie osoby z jednym hasłem i jedną przeglądarką rozróżni tylko **Sign out**.
+
+## Jak zakończyć swoją wypowiedź (fraza końcowa)
+
+Możesz zrobić kilkusekundową pauzę, żeby poszukać słowa: **pauza nie kończy Twojej tury.** Kończysz ją, mówiąc frazę -
+domyślnie **"that's over for now"**.
+
+1. Gdy mówisz, strona tnie Twoją mowę na *segmenty* przy krótkich pauzach (0,9 s) i rozpoznaje każdy w tle (`POST /api/segment`).
+   To, co dotąd zrozumiano, widać w przerywanej bańce "You (not sent yet)".
+2. Gdy tekst **kończy się frazą**, fraza jest usuwana, a cały tekst idzie jako **jedna** tura (`POST /api/text-turn`). Fraza w *środku* zdania
+   ("I told him that's over for now because...") **nic nie wysyła**.
+3. **Nigdy nie utkniesz:** po **10 s ciszy** (zabezpieczenie czasowe, odliczanie w linii podpowiedzi) to, co powiedziano, i tak zostanie wysłane; **Send**
+   wysyła od razu (czeka na część, która jest jeszcze rozpoznawana); **Clear** wyrzuca tekst. Rozłączenie, Mute i "New conversation" też go czyszczą.
+4. Sama fraza (bez niczego przed nią) jest ignorowana. Dopasowanie nie zależy od wielkości liter i interpunkcji i toleruje drobne pomyłki rozpoznawania
+   ("that is over for now", "that's over for no", do dwóch końcowych słów typu "okay" / "thank you").
+
+| Ustawienie | Domyślnie | Gdzie |
+|---|---|---|
+| `AI_TUTOR_END_PHRASE` (`AL_VOICE_END_PHRASE`) | `that's over for now` | `.env`; także pole **End phrase** na stronie (dla przeglądarki, puste = wartość serwera) |
+| `AI_TUTOR_END_TIMEOUT_MS` (`AL_VOICE_END_TIMEOUT_MS`) | `10000` (dozwolone 1000-120000) | `.env` |
+
+**Jak zmierzyć, czy fraza jest rozpoznawana** (w logu są tylko liczby, nigdy tekst): `journalctl --user -u ai-tutor | grep 'turn model='`
+(albo terminal, w którym działa serwer). Każda tura kończy się np. `end=phrase segments=3 phrase_edits=0 since_speech_end_ms=3045
+speech_end_to_first_audio_ms=6537`. `end=phrase|timeout|button` mówi, jak zakończono turę; po kilku dniach policz `phrase` względem reszty. Tura `timeout`/`button`
+z małym `phrase_edits` (ok. 8 lub mniej) to zwykle fraza, którą Whisper usłyszał źle (przerywana bańka pokazuje, co usłyszał). Wskazówki:
+[troubleshooting](troubleshooting.md#my-end-phrase-is-not-recognised).

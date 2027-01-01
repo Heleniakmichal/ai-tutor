@@ -8,7 +8,7 @@
 #
 # The unit is generated from systemd/ai-tutor.service.template with the CURRENT paths (repo, venv python, PATH that
 # contains opencode/node as found right now). Re-run it after moving the repo or upgrading node.
-# Needs a systemd user session: on WSL2 enable systemd first (see README, "Windows host").
+# Needs a systemd user session: on WSL2 enable systemd first (see docs/local-setup.md).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -96,5 +96,5 @@ Installed. Useful:
   systemctl --user restart $NAME         restart (e.g. after editing .env)
   scripts/install-service.sh --uninstall remove it
 To keep it running when you are not logged in (Linux servers):  sudo loginctl enable-linger $USER
-On WSL2 the service starts when the WSL distro starts (WSL does not start with Windows by itself - see README).
+On WSL2 the service starts when the WSL distro starts (WSL does not start with Windows by itself - see docs/local-setup.md).
 EOT

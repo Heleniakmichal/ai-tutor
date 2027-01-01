@@ -1,6 +1,6 @@
 # ADR 0005: The tutor calls the Claude API directly
 
-- Status: Accepted (not implemented yet)
+- Status: Accepted (implemented)
 - Date: 2026-12-31
 
 ## Context
