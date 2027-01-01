@@ -44,7 +44,8 @@ console.log = ((log) => (...a) => { if (String(a[0]).startsWith('stt ')) log(...
 console.warn = () => {};
 
 const stt = require(path.join(__dirname, '..', 'web', 'stt-client.js')).create();
-const say = (kind = 'speech') => stt.recognize({ arrayBuffer: async () => kind }, () => false);
+const say = (kind = 'speech', voicedMs) => stt.recognize({ arrayBuffer: async () => kind }, () => false, voicedMs);
+const where = async (promise) => { const r = await promise; return r.why || r.location; };
 const ready = async () => {
   for (let i = 0; i < 500; i++) {
     if (/: on this device/.test(elements.sttStatus && elements.sttStatus.textContent)) return;
@@ -59,16 +60,44 @@ const fell = async (promise, why, hidden = false) =>
 (async () => {
   assert.deepStrictEqual(await say(), { location: 'server' });      // still starting: not a fallback
   await ready();
+
+  // nothing recognised: dropped when short, but only if the model has returned text since it last returned none
+  const limit = require(path.join(__dirname, '..', 'web', 'stt-client.js')).DROP_MAX_VOICED_MS;
+  assert.strictEqual(limit, 600);
+  const heardThenNothing = async (voicedMs) => {
+    mode = 'ok'; assert.strictEqual(await where(say('speech', 3000)), 'device');
+    mode = 'empty'; return where(say('speech', voicedMs));
+  };
+  mode = 'empty';                              // a model that never returns anything drops nothing
+  for (const voicedMs of [0, 400, 900, 1400]) assert.strictEqual(await where(say('speech', voicedMs)), 'no_text');
+  assert.strictEqual(await heardThenNothing(limit - 1), 'drop');
+  assert.strictEqual(await where(say('speech', 400)), 'no_text');       // never two in a row
+  assert.strictEqual(await where(say('speech', 400)), 'no_text');
+  assert.strictEqual(await heardThenNothing(limit), 'no_text');         // longer voice goes to the server
+  assert.strictEqual(await heardThenNothing(9000), 'no_text');
+  assert.strictEqual(await where(say('speech', 400)), 'no_text');       // and that one also ends the trust
+  assert.strictEqual(await heardThenNothing(undefined), 'no_text');     // voice unknown: not dropped
+  mode = 'ok'; await say();
+  mode = 'empty';
+  assert.deepStrictEqual(Object.keys(await say('speech', 400)).sort(), ['audioS', 'hidden', 'location', 'ms', 'rms']);
+  mode = 'ok'; await say();
+  await fell(say('silent', 400), 'no_speech');                          // the other reasons do not change
+  await fell(say('bad', 400), 'decode');
+
+  mode = 'ok';
   assert.strictEqual((await say()).location, 'device');
   await fell(say('bad'), 'decode');
   await fell(say('silent'), 'no_speech');
   mode = 'empty';
   await fell(say(), 'no_text');
 
+  mode = 'ok'; await say();                   // trusted just before it fails
   mode = 'error';
   await fell(say(), 'worker');
   await fell(say(), 'not_ready');             // the worker is being restarted
-  await ready(); mode = 'ok';
+  await ready(); mode = 'empty';
+  await fell(say('speech', 400), 'no_text');  // a restarted model has to return text before anything is dropped
+  mode = 'ok';
   assert.strictEqual((await say()).location, 'device');
 
   setHidden(true); mode = 'hang';             // screen off

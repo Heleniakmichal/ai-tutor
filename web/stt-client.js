@@ -17,6 +17,11 @@
   var LOAD_TIMEOUT_MS = 90000, DOWNLOAD_STALL_MS = 60000;
   var MAX_QUEUE = 3;                  // segments waiting for the device; more go straight to the server
   var MAX_FAILURES = 2;               // consecutive errors / timeouts, then the server for the rest of this visit
+  // A segment the model makes nothing of is dropped, not sent to the server, when it holds less voice than this. The
+  // number is app.js's count for the segment: the audio frames above the VAD's "stop" level after it declared speech, so
+  // it is less than the time spoken (the first 120 ms or more and the gaps between words are not in it). On synthetic
+  // speech short phrases counted 600-900 and whole sentences 1000-1400, so the limit stays under both: noise only.
+  var DROP_MAX_VOICED_MS = 600;
   var SILENCE_RMS = 0.006, PREROLL = 4000;   // 250 ms kept before the first sound
   // Caution, because an old test phone froze while a model was loading:
   var TEST_DELAY_MS = 5000;           // quiet time before a speed test: the page settles, the crash marker reaches disk
@@ -69,6 +74,9 @@
     var el = { box: $('sttBox'), status: $('sttStatus'), bar: $('sttBar'), change: $('sttChange') };
     var info = null, worker = null, waiting = {}, nextId = 1, session = 0;   // session: bumps when the worker is dropped
     var phase = 'starting', failures = 0, queue = Promise.resolve(), queued = 0;
+    // The safety net for that rule: a drop only if the model has returned text since it last returned none. So there are
+    // never two drops in a row, and a model that returns nothing for everything drops nothing.
+    var heard = false;
     var inCall = !!(options && options.inCall), testing = null, waiters = [];  // testing: set while a speed test runs
     var release = null, marked = false;                                        // this tab's lock and crash marker
     // a part failed while the page was hidden (a phone slows it down then): the server until the page is looked at again
@@ -118,6 +126,7 @@
     // ---------------------------------------------------------------- worker
     function dropWorker() {
       session++;
+      heard = false;                  // the next model has to show again that it hears
       if (worker) { worker.terminate(); worker = null; }
       Object.keys(waiting).forEach(function (id) { waiting[id].fail(new Error('stopped')); });
     }
@@ -290,7 +299,7 @@
       if (phase === 'ready') el.status.textContent = 'Speech recognition: on this device' +
         (where === 'fallback' ? ' (the last part was recognised on the server)' : '');
     }
-    async function job(blob, isStale) {
+    async function job(blob, isStale, voicedMs) {
       if (isStale()) return { location: 'stale' };
       if (phase !== 'ready') return notReady();
       if (hiddenSlow && document.hidden) return fallback('hidden_slow');
@@ -303,8 +312,14 @@
         var r = await call({ type: 'run', audio: copy, maxTokens: maxTokens(seconds) }, jobTimeoutMs(seconds), null, [copy.buffer]);
         failures = 0;
         console.log('on-device recognition:', Math.round(r.ms), 'ms for', seconds.toFixed(1), 's');   // never the text
-        if (!usableText(r.text)) return fallback('no_text');
-        return { location: 'device', text: r.text, ms: Math.round(r.ms), audioS: +audioS.toFixed(2), rms: +rms.toFixed(5) };
+        var nums = { ms: Math.round(r.ms), audioS: +audioS.toFixed(2), rms: +rms.toFixed(5) };
+        if (!usableText(r.text)) {
+          var drop = heard && voicedMs < DROP_MAX_VOICED_MS;
+          heard = false;
+          return drop ? Object.assign({ location: 'drop', hidden: !!document.hidden }, nums) : fallback('no_text');
+        }
+        heard = true;
+        return Object.assign({ location: 'device', text: r.text }, nums);
       } catch (e) {
         console.warn('on-device recognition failed:', e.message);
         // slow because the screen is off says nothing about the device: not counted, and no model reload in the background
@@ -330,13 +345,15 @@
         pace();
         if (inCall) interrupt(); else wake();
       },
-      /* -> {location:'device', text, ms, audioS, rms} | {location:'fallback', why, hidden} | {location:'server'|'stale'} */
-      recognize: function (blob, isStale) {
+      /* voicedMs: how much voice the page heard in the segment.
+       * -> {location:'device', text, ms, audioS, rms} | {location:'drop', ms, audioS, rms, hidden} (nothing to send)
+       *    | {location:'fallback', why, hidden} | {location:'server'|'stale'} */
+      recognize: function (blob, isStale, voicedMs) {
         // after a failure on this device (broken, or the worker is restarting) the server is a fallback
         if (phase !== 'ready') return Promise.resolve(phase === 'broken' || failures ? notReady() : { location: 'server' });
         if (queued >= MAX_QUEUE) { last('fallback'); return Promise.resolve(fallback('queue_full')); }
         queued++;
-        var out = queue.then(function () { return job(blob, isStale); });
+        var out = queue.then(function () { return job(blob, isStale, voicedMs); });
         queue = out.catch(function () {}).then(function () { queued--; });
         return out.then(function (r) { last(r.location); return r; },
                         function () { last('fallback'); return fallback('worker'); });
@@ -346,5 +363,6 @@
 
   return { create: create, trimLeadingSilence: trimLeadingSilence, usableText: usableText, maxTokens: maxTokens,
            jobTimeoutMs: jobTimeoutMs, testPassed: testPassed, DEVICE_TEST_MAX_MS: DEVICE_TEST_MAX_MS,
+           DROP_MAX_VOICED_MS: DROP_MAX_VOICED_MS,
            notTheDevice: notTheDevice, threadsFor: threadsFor };
 });

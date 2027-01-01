@@ -272,20 +272,40 @@ class FeatureOnTests(ServerCase):
             for hidden in ("0", "1"):
                 self.app._segments.clear()
                 line = self.segment_line({"X-Stt-Fallback": "1", "X-Stt-Why": why, "X-Stt-Hidden": hidden})
-                self.assertTrue(line.endswith(f" stt=fallback why={why} hidden={hidden}"), line)
+                self.assertTrue(line.endswith(f" stt=fallback why={why} hidden={hidden} voiced_ms=-"), line)
 
     def test_only_fixed_words_of_the_reason_reach_the_log(self):
         line = self.segment_line({"X-Stt-Fallback": "1", "X-Stt-Why": "SECRET words", "X-Stt-Hidden": "SECRET"})
-        self.assertTrue(line.endswith(" stt=fallback why=unknown hidden=-"), line)
+        self.assertTrue(line.endswith(" stt=fallback why=unknown hidden=- voiced_ms=-"), line)
         self.assertNotIn("SECRET", line)
         for why in ("x" * 4000, "Timeout", "timeout dropped=-", ""):
             self.assertIn(" why=unknown ", self.segment_line({"X-Stt-Fallback": "1", "X-Stt-Why": why}))
         # a page loaded before this change sends no reason
-        self.assertTrue(self.segment_line({"X-Stt-Fallback": "1"}).endswith(" why=unknown hidden=-"))
+        self.assertTrue(self.segment_line({"X-Stt-Fallback": "1"}).endswith(" why=unknown hidden=- voiced_ms=-"))
 
     def test_no_reason_without_a_fallback(self):
         line = self.segment_line({"X-Stt-Why": "timeout", "X-Stt-Hidden": "1"})
         self.assertTrue(line.endswith(" stt=server"), line)
+
+    def test_a_fallback_line_has_the_voiced_time_as_a_clamped_number(self):
+        for header, logged in (("1840", "1840"), ("731.6", "732"), ("-5", "0"), ("1e12", "600000"), ("nan", "-"),
+                               ("inf", "-"), ("SECRET", "-"), ("", "-")):
+            self.app._segments.clear()
+            line = self.segment_line({"X-Stt-Fallback": "1", "X-Stt-Why": "no_text", "X-Seg-Voiced-Ms": header})
+            self.assertTrue(line.endswith(f" why=no_text hidden=- voiced_ms={logged}"), line)
+
+    def test_a_segment_the_page_dropped_is_logged_with_numbers_only(self):
+        headers = {"X-Seg": "4", "X-Seg-Voiced-Ms": "720", "X-Stt-Why": "no_text", "X-Stt-Hidden": "0"}
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            st, d = self.send({"text": "", "stt_ms": 840, "audio_s": 1.9, "rms": 0.03}, headers)
+        self.assertEqual((st, d), (200, {"text": "", "dropped": "empty", "stt_ms": 840, "audio_s": 1.9}))
+        line = next(x for x in err.getvalue().splitlines() if "segment idx=" in x)
+        self.assertTrue(line.endswith("segment idx=4 audio_s=1.9 stt_ms=840 chars=0 dropped=empty stt=device "
+                                      "why=no_text hidden=0 voiced_ms=720"), line)
+        with contextlib.redirect_stderr(io.StringIO()) as err:       # a transcript is never a dropped segment
+            self.send({"text": "hello there"}, headers)
+        self.assertNotIn("why=", err.getvalue())
 
     def test_every_code_the_page_sends_is_known_to_the_server(self):
         client = (ROOT / "web" / "stt-client.js").read_text(encoding="utf-8")
@@ -334,6 +354,12 @@ class ClientFallbackTests(unittest.TestCase):
                            text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("stt fallback ok", r.stdout)
+
+    def test_the_page_drops_a_short_segment_the_device_makes_nothing_of(self):
+        r = subprocess.run([shutil.which("node"), str(ROOT / "tests" / "segment_drop_test.js")], capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("segment drop page ok", r.stdout)
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")

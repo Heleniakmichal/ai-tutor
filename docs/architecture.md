@@ -101,9 +101,14 @@ the download, and the private link waits for a tap there.
 Once ready, the page decodes the segment to 16 kHz,
 cuts the leading silence and runs Moonshine base in a Web Worker (`web/stt-client.js`, `web/stt-worker.js`), then sends the
 text to `POST /api/segment-text`, which replies like `/api/segment`. A segment that goes to the server instead is logged with
-`stt=fallback why=<code> hidden=0|1` (codes: `server.STT_FALLBACK_REASONS`). Not ready, empty, error or too slow -> the audio goes to
-`/api/segment` with `X-Stt-Fallback: 1`. One segment runs at a time; the accumulator keeps the order, so the end phrase works
-the same. The page learns about the feature from `<meta name="tutor-stt">` and `GET /api/stt`, and loads the pinned files from
+`stt=fallback why=<code> hidden=0|1 voiced_ms=<n>` (codes: `server.STT_FALLBACK_REASONS`). Not ready, empty, error or
+too slow -> the audio goes to `/api/segment` with `X-Stt-Fallback: 1`. One exception: if the model returns no usable text
+and the segment holds under 0.6 s of voice (`DROP_MAX_VOICED_MS`), the page drops it like `dropped=empty` and only
+reports the numbers to `/api/segment-text` (`stt=device why=no_text ... voiced_ms=<n>`). It does so only if the model has
+returned text since it last returned none, so a model that hears nothing drops nothing. `voiced_ms` counts the frames
+above the VAD's stop level after speech was declared: less than the time spoken. One segment runs at a time; the
+accumulator keeps the order, so the end phrase works the same. The page learns about the feature from
+`<meta name="tutor-stt">` and `GET /api/stt`, and loads the pinned files from
 `/stt/<tag>/...` (the model and the WASM binary are kept in Cache Storage).
 
 NDJSON event types: `state`, `transcript`, `reply` (`spoken` true/false), `audio`, `ping`, `empty`, `error`, `done` (timings).

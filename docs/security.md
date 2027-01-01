@@ -359,7 +359,8 @@ text, audio, exception messages. Nothing is exported over the network.
 
 * **Never:** your audio, the token, the models.
 * **With recognition in the browser** the audio stays on the phone and only text reaches your computer; a part the phone
-  cannot recognise is still sent to your computer as audio, where it is held in a temporary file only while it is recognised.
+  cannot recognise is still sent to your computer as audio, where it is held in a temporary file only while it is recognised
+  (a short part in which the phone found no words is usually dropped on the phone instead).
 * **Only with a voice worker, to your own second machine:** the reply text (one sentence per request); the synthesised audio comes
   back. In every other setup the synthesised voice never leaves the machine either.
 * **To your model provider (via OpenCode):** the text transcript of each utterance, the tutor prompt, the tutor's replies, and any file

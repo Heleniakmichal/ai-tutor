@@ -135,7 +135,8 @@ SEGMENTS_PER_MINUTE = 90                # a person cannot produce more than ~40 
 VISIBILITY_PER_MINUTE = 60              # per switch of a running call away / back, and every 15 s while hidden
 MAX_VISIBILITY_BODY = 1024
 MAX_SEGMENTS_INFLIGHT = 4               # queued + running segment STT jobs (one shared Whisper thread)
-# why the page sent a segment's audio although it can recognise speech itself (web/stt-client.js, app.js); log only
+# why the page sent a segment's audio although it can recognise speech itself (web/stt-client.js, app.js); log only.
+# "no_text" is also on the line of a short segment that the page dropped itself instead of sending its audio
 STT_FALLBACK_REASONS = frozenset(("not_ready", "broken", "hidden_slow", "decode", "no_speech", "no_text", "timeout",
                                   "worker", "queue_full", "text_rejected"))
 MAX_TEXT_CHARS = 4000                   # accumulated text of one turn
@@ -1594,11 +1595,14 @@ class Handler(BaseHTTPRequestHandler):
             return None
 
     def _fallback_why(self) -> str:
-        """The page's reason for a fallback, for the log. The headers are untrusted: only fixed words get through."""
+        """The page's reason for a fallback and the voice it heard, for the log. The headers are untrusted: only fixed
+        words and a clamped number get through."""
         why = self.headers.get("X-Stt-Why")
         hidden = self.headers.get("X-Stt-Hidden")
-        return " why={} hidden={}".format(why if why in STT_FALLBACK_REASONS else "unknown",
-                                          hidden if hidden in ("0", "1") else "-")
+        voiced = self._voiced_ms()
+        return " why={} hidden={} voiced_ms={}".format(
+            why if why in STT_FALLBACK_REASONS else "unknown", hidden if hidden in ("0", "1") else "-",
+            "-" if voiced is None or not math.isfinite(voiced) else round(min(max(voiced, 0), 600000)))
 
     def _segment_reply(self, text: str, reason: str | None, stt_ms: int, audio_s: float, location: str | None,
                        why: str = "") -> None:
@@ -1611,7 +1615,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _segment_text(self) -> None:
         """POST /api/segment-text: the transcript of ONE segment that the browser recognised itself (only with on-device
-        recognition on). Same reply as /api/segment. It shares that route's rate limit; no STT slot (there is no STT)."""
+        recognition on). Same reply as /api/segment. It shares that route's rate limit; no STT slot (there is no STT).
+        An empty text with X-Stt-Why: no_text is a short segment the page has dropped: it is here for the log."""
         app = self.app
         if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
             return self._reject_and_close(411, "Content-Length required")
@@ -1636,7 +1641,9 @@ class Handler(BaseHTTPRequestHandler):
         reason = segment_junk_reason(text, self._voiced_ms(), num["rms"])
         with telemetry.span("ai_tutor.segment", location="device") as sp:      # duration as measured by the browser
             sp.set(duration_s=num["stt_ms"] / 1000, audio_s=num["audio_s"])
-        self._segment_reply(text, reason, num["stt_ms"], num["audio_s"], "device")
+        dropped_by_page = not text and self.headers.get("X-Stt-Why") == "no_text"
+        self._segment_reply(text, reason, num["stt_ms"], num["audio_s"], "device",
+                            self._fallback_why() if dropped_by_page else "")
 
     def _call_visibility(self) -> None:
         """POST /api/call-visibility: what happened to a running call while the page was hidden -> one log line."""

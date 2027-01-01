@@ -1116,8 +1116,22 @@
     renderAcc();
   }
   async function recognizeSegment(blob, idx, voiced, gen) {     // on this device first; the server takes what it cannot do
-    var res = await stt.recognize(blob, function () { return gen !== st.accGen; });
-    if (gen === st.accGen) postSegment(blob, idx, voiced, gen, res);
+    var res = await stt.recognize(blob, function () { return gen !== st.accGen; }, voiced);
+    if (gen !== st.accGen) return;
+    if (res.location === 'drop') dropSegment(idx, voiced, res); else postSegment(blob, idx, voiced, gen, res);
+  }
+  // Short, and the device made nothing of it (stt-client.js): the same as a segment the server answers with
+  // dropped=empty, but the audio stays here. The server only gets the numbers, for its log; nothing waits for that.
+  function dropSegment(idx, voiced, local) {
+    st.acc.resolve(idx, { text: '', dropped: true, sttMs: local.ms });
+    console.log('segment dropped: no_text');
+    fetch('/api/segment-text', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', 'X-Seg': String(idx), 'X-Seg-Voiced-Ms': String(Math.round(voiced)),
+                 'X-Stt-Why': 'no_text', 'X-Stt-Hidden': local.hidden ? '1' : '0' },
+      body: JSON.stringify({ text: '', stt_ms: local.ms, audio_s: local.audioS, rms: local.rms })
+    }).catch(function () { /* a log line only */ });
+    renderAcc(); evaluate();
   }
   async function postSegment(blob, idx, voiced, gen, local) {   // audio -> /api/segment, or a local transcript
     var ctl = new AbortController(), t0 = performance.now();
