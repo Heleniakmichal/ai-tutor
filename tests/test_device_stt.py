@@ -307,6 +307,35 @@ class FeatureOnTests(ServerCase):
             self.send({"text": "hello there"}, headers)
         self.assertNotIn("why=", err.getvalue())
 
+    def segment_of(self, heard, headers):
+        """What /api/segment answers when server recognition hears `heard` -> (reply, log line)."""
+        self.app._segments.clear()
+        result = {"text": heard, "seconds": 1.0, "rms": 0.05, "no_speech_prob": 0.1}
+        err = io.StringIO()
+        with mock.patch.object(self.app, "stt", lambda path: result), contextlib.redirect_stderr(err):
+            st, _, data = self.req("POST", "/api/segment", b"audio", self.bearer({"X-Seg-Voiced-Ms": "900", **headers}))
+        self.assertEqual(st, 200)
+        return json.loads(data), next(line for line in err.getvalue().splitlines() if "segment idx=" in line)
+
+    def test_throat_noises_are_dropped_after_the_device_heard_nothing(self):
+        no_text = {"X-Stt-Fallback": "1", "X-Stt-Why": "no_text"}
+        for heard in ("Hmm.", "hmm", "Mm-hmm.", "Uh-huh.", "Um, uh...", "Mhm", "Ahem."):
+            d, line = self.segment_of(heard, no_text)
+            self.assertEqual((d["text"], d["dropped"]), ("", "filler"), heard)
+            self.assertIn(" dropped=filler stt=fallback why=no_text ", line)
+        for heard in ("Yes.", "No.", "Okay.", "Oh.", "Hmm, yes.", "Um, I think so", "Uh-uh.", "Mm-mm.", "Hum"):
+            d, _ = self.segment_of(heard, no_text)
+            self.assertEqual((d["text"], d["dropped"]), (heard, ""), heard)
+
+    def test_the_same_noises_recognised_any_other_way_are_kept(self):
+        others = [{}, {"X-Stt-Why": "no_text"}]
+        others += [{"X-Stt-Fallback": "1", "X-Stt-Why": why} for why in sorted(vcs.STT_FALLBACK_REASONS - {"no_text"})]
+        for headers in others:
+            self.assertEqual(self.segment_of("Hmm.", headers)[0]["dropped"], "", headers)
+        headers = {"X-Seg-Voiced-Ms": "900", "X-Stt-Why": "no_text", "X-Stt-Fallback": "1"}
+        with contextlib.redirect_stderr(io.StringIO()):               # recognised on the device: not a fallback
+            self.assertEqual(self.send({"text": "Hmm.", "rms": 0.05}, headers)[1]["text"], "Hmm.")
+
     def test_every_code_the_page_sends_is_known_to_the_server(self):
         client = (ROOT / "web" / "stt-client.js").read_text(encoding="utf-8")
         app = (ROOT / "web" / "app.js").read_text(encoding="utf-8")

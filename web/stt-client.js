@@ -20,8 +20,9 @@
   // A segment the model makes nothing of is dropped, not sent to the server, when it holds less voice than this. The
   // number is app.js's count for the segment: the audio frames above the VAD's "stop" level after it declared speech, so
   // it is less than the time spoken (the first 120 ms or more and the gaps between words are not in it). On synthetic
-  // speech short phrases counted 600-900 and whole sentences 1000-1400, so the limit stays under both: noise only.
-  var DROP_MAX_VOICED_MS = 600;
+  // speech sentences counted 960-1440, above the limit; phrases of three or four words 630-870, so some fall under it.
+  var DROP_MAX_VOICED_MS = 700;
+  var MAX_DROPS_IN_A_ROW = 2;
   var SILENCE_RMS = 0.006, PREROLL = 4000;   // 250 ms kept before the first sound
   // Caution, because an old test phone froze while a model was loading:
   var TEST_DELAY_MS = 5000;           // quiet time before a speed test: the page settles, the crash marker reaches disk
@@ -74,9 +75,10 @@
     var el = { box: $('sttBox'), status: $('sttStatus'), bar: $('sttBar'), change: $('sttChange') };
     var info = null, worker = null, waiting = {}, nextId = 1, session = 0;   // session: bumps when the worker is dropped
     var phase = 'starting', failures = 0, queue = Promise.resolve(), queued = 0;
-    // The safety net for that rule: a drop only if the model has returned text since it last returned none. So there are
-    // never two drops in a row, and a model that returns nothing for everything drops nothing.
-    var heard = false;
+    // The safety net for that rule: how many empty results may still be dropped. Text from the model sets it, every empty
+    // result takes one (dropped or not), so a third empty result in a row always goes to the server, and a model that has
+    // never returned text drops nothing.
+    var dropsLeft = 0;
     var inCall = !!(options && options.inCall), testing = null, waiters = [];  // testing: set while a speed test runs
     var release = null, marked = false;                                        // this tab's lock and crash marker
     // a part failed while the page was hidden (a phone slows it down then): the server until the page is looked at again
@@ -126,7 +128,7 @@
     // ---------------------------------------------------------------- worker
     function dropWorker() {
       session++;
-      heard = false;                  // the next model has to show again that it hears
+      dropsLeft = 0;                  // the next model has to show again that it hears
       if (worker) { worker.terminate(); worker = null; }
       Object.keys(waiting).forEach(function (id) { waiting[id].fail(new Error('stopped')); });
     }
@@ -314,11 +316,11 @@
         console.log('on-device recognition:', Math.round(r.ms), 'ms for', seconds.toFixed(1), 's');   // never the text
         var nums = { ms: Math.round(r.ms), audioS: +audioS.toFixed(2), rms: +rms.toFixed(5) };
         if (!usableText(r.text)) {
-          var drop = heard && voicedMs < DROP_MAX_VOICED_MS;
-          heard = false;
+          var drop = dropsLeft > 0 && voicedMs < DROP_MAX_VOICED_MS;
+          if (dropsLeft > 0) dropsLeft--;
           return drop ? Object.assign({ location: 'drop', hidden: !!document.hidden }, nums) : fallback('no_text');
         }
-        heard = true;
+        dropsLeft = MAX_DROPS_IN_A_ROW;
         return Object.assign({ location: 'device', text: r.text }, nums);
       } catch (e) {
         console.warn('on-device recognition failed:', e.message);

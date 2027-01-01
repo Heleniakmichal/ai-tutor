@@ -61,22 +61,29 @@ const fell = async (promise, why, hidden = false) =>
   assert.deepStrictEqual(await say(), { location: 'server' });      // still starting: not a fallback
   await ready();
 
-  // nothing recognised: dropped when short, but only if the model has returned text since it last returned none
+  // nothing recognised: dropped when short, at most twice in a row, and only by a model that has returned text
   const limit = require(path.join(__dirname, '..', 'web', 'stt-client.js')).DROP_MAX_VOICED_MS;
-  assert.strictEqual(limit, 600);
+  assert.strictEqual(limit, 700);
   const heardThenNothing = async (voicedMs) => {
     mode = 'ok'; assert.strictEqual(await where(say('speech', 3000)), 'device');
     mode = 'empty'; return where(say('speech', voicedMs));
   };
   mode = 'empty';                              // a model that never returns anything drops nothing
   for (const voicedMs of [0, 400, 900, 1400]) assert.strictEqual(await where(say('speech', voicedMs)), 'no_text');
+  const nothing = (voicedMs) => where(say('speech', voicedMs));          // (the model stays empty)
   assert.strictEqual(await heardThenNothing(limit - 1), 'drop');
-  assert.strictEqual(await where(say('speech', 400)), 'no_text');       // never two in a row
-  assert.strictEqual(await where(say('speech', 400)), 'no_text');
-  assert.strictEqual(await heardThenNothing(limit), 'no_text');         // longer voice goes to the server
+  assert.strictEqual(await nothing(400), 'drop');                        // two in a row
+  for (let i = 0; i < 4; i++) assert.strictEqual(await nothing(400), 'no_text');   // the third and all after it
+  assert.strictEqual(await heardThenNothing(400), 'drop');               // text from the model starts the count again
+  assert.strictEqual(await heardThenNothing(400), 'drop');
+  assert.strictEqual(await nothing(400), 'drop');
+  assert.strictEqual(await heardThenNothing(limit), 'no_text');          // longer voice goes to the server,
+  assert.strictEqual(await nothing(400), 'drop');                        // counts as one of the row,
+  assert.strictEqual(await nothing(400), 'no_text');                     // so this is the third
   assert.strictEqual(await heardThenNothing(9000), 'no_text');
-  assert.strictEqual(await where(say('speech', 400)), 'no_text');       // and that one also ends the trust
-  assert.strictEqual(await heardThenNothing(undefined), 'no_text');     // voice unknown: not dropped
+  assert.strictEqual(await nothing(9000), 'no_text');
+  assert.strictEqual(await nothing(400), 'no_text');
+  assert.strictEqual(await heardThenNothing(undefined), 'no_text');      // voice unknown: not dropped
   mode = 'ok'; await say();
   mode = 'empty';
   assert.deepStrictEqual(Object.keys(await say('speech', 400)).sort(), ['audioS', 'hidden', 'location', 'ms', 'rms']);

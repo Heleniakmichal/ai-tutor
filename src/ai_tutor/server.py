@@ -162,6 +162,11 @@ HALLUCINATION_PREFIXES = ("subtitles by", "subtitled by", "captions by", "transc
 JUNK_MAX_VOICED_MS = 600     # a "voiced" stretch shorter than this + a hallucination phrase = junk
 JUNK_MAX_RMS = 0.004         # whole-segment RMS (16 kHz float, speech is ~0.02-0.1) below this = near silence
 JUNK_NO_SPEECH_PROB = 0.6    # Whisper's own "this is not speech" estimate
+# Throat noises as Whisper writes them. A segment of nothing else is dropped, but ONLY when the device had already made
+# nothing of it (fallback, why=no_text). Words that mean something ("yes", "no", "okay") do not belong here.
+FILLER_SOUNDS = frozenset(("ah", "ahem", "er", "erm", "hm", "hmm", "hmmm", "huh", "mhm", "mm", "mmm", "mmhm", "mmhmm",
+                           "uh", "uhh", "uhm", "um", "umm"))
+FILLER_BUT_MEANS_NO = re.compile(r"\b(uh-uh|mm-mm)\b", re.IGNORECASE)   # hyphenated like this they are an answer
 
 
 def _norm_words(text: str) -> list[str]:
@@ -169,14 +174,17 @@ def _norm_words(text: str) -> list[str]:
 
 
 def segment_junk_reason(text: str, voiced_ms: float | None = None, rms: float | None = None,
-                        no_speech_prob: float | None = None) -> str | None:
-    """None = keep the segment text; otherwise a short reason ('empty' | 'hallucination') to drop it.
-    Empty / punctuation-only text is always dropped. Known hallucination phrases ("Thank you.", "you", "Bye.",
+                        no_speech_prob: float | None = None, after_no_text: bool = False) -> str | None:
+    """None = keep the segment text; otherwise a short reason ('empty' | 'filler' | 'hallucination') to drop it.
+    Empty / punctuation-only text is always dropped. With `after_no_text` (the device recognised nothing and sent the
+    audio here) text made of FILLER_SOUNDS only is dropped too. Known hallucination phrases ("Thank you.", "you", "Bye.",
     "Thanks for watching") and one word repeated 4+ times are dropped when the segment was short (< 600 ms of
     voiced audio, measured by the page's VAD), near-silent (RMS) or Whisper itself says it is not speech."""
     words = _norm_words(text)
     if len(re.sub(r"[^a-z0-9]", "", "".join(words))) < 2:
         return "empty"
+    if after_no_text and FILLER_SOUNDS.issuperset(words) and not FILLER_BUT_MEANS_NO.search(text):
+        return "filler"
     phrase = " ".join(words)
     suspicious = (phrase in HALLUCINATIONS or phrase.startswith(HALLUCINATION_PREFIXES)
                   or (len(words) >= 4 and len(set(words)) == 1))
@@ -1582,7 +1590,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(500, {"error": "speech recognition failed"})
             stt_ms = round((time.time() - t0) * 1000)
             text = (st.get("text") or "").strip()
-            reason = segment_junk_reason(text, voiced_ms, st.get("rms"), st.get("no_speech_prob"))
+            after_no_text = location == "fallback" and self.headers.get("X-Stt-Why") == "no_text"
+            reason = segment_junk_reason(text, voiced_ms, st.get("rms"), st.get("no_speech_prob"), after_no_text)
             self._segment_reply(text, reason, stt_ms, st.get("seconds", 0), location if app.stt_assets else None,
                                 self._fallback_why() if location == "fallback" else "")
         finally:

@@ -14,9 +14,10 @@ at the lowest possible cost.
 - Run **Moonshine base** in the browser on the **CPU (WASM)**, on phones and desktops.
 - Run a short **device test** before enabling it. A slow device uses server recognition instead.
 - Send a clip to the server (`base.en`) when the on-device result is **empty**. Amended 2027-01-01: a clip with under
-  0.6 s of voice and an empty result is dropped instead, but only if the device has returned text since its last empty
-  result. In production, two of 41 segments were such empty results; each took about 6 s on the server and produced 5
-  characters.
+  0.7 s of voice and an empty result is dropped instead, by a device that has returned text before, at most twice in a
+  row: a third empty result goes to the server. In production, two of 41 segments were such empty results; each took
+  about 6 s on the server and produced 5 characters. A clip sent because of an empty result is dropped by the server
+  when its transcript is only throat noises ("hmm", "mm"): in a test on the phone these were what still arrived.
 - Trim leading silence before recognition.
 - A device passes the test when it processes the 8 s test clip in at most 6 s. The result is remembered in the browser.
 - The model download is a requirement of using the app, with no opt-out. The sign-in page says so. Only devices

@@ -236,12 +236,15 @@ const strip = (t) => ({ text: t.text, end: t.end, segments: t.segments, dropped:
   assert.strictEqual(turns().length, 1);
   assert.strictEqual(drops().length, 1);
 
-  // A model that stops returning anything after it has worked: one short phrase is dropped, the next ones are not
+  // A model that stops returning anything after it has worked: two short phrases are dropped, the next ones are not
   await newCall();
   await speak(3000, 'first of all');
   await speak(600, '');
+  await speak(600, '');
+  assert.strictEqual(drops().length, 2);
+  assert.strictEqual(sent('/api/segment').length, 0);
   for (const text of ['we stayed', 'two nights']) { serverText.push(text); await speak(600, ''); }
-  assert.strictEqual(drops().length, 1);
+  assert.strictEqual(drops().length, 2);
   assert.strictEqual(sent('/api/segment').length, 2);
 
   // A long sentence the device makes nothing of still goes to the server, with its voiced time
