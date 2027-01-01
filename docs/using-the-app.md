@@ -26,11 +26,31 @@ screen (about 900 px and up, or a phone held sideways) the conversation is on th
 | **Sign out** | asks first, then signs this browser out, removes the stored messages and ends the conversation for the tutor |
 | **What's new in my project?** | only visible with a context project: the tutor looks at the folder and summarises recent changes |
 
+## Before you can talk
+
+Your device recognises your speech and speaks the replies itself. **A call can be started only when both models are
+downloaded and loaded**; meanwhile a box above the Call button says what is happening, and the conversation and saved
+chats can be read.
+
+| The box says | What to do |
+|---|---|
+| *Setting up speech on this device*, with the stage and megabytes | wait; keep the page open |
+| *Waiting until this page is in front* | come back to the page |
+| *One download before you can talk* | tap **Continue** (about 414 MB), or choose a voice marked *server only* in Options |
+| *the download failed*, *the server could not be reached*, *the list of voices did not arrive*, *its program did not load* | check the connection, tap **Try again** |
+| *the chosen voice did not download* | **Try again**, or choose another voice |
+| *the app did not load completely*, *The setup stopped moving* | tap **Reload** |
+| *sign in again* | tap **Sign in again** |
+| *the app is open in another tab* (or *another tab is setting this up*) | close the other tab, tap **Try again** |
+
+Where the device cannot (too weak, not enough memory or room, too slow, a browser that cannot run it), the call opens at
+once and the computer does that part; the line under the call buttons says so and why.
+
 ## Who speaks the reply
 
 Where the computer offers it ([configuration](configuration.md#speech-synthesis-on-the-phone)), your device speaks the
-tutor's replies itself. The computer's voice speaks until the device is ready, and whenever it cannot. The line under
-the call buttons says which of the two it is, and why.
+tutor's replies itself. The computer's voice speaks only where the device cannot, and to finish a reply that fails. The
+line under the call buttons says which of the two it is, and why.
 
 * **First time:** about 414 MB, once. The sign-in page says so and shows the licence; the download then starts by itself.
   A browser that was signed in before shows the size, the licence and a **Continue** button on the call page, and

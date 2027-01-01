@@ -23,11 +23,31 @@ Co robi strona podczas rozmowy. Wiersze o OpenCode, wariantach modelu i projekci
 | **Sign out** | najpierw pyta, potem wylogowuje tę przeglądarkę, usuwa zapisane wiadomości i kończy rozmowę po stronie lektora |
 | **What's new in my project?** | widoczny tylko z projektem kontekstowym: lektor zagląda do folderu i streszcza ostatnie zmiany |
 
+## Zanim zaczniesz mówić
+
+Urządzenie samo rozpoznaje Twoją mowę i samo wypowiada odpowiedzi. **Rozmowę można zacząć dopiero, gdy oba modele są
+pobrane i załadowane**; do tego czasu ramka nad przyciskiem Call mówi, co się dzieje, a rozmowę i zapisane czaty można
+czytać. Napisy na stronie są po angielsku.
+
+| Ramka mówi | Co zrobić |
+|---|---|
+| *Setting up speech on this device*, z etapem i megabajtami | czekać; nie zamykać strony |
+| *Waiting until this page is in front* | wrócić do strony |
+| *One download before you can talk* | dotknąć **Continue** (ok. 414 MB) albo w Options wybrać głos oznaczony *server only* |
+| *the download failed*, *the server could not be reached*, *the list of voices did not arrive*, *its program did not load* | sprawdzić połączenie, dotknąć **Try again** |
+| *the chosen voice did not download* | **Try again** albo inny głos |
+| *the app did not load completely*, *The setup stopped moving* | dotknąć **Reload** |
+| *sign in again* | dotknąć **Sign in again** |
+| *the app is open in another tab* (albo *another tab is setting this up*) | zamknąć drugą kartę, dotknąć **Try again** |
+
+Gdy urządzenie nie daje rady (za słabe, za mało pamięci lub miejsca, za wolne, przeglądarka tego nie obsługuje), rozmowa
+otwiera się od razu, a tę część robi komputer; linia pod przyciskami to mówi i podaje powód.
+
 ## Kto wypowiada odpowiedź
 
 Jeśli komputer to udostępnia ([konfiguracja](configuration.md#speech-synthesis-on-the-phone)), odpowiedzi lektora
-wypowiada samo urządzenie. Zanim będzie gotowe, i zawsze gdy nie da rady, mówi głos z komputera. Linia pod przyciskami
-rozmowy pokazuje, który z nich mówi i dlaczego.
+wypowiada samo urządzenie. Głos z komputera mówi tylko wtedy, gdy urządzenie nie daje rady, oraz dokańcza odpowiedź,
+która się nie udała. Linia pod przyciskami rozmowy pokazuje, który z nich mówi i dlaczego.
 
 * **Za pierwszym razem:** ok. 414 MB, jednorazowo. Strona logowania o tym mówi i pokazuje licencję; pobieranie rusza
   potem samo. Przeglądarka zalogowana już wcześniej pokazuje na stronie rozmowy rozmiar, licencję i przycisk

@@ -49,6 +49,17 @@
 
   <!-- wide screens: the right-hand sidebar; phones: the bottom of the page (controls stay under the thumb) -->
   <aside class="side" aria-label="Call controls and options">
+    <section id="gateBox" class="gatebox" hidden>
+      <strong id="gateTitle" aria-live="polite">Setting up speech on this device</strong>
+      <span id="gateStage"></span>
+      <progress id="gateBar"></progress>
+      <span id="gateHint">You can talk when this finishes. Keep this page open.</span>
+      <button id="gateButton" class="btn" hidden></button>
+      <small id="dvNote" hidden>About <span id="dvSize">414</span> MB, downloaded once and kept on this device (better on Wi-Fi).
+        The Supertonic 3 model is by Supertone Inc., under the BigScience Open RAIL-M
+        <a id="dvLicence" target="_blank" rel="noopener">licence</a>: its use restrictions (paragraph 5, Attachment A) apply
+        to you and to anyone you give it to.</small>
+    </section>
     <section class="controls">
       <button id="callBtn" class="btn call">Call</button>
       <button id="muteBtn" class="btn mute" disabled>Mute</button>
@@ -65,10 +76,6 @@
       <span id="dvStatus" aria-live="polite"></span>
       <button id="dvButton" class="link" hidden></button>
       <progress id="dvBar" hidden></progress>
-      <small id="dvNote" hidden>About <span id="dvSize">414</span> MB, downloaded once and kept on this device (better on Wi-Fi).
-        The Supertonic 3 model is by Supertone Inc., under the BigScience Open RAIL-M
-        <a id="dvLicence" target="_blank" rel="noopener">licence</a>: its use restrictions (paragraph 5, Attachment A) apply
-        to you and to anyone you give it to.</small>
     </section>
 
     <section id="sttBox" class="sttbox" hidden>
@@ -134,6 +141,7 @@
 </div>
 <script src="/vad.js"></script>
 <script src="/turn.js"></script>
+<script src="/gate.js"></script>
 <script src="/chat-store.js"></script>
 <script src="/app.js"></script>
 </body>

@@ -2,7 +2,6 @@
 // Cache Storage. Started and stopped by stt-client.js; messages carry an id that the reply repeats.
 const WASM = 'lib/ort-wasm-simd-threaded';
 let transcriber = null;
-let bytesPerSecond = 0;                                            // download limit; 0 = none
 
 async function download(id, files, cacheName) {
   for (const name of await caches.keys()) {                        // files of an older version
@@ -22,10 +21,8 @@ async function download(id, files, cacheName) {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     let got = 0;
     const counted = res.body.pipeThrough(new TransformStream({
-      async transform(chunk, out) {
+      transform(chunk, out) {
         got += chunk.byteLength; loaded += chunk.byteLength; report(false); out.enqueue(chunk);
-        // waiting here slows the network read too (backpressure)
-        if (bytesPerSecond) await new Promise((done) => setTimeout(done, (1000 * chunk.byteLength) / bytesPerSecond));
       },
     }));
     await cache.put(file.url, new Response(counted, { headers: { 'Content-Length': String(file.size) } }));
@@ -61,9 +58,7 @@ async function load(base, model, cacheName, threads) {
 
 self.onmessage = async ({ data: m }) => {
   try {
-    if (m.type === 'rate') {
-      bytesPerSecond = m.bytesPerSecond;
-    } else if (m.type === 'download') {
+    if (m.type === 'download') {
       await download(m.id, m.files, m.cacheName);
       self.postMessage({ id: m.id, type: 'done' });
     } else if (m.type === 'load') {

@@ -31,7 +31,9 @@
     orb: $('orb'), opts: $('opts'), stateText: $('stateText'), log: $('log'), notice: $('notice'), timer: $('timer'),
     call: $('callBtn'), mute: $('muteBtn'), mode: $('mode'), model: $('model'), effort: $('effort'), restart: $('restartBtn'), voice: $('voice'), barge: $('barge'), reset: $('resetBtn'), news: $('newsBtn'),
     accBar: $('accBar'), accHint: $('accHint'), send: $('sendBtn'), clear: $('clearBtn'), phrase: $('phrase'), anim: $('anim'),
-    dvSteps: $('dvSteps'), logout: $('logoutBtn')
+    dvSteps: $('dvSteps'), logout: $('logoutBtn'),
+    gate: $('gateBox'), gateTitle: $('gateTitle'), gateStage: $('gateStage'), gateBar: $('gateBar'), gateButton: $('gateButton'),
+    gateHint: $('gateHint')
   };
 
   el.news.hidden = !HAS_CONTEXT;                    // the button only exists with a context project
@@ -57,37 +59,132 @@
   // every segment goes to the server as audio. It is told about calls, so that its setup stays out of their way.
   var stt = null, inCall = false;
   var dv = null;                                        // speech synthesis on this device (device-voice.js), below
-  function setInCall(value) { inCall = value; if (stt && stt.setInCall) stt.setInCall(value); if (dv) dv.setInCall(value); }
-  var sttPhase = meta('tutor-stt') === '1' ? 'starting' : 'off';           // synthesis is set up after recognition
-  function onSttPhase(phase) { sttPhase = phase; if (dv) dv.setRecognition(phase); }
-  if (meta('tutor-stt') === '1') {
-    var sttScript = document.createElement('script');
-    sttScript.src = '/stt-client.js';
-    sttScript.onload = function () {
-      stt = window.TutorStt.create({ inCall: inCall, onPhase: onSttPhase,
-                                     makeRoom: function () { return !!dv && dv.makeRoom(); } });
+  function setInCall(value) {
+    inCall = value;
+    if (stt && stt.setInCall) stt.setInCall(value);
+    if (dv) dv.setInCall(value);
+    updateGate();
+  }
+  var HAS_STT = meta('tutor-stt') === '1';
+  var sttPhase = HAS_STT ? 'starting' : 'off';           // synthesis is set up after recognition
+  var lost = {};                                         // which of the two programs did not arrive
+  function onSttPhase(phase) { sttPhase = phase; if (dv) dv.setRecognition(phase); updateGate(); }
+  var SCRIPT_TIMEOUT_MS = 30000;
+  function loadPart(name, src, create) {                 // a program that does not arrive or start: shown, with a button
+    var script = document.createElement('script'), over = false;
+    var fail = function () { if (over) return; over = true; lost[name] = true; if (name === 'recognition') sttPhase = 'error'; updateGate(); };
+    var timer = setTimeout(fail, SCRIPT_TIMEOUT_MS);
+    script.src = src;
+    script.onload = function () {
+      if (over) return;
+      clearTimeout(timer);
+      try { create(); over = true; } catch (e) { console.warn(e); fail(); }
+      updateGate();
     };
-    sttScript.onerror = function () { onSttPhase('off'); };
-    document.head.appendChild(sttScript);
+    script.onerror = fail;
+    document.head.appendChild(script);
+  }
+  if (HAS_STT) {
+    loadPart('recognition', '/stt-client.js', function () {
+      stt = window.TutorStt.create({ inCall: inCall, onPhase: onSttPhase, changed: updateGate,
+                                     makeRoom: function () { return !!dv && dv.makeRoom(); } });
+    });
   }
   // On-device speech synthesis (docs/adr/0009), offered by the server like recognition: the server then answers with text
-  // only and this device speaks it. Whenever the device cannot, the server speaks, as it always did.
-  var HAS_DEVICE_VOICE = meta('tutor-tts') === '1', voicesKnown = false;
+  // only and this device speaks it. Where the device cannot, the server speaks, as it always did.
+  var HAS_DEVICE_VOICE = meta('tutor-tts') === '1', voicesKnown = false, voicesFailed = false;
   function deviceVoiceName() {          // 'F1' ... ; null = the chosen voice is only on the server; undefined = not known yet
     var id = el.voice.value || '';
     if (!voicesKnown) return undefined;
     return id.indexOf('supertonic:') === 0 ? id.slice('supertonic:'.length) : null;
   }
-  function voiceChosen() { if (dv) dv.setVoice(deviceVoiceName()); }
+  function voiceChosen() { if (dv) dv.setVoice(deviceVoiceName()); updateGate(); }
   if (HAS_DEVICE_VOICE) {
-    var dvScript = document.createElement('script');
-    dvScript.src = '/device-voice.js';
-    dvScript.onload = function () {
-      dv = window.TutorDeviceVoice.create({ after: after, cancel: cancel, report: reportVoice, inCall: inCall,
+    loadPart('synthesis', '/device-voice.js', function () {
+      dv = window.TutorDeviceVoice.create({ after: after, cancel: cancel, report: reportVoice, inCall: inCall, changed: updateGate,
         say: function (message) { addMsg('sys', message); }, voice: deviceVoiceName(), recognition: sttPhase });
-    };
-    document.head.appendChild(dvScript);
+    });
   }
+
+  // ---------------------------------------------------------------- the gate: no call before speech is set up
+  // Until recognition and synthesis are each ready on this device, or certain to be done by the server, there is no call:
+  // one box says what is going on (gate.js decides, this shows it). History and saved conversations stay as they are.
+  var STUCK_MS = 180000;                // nothing moved for this long: an error with a button instead of waiting for ever
+  var gate = { locked: true, kind: 'busy' }, gateReady = false, setupWake = null, wakeAsking = false;
+  var stuck = false, stuckSeen = '', stuckTimer = 0;
+  function reload() { location.reload(); }
+  function recognitionPart() {
+    if (!HAS_STT) return { state: 'off' };
+    if (lost.recognition) return { state: 'error', why: 'the app did not load completely', button: 'Reload', act: reload };
+    return stt ? stt.part() : { state: 'starting' };
+  }
+  function synthesisPart() {
+    if (!HAS_DEVICE_VOICE) return { state: 'off' };
+    if (lost.synthesis) return { state: 'error', why: 'the app did not load completely', button: 'Reload', act: reload };
+    var part = dv ? dv.part() : { state: 'starting' };
+    if (voicesFailed && part.state === 'starting') {
+      return { state: 'error', why: 'the list of voices did not arrive', button: 'Try again', act: loadVoices };
+    }
+    return part;
+  }
+  function wantAwake(want) {            // the screen stays on while the models arrive and load
+    if (!want) {
+      if (setupWake) { try { setupWake.release(); } catch (e) { /* ignore */ } setupWake = null; }
+      return;
+    }
+    if (!navigator.wakeLock || document.hidden || wakeAsking || (setupWake && !setupWake.released)) return;
+    wakeAsking = true;
+    navigator.wakeLock.request('screen').then(function (w) {
+      wakeAsking = false;
+      if (gate.locked && gate.kind === 'busy' && !inCall) setupWake = w; else w.release();
+    }, function () { wakeAsking = false; /* optional */ });
+  }
+  function watchStuck(signature) {
+    if (signature === stuckSeen) return;
+    stuckSeen = signature; stuck = false;
+    clearTimeout(stuckTimer);
+    if (!signature) return;
+    var arm = function () {
+      stuckTimer = setTimeout(function () {
+        if (document.hidden) return arm();              // nothing is expected to move while the page is away
+        stuck = true; updateGate();
+      }, STUCK_MS);
+    };
+    arm();
+  }
+  function updateGate() {
+    if (!gateReady) return;
+    var recognition = recognitionPart(), synthesis = synthesisPart();
+    gate = window.TutorGate.decide(recognition, synthesis);
+    var locked = gate.locked && !inCall;
+    watchStuck(locked && gate.kind === 'busy' ? [recognition.state, synthesis.state, gate.loaded].join(' ') : '');
+    var kind = stuck && gate.kind === 'busy' ? 'error' : gate.kind;
+    var part = gate.by === 'synthesis' ? synthesis : recognition;
+    el.call.disabled = !!st.restarting || locked;
+    el.call.title = locked ? 'You can talk when the setup has finished' : '';
+    el.gate.hidden = !locked;
+    document.documentElement.classList.toggle('setting-up', locked);   // hides the two status lines under the box
+    wantAwake(locked && kind === 'busy');
+    if (st.state === 'idle') el.stateText.textContent = !locked ? LABELS.idle : kind === 'busy' ? 'Setting up…' : 'Not ready yet';
+    if (!locked) return;
+    var mb = function (bytes) { return Math.round(bytes / 1e6); };
+    var counting = kind === 'busy' && gate.total > 0 && gate.loaded < gate.total;
+    el.gate.classList.toggle('problem', kind === 'error');
+    el.gateTitle.textContent = kind === 'error' ? 'You cannot talk yet' : kind === 'consent' ? 'One download before you can talk'
+      : 'Setting up speech on this device';
+    el.gateStage.textContent = stuck && gate.kind === 'busy' ? 'The setup stopped moving.'
+      : kind === 'error' ? 'Speech ' + (gate.by === 'synthesis' ? 'synthesis' : 'recognition') + ': ' + (part.why || 'something went wrong') + '.'
+        : kind === 'consent' ? 'The tutor\u2019s voice, downloaded once.'
+          : gate.stage + (counting ? ' · ' + mb(gate.loaded) + ' of ' + mb(gate.total) + ' MB' : '…');
+    el.gateHint.hidden = kind !== 'busy';
+    el.gateBar.hidden = kind !== 'busy';
+    if (counting) { el.gateBar.max = gate.total; el.gateBar.value = gate.loaded; }
+    else if (el.gateBar.removeAttribute) el.gateBar.removeAttribute('value');       // busy, no amount to show
+    el.gateButton.hidden = kind === 'busy';
+    el.gateButton.textContent = stuck && gate.kind === 'busy' ? 'Reload' : kind === 'consent' ? 'Continue' : part.button || 'Try again';
+    el.gateButton.onclick = stuck && gate.kind === 'busy' ? reload : part.act || reload;
+  }
+  document.addEventListener('visibilitychange', updateGate);     // the system releases the wake lock with the page hidden
 
   // ---------------------------------------------------------------- the call's clock
   // A hidden page (other app, screen off) gets its timers about once a second, later once a minute. So the listening loop
@@ -297,23 +394,34 @@
   function applyPhrase() { st.acc.configure({ phrase: el.phrase.value.trim() || st.serverPhrase }); }
   el.phrase.onchange = function () { saveStr('phrase', el.phrase.value.trim()); applyPhrase(); };
   el.phrase.oninput = applyPhrase;
-  fetch('/api/voices', { credentials: 'same-origin' }).then(function (r) { return r.ok ? r.json() : null; }).then(function (d) {
-    if (!d || !d.voices) return;
-    if (d.end_phrase) { st.serverPhrase = d.end_phrase; el.phrase.placeholder = d.end_phrase; }
-    if (d.end_timeout_ms) st.acc.configure({ timeoutMs: d.end_timeout_ms });
-    applyPhrase();
-    var want = loadStr('voice', ''), has = false;
-    el.voice.innerHTML = '';
-    d.voices.forEach(function (v) {
-      var o = document.createElement('option');
-      o.value = v.id;
-      o.textContent = v.label + (v.id === d.default ? ' (default)' : '') +
-        (HAS_DEVICE_VOICE && v.id.indexOf('supertonic:') !== 0 ? ' · server only' : '');
-      el.voice.appendChild(o); if (v.id === want) has = true;
-    });
-    el.voice.value = has ? want : d.default;
-  }).catch(function () { /* voice list is optional */ })
-    .then(function () { voicesKnown = true; voiceChosen(); });
+  var VOICES_TIMEOUT_MS = 20000;
+  function loadVoices() {
+    voicesFailed = false;
+    updateGate();
+    var ctl = new AbortController(), timer = setTimeout(function () { ctl.abort(); }, VOICES_TIMEOUT_MS);
+    return fetch('/api/voices', { credentials: 'same-origin', signal: ctl.signal }).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    }).then(function (d) {
+      if (!d || !d.voices) throw new Error('no voices');
+      if (d.end_phrase) { st.serverPhrase = d.end_phrase; el.phrase.placeholder = d.end_phrase; }
+      if (d.end_timeout_ms) st.acc.configure({ timeoutMs: d.end_timeout_ms });
+      applyPhrase();
+      var want = loadStr('voice', ''), has = false;
+      el.voice.innerHTML = '';
+      d.voices.forEach(function (v) {
+        var o = document.createElement('option');
+        o.value = v.id;
+        o.textContent = v.label + (v.id === d.default ? ' (default)' : '') +
+          (HAS_DEVICE_VOICE && v.id.indexOf('supertonic:') !== 0 ? ' · server only' : '');
+        el.voice.appendChild(o); if (v.id === want) has = true;
+      });
+      el.voice.value = has ? want : d.default;
+      voicesKnown = true;
+    }).catch(function () { voicesFailed = true; })     // optional for the page, not for speaking on this device
+      .then(function () { clearTimeout(timer); voiceChosen(); });
+  }
+  loadVoices();
 
   // ---------------------------------------------------------------- voice ribbons (the hero picture)
   // Translucent ribbons whose height follows the loudness of the microphone while you talk and of the played voice
@@ -608,6 +716,7 @@
       label += ' (' + mdl + ')';
     }
     el.stateText.textContent = label;
+    if (s === 'idle') updateGate();
   }
   function msgEl(kind, text, who) {          // always text, never HTML
     var d = document.createElement('div');
@@ -1552,7 +1661,9 @@
     setState(st.state);
   }
 
-  el.call.onclick = function () { if (st.state === 'idle') startCall(); else hangUp(); };
+  el.call.onclick = function () {               // the one way into a conversation, and so into sending a turn
+    if (st.state !== 'idle') hangUp(); else if (!gate.locked) startCall();
+  };
   el.mute.onclick = toggleMute;
   el.news.onclick = askContextNews;
   el.send.onclick = doSend;
@@ -1612,7 +1723,7 @@
     (function poll() {
       var elapsed = Date.now() - t0;
       if (elapsed > RESTART_GIVE_UP_MS) {
-        st.restarting = false; el.restart.disabled = false; el.call.disabled = false;
+        st.restarting = false; el.restart.disabled = false; updateGate();
         notice('The server did not come back within 2 minutes. Check it on the computer (README: Operations).'); return;
       }
       fetch('/api/status', { credentials: 'same-origin', cache: 'no-store' }).then(function (s) {
@@ -1645,6 +1756,7 @@
     if (st.state !== 'idle') hangUp();
     blk.leaving = false;
   });
+  gateReady = true;
   setState('idle');
   syncChat();
 })();

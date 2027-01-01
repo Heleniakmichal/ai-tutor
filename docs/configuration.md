@@ -143,16 +143,15 @@ The page must be HTTPS (as with `tailscale serve`; `http://127.0.0.1` also works
 
 1. The sign-in page says that the download will happen. With the private link you tap **Continue** once.
 2. On the first visit the page downloads about 143 MB from your own server (127 MB speech model, the rest the runtime),
-   **also on mobile data**, and then tests the device's speed. The line under the call buttons shows the progress. You can
-   call straight away: the server recognises your speech until the device is ready.
-3. So that a call is not disturbed, the download slows down while one is running, and the speed test waits until you hang up.
-4. The line then says **Speech recognition: on this device**, or **on the server** with the reason.
+   **also on mobile data**, and then tests the device's speed. A box above the call button shows the progress.
+3. **No call can be started** until this has ended ([what you see, and what to do](using-the-app.md#before-you-can-talk)).
+4. The line under the call buttons then says **Speech recognition: on this device**, or **on the server** with the reason.
 5. A device is too weak, and stays on the server, when it needs more than `DEVICE_TEST_MAX_MS` (6 s, `web/stt-client.js`)
    for the test, cannot run the model, or the page died while the model was running. The browser remembers this;
    **Test this device again** repeats the test.
-6. The server also listens while the device is not ready yet, after a failed download (tried again on the next visit), in a
-   browser that cannot run the model, and for a single part in which the device hears nothing, errors or takes too long.
-   After two failures in a row the server takes over until you reload the page.
+6. The server also listens in a browser that cannot run or store the model, and in a call for a single part in which the
+   device hears nothing, errors or takes too long. After two failures in a row the server takes over until you reload the
+   page. A failed download is not a reason for the server: the page says so and offers **Try again**.
 7. On a phone the recognition is limited to two CPU threads, so that it does not take the processor from the page (and on
    busy cores two are faster than four). A computer keeps the runtime's own choice.
 
@@ -161,7 +160,7 @@ Accuracy can be lower than the server's. Measured word errors and times are in t
 ## Speech synthesis on the phone
 
 Part of the app ([ADR 0009](adr/0009-speech-synthesis-on-the-device.md)): the browser downloads Supertonic 3 once and
-speaks the replies itself. Your computer speaks until the device is ready, and for a device that cannot. It is on as soon
+speaks the replies itself. No call can be started until it is ready; your computer speaks for a device that cannot. It is on as soon
 as the server has the files; as the owner of the server you can turn it off with `AI_TUTOR_DEVICE_TTS=0`.
 
 ```bash
@@ -169,7 +168,7 @@ as the server has the files; as the owner of the server you can turn it off with
 # then restart the server; `python -m ai_tutor --check` shows whether it is on (without the files it is simply off)
 ```
 
-To hear a Supertonic voice by default, and to have your computer speak it while a device is not ready, also install the
+To hear a Supertonic voice by default, and to have your computer speak it for a device that cannot, also install the
 optional packages and set `AI_TUTOR_TTS` ([below](#supertonic-voice-worker-telemetry-and-load-test)). With a Kokoro or
 Piper default your computer speaks every reply until someone picks a Supertonic voice on the page. Read the model's
 licence first ([THIRD_PARTY_NOTICES](../THIRD_PARTY_NOTICES.md)): every device gets a copy.
@@ -178,7 +177,7 @@ licence first ([THIRD_PARTY_NOTICES](../THIRD_PARTY_NOTICES.md)): every device g
    signing in the page downloads about 414 MB from your own server, **also on mobile data**. A browser that has not seen
    that notice shows size, licence and a **Continue** button on the call page first. Files from the
    [speed test page](operations.md#speech-synthesis-speed-test-tts-test) are reused.
-2. The download slows to 250 kB/s while a call is running, and your computer speaks meanwhile.
+2. **No call can be started** until the model and the chosen voice are loaded. Nothing is downloaded during a call.
 3. Synthesis is set up after speech recognition. A device too weak for recognition uses the server for both.
 4. The device goes back to the server's voice, and the browser remembers it, when the model does not fit or load, the
    page closed twice while the model was working (no good call between), or synthesis took more than twice the length of

@@ -22,6 +22,8 @@ at the lowest possible cost.
 - A device passes the test when it processes the 8 s test clip in at most 6 s. The result is remembered in the browser.
 - The model download is a requirement of using the app, with no opt-out. The sign-in page says so. Only devices
   that are too weak use the server instead.
+- Amended by [ADR 0009](0009-speech-synthesis-on-the-device.md): no conversation can be started until the model is
+  downloaded and loaded. The server no longer listens meanwhile.
 
 ## Why
 

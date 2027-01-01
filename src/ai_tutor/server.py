@@ -849,6 +849,7 @@ STATIC_ROUTES = {
     "/app.js": "app.js",
     "/vad.js": "vad.js",
     "/turn.js": "turn.js",
+    "/gate.js": "gate.js",                    # when a call may start (pure)
     "/chat-store.js": "chat-store.js",
     "/saved.js": "saved.js",                   # asked for only when this server has a database
     "/call-clock.js": "call-clock.js",
@@ -950,12 +951,13 @@ window.addEventListener('hashchange',fromHash);fromHash();if(pw&&!location.hash)
 # of them before entering. The private link then waits for a tap instead of signing in at once.
 LOGIN_STT_NOTICE = (
     "<p>This app downloads about %d MB of speech recognition once and runs it on your device (better on Wi-Fi). "
-    "When it runs there, your audio stays on your device. Until it is ready, or if your device is too slow, the server listens.</p>")
+    "When it runs there, your audio stays on your device. You can talk when it is downloaded and loaded. "
+    "If your device cannot run it, the server listens.</p>")
 LOGIN_VOICE_NOTICE = (
     "<p>It also downloads about %d MB once for the tutor's voice, so that your device speaks the replies itself: "
     "Supertonic 3 by Supertone Inc., under the BigScience Open RAIL-M <a href=\"%s\" target=\"_blank\" "
-    "rel=\"noopener noreferrer\">licence</a>, whose use restrictions apply to you. Until it is ready, or if your device "
-    "cannot run it, the server speaks.</p>")
+    "rel=\"noopener noreferrer\">licence</a>, whose use restrictions apply to you. You can talk when both downloads "
+    "are done and loaded. If your device cannot run it, the server speaks.</p>")
 LOGIN_CONTINUE = '<button id="go" type="button" hidden>Continue</button>'
 
 

@@ -191,8 +191,8 @@ On by default ([configuration](configuration.md#speech-synthesis-on-the-phone),
 
 | `why` / `code` | The server spoke because |
 |---|---|
-| `downloading`, `loading`, `waiting` | not ready yet: the download, the model or the chosen voice, speech recognition first |
-| `consent` | the download was not announced on that browser, and *Continue* was not tapped |
+| `downloading`, `loading`, `waiting` | not ready in a running call: the model was restarting, or the voice was changed in it |
+| `consent` | a Supertonic voice was chosen in a call on a browser that has not agreed to the download yet |
 | `voice` | the chosen voice is only on the server |
 | `weak`, `memory`, `model_load`, `slow`, `page_died` | the device cannot: too weak for recognition, not enough memory, the model did not load, more than twice the audio length, the page closed twice |
 | `synth`, `worker_crash`, `timeout` | synthesis failed |
@@ -205,7 +205,8 @@ How many calls used which, on the public server:
 journalctl -u ai-tutor --since -7d | grep -o 'device voice ev=call path=[a-z]*\( why=[a-z_,?-]*\)\?' | sort | uniq -c
 ```
 
-A call can go uncounted: the line is lost when the browser kills the page.
+A call can go uncounted: the line is lost when the browser kills the page. A device that is still being set up makes no
+call, so it has no `ev=call` line; its failures show as `ev=error` (synthesis only: recognition logs none).
 
 ### Usage, cost and latency
 

@@ -92,9 +92,8 @@ in front of the file history of `api_agent.py` and offers the same methods:
 7. One log line per turn with numbers only (`turn model=... effort=... mode=... stt_ms=... first_audio_ms=... end=phrase segments=3 phrase_edits=0 since_speech_end_ms=... speech_end_to_first_audio_ms=...`); never transcripts, replies, audio or the token. `end=` is `phrase`, `timeout`, `button` or `limit`; count them to see how well your phrase is recognised. Segments log `segment idx=.. audio_s=.. stt_ms=.. chars=.. dropped=..`.
 
 By default (ADR 0001; `AI_TUTOR_DEVICE_STT=0` or missing files = server only) step "segment -> server" is only the
-fallback. The page sets the model up by itself (`web/stt-client.js`): download into Cache Storage (paced to 250 kB/s while
-a call runs; `sw.js` leaves `/stt/` alone so that the pacing reaches the network), then a speed test, which never runs
-during a call or in a hidden page. A Web Lock keeps the setup to one tab; a marker in `localStorage` turns a page that
+fallback. The page sets the model up by itself (`web/stt-client.js`): download into Cache Storage (`sw.js` leaves `/stt/`
+alone), then a speed test, which never runs during a call or in a hidden page. A Web Lock keeps the setup to one tab; a marker in `localStorage` turns a page that
 died with the model running into "stay on the server". The page has no switch to turn this off; the sign-in page announces
 the download, and the private link waits for a tap there.
 
@@ -112,6 +111,12 @@ level after speech was declared: less than the time spoken. One segment runs at 
 so the end phrase works the same. The page learns about the feature from `<meta name="tutor-stt">` and `GET /api/stt`,
 and loads the pinned files from
 `/stt/<tag>/...` (the model and the WASM binary are kept in Cache Storage).
+
+**The gate** (`web/gate.js`, ADR 0009). Recognition and synthesis each report a state; `gate.js` alone says what it
+means: wait, a tap is needed, an error with a button, or this part is done by the device or by the server. The Call
+button, the only way to a turn, works only when neither part is in the first three. An unknown state counts as an error.
+`app.js` shows one box with the stage and the bytes, keeps the screen awake meanwhile, and after 3 minutes without any
+change offers a reload. Nothing is downloaded during a call.
 
 **Speech synthesis on the device** (ADR 0009, `web/device-voice.js`, `device_voice.py`; `AI_TUTOR_DEVICE_TTS=0` or
 missing files = step 6 only). The page sets the model up by itself, after recognition: download into Cache Storage, then
@@ -149,7 +154,7 @@ Only the first ~800 characters of a reply are spoken; the rest stays text on the
 | `db.py` | Postgres: migrations and every SQL statement; `python -m ai_tutor.db` (migrate, status, notes, usage) |
 | `saved.py` | saved conversations and notes: memory cache, outbox, background writer, consent, what to do when the database is away |
 
-Frontend (`web/`): `index.html`, `app.js` (call lifecycle, recorder, playback), `chat-store.js` (the stored transcript), `saved.js` (saved conversations; only with a database), `vad.js` (VAD + NDJSON parser, unit-tested with node), `turn.js` (end-phrase matcher + segment accumulator, unit-tested with node: `tests/turn_logic_test.js`),
+Frontend (`web/`): `index.html`, `app.js` (call lifecycle, recorder, playback), `chat-store.js` (the stored transcript), `saved.js` (saved conversations; only with a database), `vad.js` (VAD + NDJSON parser, unit-tested with node), `turn.js` (end-phrase matcher + segment accumulator, unit-tested with node: `tests/turn_logic_test.js`), `gate.js` (when a call may start, tested by `tests/device_voice_test.js`),
 `style.css`, icons. No external dependencies; the server injects the tutor name and the "context project on/off" flag into `index.html`.
 
 ## Modes

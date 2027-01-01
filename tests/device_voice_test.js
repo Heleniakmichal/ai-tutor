@@ -1,5 +1,5 @@
-// Node test: speech synthesis on the device. The real app.js, vad.js, turn.js and device-voice.js run together (in one
-// scenario the real stt-client.js too); only the browser is replaced (DOM, microphone, audio output, the model workers,
+// Node test: speech synthesis on the device, and the gate (no call until speech is set up). The real app.js, gate.js,
+// vad.js, turn.js and device-voice.js run together (in some scenarios the real stt-client.js too); only the browser is replaced (DOM, microphone, audio output, the model workers,
 // cache, locks, server, clock). Synthesis itself is not run here.
 // Run by tests/test_device_voice.py or directly: node tests/device_voice_test.js [directory with the page's files] [name]
 const assert = require('assert');
@@ -55,6 +55,7 @@ class El {
   }
   removeChild(c) { this.children = this.children.filter((x) => x !== c); return c; }
   remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+  removeAttribute(k) { delete this[k]; }
   replaceChild() {}
   cloneNode() { return new El(this.tag); }
   get firstChild() { return this.children[0] || null; }
@@ -120,18 +121,27 @@ class Worker {
   postMessage(m) {
     const reply = (ms, data) => setTimeout(() => { if (!this.dead) this.onmessage({ data: Object.assign({ id: m.id }, data) }); }, ms);
     if (this.stt) {
-      if (m.type === 'rate') return;
+      if (m.type === 'download') {
+        device.sttDownloads++;
+        if (device.sttDownloadError) return reply(1000, { type: 'error', message: device.sttDownloadError });
+        reply(device.sttDownloadMs / 2, { type: 'progress', loaded: 70e6 });
+        setTimeout(() => { if (!this.dead) m.files.forEach((f) => device.cache.add(f.url)); }, device.sttDownloadMs - 10);
+        return reply(device.sttDownloadMs, { type: 'done' });
+      }
+      if (m.type === 'load' && device.sttLoad === 'hang') return;
       if (m.type !== 'run') return reply(100, { type: 'done' });
       const next = device.heard.shift() || { text: 'hello' };
       return reply(100, next.error ? { type: 'error', message: next.error } : { type: 'done', text: next.text, ms: 400 });
     }
     device.messages.push(m);
-    if (m.type === 'rate') return;
     if (m.type === 'load') {
+      if (device.loadHang) return;
       reply(device.loadMs, device.loadError ? { type: 'error', code: device.loadError } : { type: 'done', load_ms: device.loadMs, threads: m.threads });
     } else if (m.type === 'style') {
-      reply(device.styleMs, { type: 'done' });
+      reply(device.styleMs, device.styleError ? { type: 'error', code: 'download' } : { type: 'done' });
     } else if (m.type === 'download') {
+      if (device.downloadStall) return;
+      if (device.downloadError) return reply(device.downloadMs / 2, { type: 'error', code: device.downloadError });
       const total = m.files.reduce((a, f) => a + f.size, 0);
       reply(device.downloadMs / 2, { type: 'progress', loaded: total / 2 });
       setTimeout(() => { if (!this.dead) m.files.forEach((f) => device.cache.add(f.url)); }, device.downloadMs - 10);
@@ -176,10 +186,14 @@ async function fetch(url, opts = {}) {
   const json = (d) => ({ ok: true, status: 200, json: async () => d, text: async () => '', arrayBuffer: async () => file(0, 0) });
   const body = typeof opts.body === 'string' && opts.body ? JSON.parse(opts.body) : null;
   requests.push({ url, headers: opts.headers || {}, body });
+  const fail = device.fail[url];
+  if (fail === 'network') throw new TypeError('Failed to fetch');
+  if (fail === 'hang') return new Promise((res, rej) => { opts.signal.addEventListener('abort', () => rej(new Error('aborted'))); });
+  if (fail) return { ok: false, status: fail, json: async () => ({}), text: async () => '' };
   if (url === '/api/voices') return json({ voices: VOICES, default: 'supertonic:F1', end_timeout_ms: 10000 });
   if (url === '/api/conversation') return { ok: false, status: 404 };
   if (url === '/api/device-voice') return json(INFO);
-  if (url === '/api/stt') return json({ tag: 't', base: '/', model: 'm', files: [], total_bytes: 1 });
+  if (url === '/api/stt') return json({ tag: 't', base: '/', model: 'm', files: [STT_FILE], total_bytes: STT_FILE.size });
   if (url === '/api/device-voice-report') everyReport.push(body);
   if (url === '/api/segment-text') return json({ text: body.text, dropped: body.text ? '' : 'empty', stt_ms: body.stt_ms });
   if (url === '/api/context-news' || url === '/api/text-turn') {
@@ -198,13 +212,17 @@ let byId, window_, document_, listeners, stt_;
 const $ = (id) => byId[id] || (byId[id] = new El(id));
 const stored = {};
 const ALL = () => INFO.files.concat(INFO.voices.F1).map((f) => f.url);
-/* o: stored (localStorage), cached (false = nothing downloaded), tts (false = the server does not offer it),
- * stt ('fake': the test sets the phases; 'real': stt-client.js), locked (another tab holds the model) + the device */
+const STT_FILE = { url: '/stt/t/model.onnx', size: 143e6 };
+/* o: stored (localStorage), cached (false = no voice files), sttCached (false = no recognition files), tts (false = the
+ * server does not offer it), stt ('fake': the test sets the phases; 'real': stt-client.js), locked (another tab holds the
+ * model), brokenScripts ({url: 'error' | 'hang'}), isolated (false), quota (bytes free), storage ('broken') + the device */
 async function page(o = {}) {
   timers.clear(); sources = []; requests = []; streams = []; level = 0; recorders = 0; listeners = {}; stt_ = null;
   device = Object.assign({ loadMs: 500, synthMs: 2000, audioS: 1, styleMs: 200, downloadMs: 6000, loadError: '',
-                           run: () => 'ok', workers: [], messages: [], scripts: [], heard: [] }, o);
-  device.cache = new Set(o.cached === false ? [] : ALL());
+                           run: () => 'ok', workers: [], messages: [], scripts: [], heard: [], fail: {}, mics: 0, reloads: 0,
+                           sttDownloads: 0, sttDownloadMs: 4000, wake: [] }, o);
+  device.fail = Object.assign({}, o.fail);
+  device.cache = new Set((o.cached === false ? [] : ALL()).concat(o.sttCached === false ? [] : STT_FILE.url));
   for (const key of Object.keys(stored)) delete stored[key];
   Object.assign(stored, o.stored);
   byId = {};
@@ -212,10 +230,18 @@ async function page(o = {}) {
   head.appendChild = (script) => {
     device.scripts.push(script.src);
     setImmediate(() => {
+      const broken = (o.brokenScripts || {})[script.src];
+      if (broken === 'hang') return;
+      if (broken === 'error') return script.onerror();
       if (script.src === '/device-voice.js') window_.TutorDeviceVoice = require(web('device-voice.js'));
       else if (script.src === '/stt-client.js' && o.stt === 'real') window_.TutorStt = require(web('stt-client.js'));
       else if (script.src === '/stt-client.js') {
-        window_.TutorStt = { create: (options) => { stt_ = options; return { setInCall() {}, recognize: async () => ({ location: 'server' }) }; } };
+        window_.TutorStt = { create: (options) => {
+          let phase = 'starting';
+          stt_ = { onPhase: (next) => { phase = next; options.onPhase(next); } };
+          return { setInCall() {}, recognize: async () => ({ location: 'server' }),
+                   part: () => ({ state: phase, why: 'why', loaded: 0, total: 0, act: () => {} }) };
+        } };
       }
       script.onload();
     });
@@ -233,22 +259,34 @@ async function page(o = {}) {
     const track = { enabled: true, muted: false, readyState: 'live', stop() {} };
     return { getAudioTracks: () => [track], getTracks: () => [track] };
   })();
+  const wakeLock = { async request() {
+    const lock = { released: false, release() { lock.released = true; device.wake.push('off'); } };
+    device.wake.push('on');
+    return lock;
+  } };
+  const has = (url) => device.cache.has(url) || undefined;
   const caches = { has: async () => device.cache.size > 0,
-                   open: async () => ({ match: async (url) => (device.cache.has(url) || undefined) }) };
-  const held = new Set(o.locked ? ['ai-tutor-voice'] : []);
+                   open: async () => {
+                     if (device.storage === 'broken') throw new Error('SecurityError');
+                     if (device.storage === 'hang') return new Promise(() => {});
+                     return { match: async (url) => has(url) };
+                   } };
+  const held = device.held = new Set(o.locked ? ['ai-tutor-voice'] : []);
   const locks = { async request(name, options, work) {
     if (held.has(name)) return work(null);
     held.add(name);
     try { return await work({}); } finally { held.delete(name); }
   } };
   window_ = { AudioContext, MediaRecorder, Worker, WebAssembly, TransformStream, OfflineAudioContext, ReadableStream, caches,
-              crossOriginIsolated: true, addEventListener: on, confirm: () => true,
-              TutorVad: require(web('vad.js')), TutorTurn: require(web('turn.js')) };
+              crossOriginIsolated: o.isolated !== false, addEventListener: on, confirm: () => true,
+              TutorVad: require(web('vad.js')), TutorTurn: require(web('turn.js')), TutorGate: require(web('gate.js')) };
   Object.assign(global, { window: window_, document: document_, localStorage, fetch, AudioContext, MediaRecorder, Worker,
-                          OfflineAudioContext, caches, history: { state: null }, location: {},
+                          OfflineAudioContext, caches, history: { state: null }, location: { reload: () => { device.reloads++; } },
                           requestAnimationFrame: () => 0, cancelAnimationFrame() {} });
   Object.defineProperty(global, 'navigator', { configurable: true,
-    value: { userAgent: 'node', hardwareConcurrency: 8, locks, mediaDevices: { getUserMedia: async () => media } } });
+    value: { userAgent: 'node', hardwareConcurrency: 8, locks, wakeLock,
+             storage: { estimate: async () => ({ quota: device.quota === undefined ? 5e9 : device.quota, usage: 0 }) },
+             mediaDevices: { getUserMedia: async () => { device.mics++; return media; } } } });
   delete require.cache[require.resolve(web('app.js'))];
   require(web('app.js'));
   await advance(1200);
@@ -287,6 +325,27 @@ async function turn(texts = ['One sentence here.'], wait = 8000) {
   assert.strictEqual(state(), 'listening');
 }
 const SEEN = { 'alcall.dvSeen': 't' };
+const canTalk = () => !$('callBtn').disabled;
+const gate = () => ($('gateBox').hidden ? '' : $('gateStage').textContent);
+const gateButton = () => ($('gateBox').hidden || $('gateButton').hidden ? '' : $('gateButton').textContent);
+async function tap(ms = 1000) { $('gateButton').onclick(); await advance(ms); }
+/* the button does nothing while it is locked: no microphone, no call, no turn */
+async function cannotTalk() {
+  assert.strictEqual(canTalk(), false, 'the call button is off');
+  assert($('gateBox').hidden === false, 'the page says why');
+  assert(document_.documentElement.classList.contains('setting-up'));
+  const sentTurns = () => requests.filter((r) => /text-turn|segment|context-news/.test(r.url)).length;
+  const before = [device.mics, sentTurns()];
+  await call();
+  assert.deepStrictEqual([device.mics, sentTurns()], before);
+  assert.strictEqual(state(), 'idle');
+}
+function unlocked() {
+  assert.strictEqual(gate(), '');
+  assert.strictEqual(canTalk(), true);
+  assert(!document_.documentElement.classList.contains('setting-up'));
+  assert.strictEqual($('stateText').textContent, 'Ready');
+}
 const record = (fields) => JSON.stringify(Object.assign({ tag: 't' }, fields));
 
 const scenarios = {
@@ -345,48 +404,66 @@ const scenarios = {
     assert(!device.workers[0].dead, 'the model stays for the next call, like recognition');
   },
 
-  async 'first visit after the sign-in notice: downloads by itself, the server speaks meanwhile, then the device'() {
-    await page({ cached: false, stored: SEEN, downloadMs: 9000 });
-    assert.match(status(), /on the server \(downloading it once, \d+ of 413 MB; then this device speaks\)/);
-    assert.strictEqual(button(), '');
-    assert.strictEqual($('dvNote').hidden, false);
-    await call();
-    assert.match(status(), /slowly during the call/);
-    assert.deepStrictEqual(messages('rate').map((m) => m.bytesPerSecond), [0, 250000]);
-    await turn();
-    assert(!onDevice());
-    assert.deepStrictEqual(played(), [5]);                    // never silent: the server's audio
-    await advance(3000);
-    assert.strictEqual(status(), 'Voice: on this device');
+  async 'first visit after the sign-in notice: locked with one progress, then the call opens and the device speaks'() {
+    await page({ cached: false, sttCached: false, stored: SEEN, stt: 'real', downloadMs: 9000 });
+    assert.match(gate(), /^Downloading speech recognition · \d+ of 556 MB$/);
+    assert.strictEqual($('gateTitle').textContent, 'Setting up speech on this device');
+    assert.strictEqual($('gateHint').hidden, false);
+    assert.strictEqual($('stateText').textContent, 'Setting up…');
+    assert.strictEqual(gateButton(), '');
+    await cannotTalk();
+    assert.deepStrictEqual(device.wake, ['on'], 'the screen stays on');
+    await advance(4000);
+    assert.match(gate(), /^Testing this device · 143 of 556 MB$/);
+    await cannotTalk();
+    await advance(7000);
+    assert.match(gate(), /^Downloading the tutor’s voice · \d+ of 556 MB$/);
+    assert.strictEqual($('gateBar').max, 556.3e6);
+    assert($('gateBar').value > 143e6);
+    assert.strictEqual($('dvNote').hidden, false, 'size and licence stay visible');
+    await cannotTalk();
+    await advance(9000);
+    unlocked();
+    assert.deepStrictEqual(device.wake, ['on', 'off']);
     assert.deepStrictEqual(messages('download')[0].files.map((f) => f.url), ALL());
+    assert.strictEqual(messages('rate').length, 0);
+    await call();
     await turn();
-    assert(onDevice(), 'from a following reply the device speaks');
+    assert(onDevice(), 'the first reply is already on the device');
     await hangUp();
-    const c = reports('call')[0];
-    assert.deepStrictEqual([c.path, c.device_replies, c.server_replies, c.why], ['mixed', 1, 1, 'downloading']);
+    assert.deepStrictEqual([reports('call')[0].path, reports('call')[0].why], ['device', undefined]);
+    assert.strictEqual(sent('/api/speak').length, 0);
   },
 
-  async 'never announced on this device: size and licence first, nothing until Continue'() {
+  async 'a later visit: the models only load, and the call opens when both have'() {
+    await page({ stored: { 'alcall.sttTest': record({ ok: true }) }, stt: 'real', loadMs: 5000 });
+    assert.strictEqual(gate(), 'Loading the tutor’s voice…', 'no amount when nothing is downloaded');
+    await cannotTalk();
+    await advance(5000);
+    unlocked();
+    assert.strictEqual(messages('download').length, 0);
+    assert.strictEqual(device.sttDownloads, 0);
+  },
+  async 'never announced on this device: size and licence first, nothing until Continue, no call before'() {
     await page({ cached: false });
-    assert.strictEqual(button(), 'Continue');
-    assert.match(status(), /on the server for now.*one-time download/);
+    assert.strictEqual($('gateTitle').textContent, 'One download before you can talk');
+    assert.strictEqual(gateButton(), 'Continue');
     assert.strictEqual($('dvNote').hidden, false);
     assert.strictEqual(String($('dvSize').textContent), '413');
     assert.strictEqual($('dvLicence').href, BASE + 'model/LICENSE');
+    await cannotTalk();
     assert.strictEqual(device.messages.length, 0);
-    await call(); await turn(); await hangUp();
-    assert.strictEqual(device.messages.length, 0);
-    assert.deepStrictEqual([reports('call')[0].path, reports('call')[0].why], ['server', 'consent']);
-    await $('dvButton').onclick(); await advance(8000);
+    assert.notStrictEqual(device.wake.slice(-1)[0], 'on', 'the screen may sleep while a tap is awaited');
+    await tap(8000);
+    unlocked();
     assert.strictEqual(status(), 'Voice: on this device');
     assert.strictEqual(stored['alcall.dvSeen'], 't');
   },
-
   async 'synthesis waits for recognition, and gives way while recognition is set up again'() {
     await page({ stt: 'fake' });
-    assert.match(status(), /waiting until speech recognition is set up/);
+    assert.match(status(), /after speech recognition/);
     assert.strictEqual(device.workers.length, 0);
-    for (const phase of ['loading', 'testing', 'waiting']) stt_.onPhase(phase);
+    for (const phase of ['loading', 'testing', 'waiting', 'error']) { stt_.onPhase(phase); await cannotTalk(); }
     await advance(500);
     assert.strictEqual(device.workers.length, 0);
     stt_.onPhase('ready'); await advance(1000);
@@ -452,13 +529,215 @@ const scenarios = {
     assert.strictEqual(stored['alcall.dvOff'], undefined);
   },
 
-  async 'a load that fails for the network is not held against the device'() {
+  async 'a load that fails for the network: locked with a button, not held against the device, no server voice'() {
     await page({ loadError: 'runtime' });
-    assert.match(status(), /its program did not load/);
-    assert.strictEqual(button(), 'Try again');
+    assert.strictEqual(gate(), 'Speech synthesis: its program did not load.');
+    assert.strictEqual($('gateTitle').textContent, 'You cannot talk yet');
+    assert.strictEqual(gateButton(), 'Try again');
+    await cannotTalk();
     assert.strictEqual(stored['alcall.dvOff'], undefined);
+    device.loadError = '';
+    await tap();
+    unlocked();
+    assert.strictEqual(status(), 'Voice: on this device');
   },
 
+  async 'a download cut off: an error with a button, never the server; the retry finishes it'() {
+    await page({ cached: false, stored: SEEN, downloadError: 'download' });
+    assert.match(gate(), /Downloading the tutor’s voice/);
+    await advance(5000);
+    assert.strictEqual(gate(), 'Speech synthesis: the download failed.');
+    assert.strictEqual(gateButton(), 'Try again');
+    await cannotTalk();
+    assert.strictEqual(stored['alcall.dvOff'], undefined);
+    assert.deepStrictEqual(reports('error'), [{ ev: 'error', stage: 'download', code: 'download' }]);
+    await tap(8000);                                          // still cut: the same again
+    assert.strictEqual(gate(), 'Speech synthesis: the download failed.');
+    device.downloadError = '';
+    await tap(8000);
+    unlocked();
+  },
+
+  async 'a download that stops moving times out; one broken with the phone put away starts again when looked at'() {
+    await page({ cached: false, stored: SEEN, downloadStall: true });
+    await advance(80000);
+    assert.match(gate(), /Downloading/);
+    await advance(15000);
+    assert.strictEqual(gate(), 'Speech synthesis: the download failed.');
+
+    await page({ cached: false, stored: SEEN, downloadError: 'download' });
+    document_.hidden = true; listeners.visibilitychange.forEach((fn) => fn({}));
+    await advance(5000);
+    await cannotTalk();
+    device.downloadError = '';
+    document_.hidden = false; listeners.visibilitychange.forEach((fn) => fn({}));
+    await advance(8000);
+    unlocked();
+  },
+
+  async 'the recognition download is cut off, or its server cannot be reached: a button, never the server'() {
+    await page({ stt: 'real', sttCached: false, sttDownloadError: 'the connection was cut off' });
+    await advance(2000);
+    assert.strictEqual(gate(), 'Speech recognition: the download failed.');
+    assert.strictEqual(gateButton(), 'Try again');
+    await cannotTalk();
+    assert.strictEqual(device.workers.length, 0, 'the voice waits');
+    device.sttDownloadError = '';
+    await tap(13000);
+    unlocked();
+    assert.strictEqual(device.sttDownloads, 2);
+
+    for (const [fail, why, label] of [['network', 'the server could not be reached', 'Try again'],
+                                      [502, 'the server could not be reached', 'Try again'],
+                                      ['hang', 'the server could not be reached', 'Try again'],
+                                      [401, 'sign in again', 'Sign in again']]) {
+      await page({ stt: 'real', fail: { '/api/stt': fail }, stored: { 'alcall.sttTest': record({ ok: true }) } });
+      await advance(fail === 'hang' ? 22000 : 1000);
+      assert.strictEqual(gate(), `Speech recognition: ${why}.`, String(fail));
+      assert.strictEqual(gateButton(), label);
+      await cannotTalk();
+      delete device.fail['/api/stt'];
+      await tap(2000);
+      if (fail === 401) assert.strictEqual(device.reloads, 1); else unlocked();
+    }
+  },
+
+  async 'the voice files cannot be asked for, or the voice list does not arrive: a button, never the server'() {
+    for (const [fail, why, label] of [['network', 'the server could not be reached', 'Try again'],
+                                      [500, 'the server could not be reached', 'Try again'],
+                                      ['hang', 'the server could not be reached', 'Try again'],
+                                      [401, 'sign in again', 'Sign in again']]) {
+      await page({ fail: { '/api/device-voice': fail } });
+      await advance(fail === 'hang' ? 22000 : 100);
+      assert.strictEqual(gate(), `Speech synthesis: ${why}.`, String(fail));
+      assert.strictEqual(gateButton(), label);
+      await cannotTalk();
+      delete device.fail['/api/device-voice'];
+      await tap();
+      if (fail === 401) assert.strictEqual(device.reloads, 1); else unlocked();
+    }
+    for (const fail of ['network', 503, 'hang']) {
+      await page({ fail: { '/api/voices': fail } });
+      await advance(fail === 'hang' ? 22000 : 100);
+      assert.strictEqual(gate(), 'Speech synthesis: the list of voices did not arrive.', String(fail));
+      await cannotTalk();
+      delete device.fail['/api/voices'];
+      await tap(2000);
+      unlocked();
+    }
+  },
+
+  async 'a program that does not arrive: a button to reload, not a server call'() {
+    for (const [src, name] of [['/stt-client.js', 'recognition'], ['/device-voice.js', 'synthesis']]) {
+      for (const broken of ['error', 'hang']) {
+        await page({ stt: 'real', brokenScripts: { [src]: broken }, stored: { 'alcall.sttTest': record({ ok: true }) } });
+        await advance(broken === 'hang' ? 31000 : 100);
+        assert.strictEqual(gate(), `Speech ${name}: the app did not load completely.`, src + broken);
+        assert.strictEqual(gateButton(), 'Reload');
+        await cannotTalk();
+        await tap(100);
+        assert.strictEqual(device.reloads, 1);
+      }
+    }
+  },
+
+  async 'a device that cannot: the call opens at once and the server does that part'() {
+    const cases = [
+      [{ isolated: false }, /this browser cannot run it/],
+      [{ fail: { '/api/device-voice': 404 } }, /this server does not offer it/],
+      [{ cached: false, stored: SEEN, quota: 1e8 }, /not enough storage/],
+      [{ storage: 'broken' }, /this server does not offer it|it could not run/],
+      [{ stored: { 'alcall.dvOff': record({ why: 'slow' }) } }, /too slow for it/],
+      [{ loadError: 'memory' }, /not enough memory/],
+      [{ loadError: 'model_load' }, /could not be loaded/],
+    ];
+    for (const [options, why] of cases) {
+      await page(options);
+      await advance(1000);
+      unlocked();
+      assert.match(status(), why, JSON.stringify(options));
+      await call();
+      await turn();
+      assert(!onDevice());
+      assert.deepStrictEqual(played(), [5]);
+    }
+    await page({ stt: 'real', sttCached: false, sttDownloadError: 'Quota exceeded.' });
+    await advance(3000);
+    unlocked();
+    assert.match($('sttStatus').textContent, /on the server \(not enough storage\)/);
+    await page({ stt: 'real', fail: { '/api/stt': 404 } });
+    await advance(1000);
+    unlocked();
+    await page({ stt: 'real', stored: { 'alcall.sttTest': record({ ok: false, why: 'this device was too slow' }) } });
+    await advance(1000);
+    unlocked();
+    assert.match(status(), /too weak/);
+    assert.strictEqual(device.messages.length, 0, 'and the voice is not downloaded or loaded');
+  },
+
+  async 'a load that hangs times out: the server, and the call opens'() {
+    await page({ loadHang: true });
+    await advance(80000);
+    await cannotTalk();
+    await advance(15000);
+    unlocked();
+    assert.match(status(), /on the server \(it was too slow\)/);
+    assert.strictEqual(button(), 'Try this device again');
+    await page({ stt: 'real', sttLoad: 'hang', stored: { 'alcall.sttTest': record({ ok: true }) } });
+    await advance(80000);
+    await cannotTalk();
+    await advance(20000);
+    unlocked();
+    assert.match($('sttStatus').textContent, /on the server \(this device was too slow\)/);
+  },
+
+  async 'something that hangs with no limit of its own: after three minutes an error with a button'() {
+    await page({ storage: 'hang' });
+    await advance(170000);
+    assert.strictEqual(gateButton(), '');
+    await cannotTalk();
+    await advance(20000);
+    assert.strictEqual(gate(), 'The setup stopped moving.');
+    assert.strictEqual(gateButton(), 'Reload');
+    await tap(100);
+    assert.strictEqual(device.reloads, 1);
+  },
+
+  async 'no download during a call: a voice chosen in it is fetched after it'() {
+    await page({ cached: false, stored: Object.assign({ 'alcall.voice': 'piper:alba' }, SEEN) });
+    unlocked();
+    await call();
+    $('voice').value = 'supertonic:F1'; $('voice').onchange(); await advance(5000);
+    assert.strictEqual(messages('download').length, 0);
+    assert.strictEqual(gate(), '', 'nothing over a running call');
+    await turn();
+    assert(!onDevice());
+    $('callBtn').onclick(); await advance(100);
+    assert.match(gate(), /Downloading the tutor’s voice/);
+    await cannotTalk();
+    await advance(8000);
+    unlocked();
+  },
+
+  async 'a server voice chosen during the download opens the call, and the download stops for it'() {
+    await page({ cached: false, stored: SEEN, downloadMs: 20000 });
+    await cannotTalk();
+    $('voice').value = 'piper:alba'; $('voice').onchange(); await advance(100);
+    unlocked();
+    const downloader = device.workers[0];
+    await call();
+    assert(downloader.dead, 'not beside a call');
+    await advance(30000);
+    assert.strictEqual(messages('download').length, 1);
+    await hangUp();
+    unlocked();
+    $('voice').value = 'supertonic:F1'; $('voice').onchange(); await advance(100);
+    await cannotTalk();
+    await advance(22000);
+    unlocked();
+    assert.strictEqual(messages('download').length, 2);
+    assert.strictEqual(reports('error').length, 0);
+  },
   async 'a new model version forgets the old verdict'() {
     await page({ stored: { 'alcall.dvOff': JSON.stringify({ tag: 'older', why: 'slow' }) } });
     assert.strictEqual(status(), 'Voice: on this device');
@@ -602,6 +881,7 @@ const scenarios = {
 
   async 'a voice that only the server has: no download; a Supertonic voice is heard on the device'() {
     await page({ cached: false, stored: Object.assign({ 'alcall.voice': 'piper:alba' }, SEEN) });
+    unlocked();
     assert.match(status(), /the chosen voice is only there/);
     assert.strictEqual(device.messages.length, 0);
     assert.deepStrictEqual($('voice').children.map((o) => o.textContent),
@@ -614,20 +894,32 @@ const scenarios = {
     assert.strictEqual(messages('load')[0].voice, 'M1');
   },
 
-  async 'another Supertonic voice loads its style only; the server speaks until it has'() {
+  async 'another Supertonic voice loads its style only; the call waits for it'() {
     await page({ styleMs: 3000 });
-    await call();
     $('voice').value = 'supertonic:M1'; $('voice').onchange(); await advance(100);
-    assert.match(status(), /loading the chosen voice/);
-    await turn(undefined, 2000);
-    assert(!onDevice());
-    await advance(2000);
+    assert.strictEqual(gate(), 'Loading the chosen voice…');
+    await cannotTalk();
+    await advance(3000);
+    unlocked();
+    await call();
     await turn();
     assert(onDevice());
     assert.deepStrictEqual(messages('style').map((m) => m.url), [INFO.voices.M1.url]);
     assert.strictEqual(messages('load').length, 1);
-    await hangUp();
-    assert.strictEqual(reports('call')[0].why, 'loading');
+  },
+  async 'a voice style that does not arrive: a button, and another voice can be chosen'() {
+    await page({ styleError: true });
+    $('voice').value = 'supertonic:M1'; $('voice').onchange(); await advance(500);
+    assert.strictEqual(gate(), 'Speech synthesis: the chosen voice did not download.');
+    await cannotTalk();
+    $('voice').value = 'supertonic:F1'; $('voice').onchange(); await advance(100);
+    unlocked();
+    $('voice').value = 'supertonic:M1'; $('voice').onchange(); await advance(100);
+    await cannotTalk();
+    device.styleError = false;
+    await tap();
+    unlocked();
+    assert.strictEqual(status(), 'Voice: on this device');
   },
 
   async 'the steps can be changed between replies of one call'() {
@@ -693,20 +985,61 @@ const scenarios = {
     assert.strictEqual(reports('reply')[0].interrupted, 1);
   },
 
-  async 'another tab holds the model: the server voice, and its marker is left alone'() {
+  async 'another tab holds the model: a button, and its marker is left alone'() {
     await page({ locked: true, stored: { 'alcall.dvBusy': 'synth' } });
-    assert.match(status(), /another tab is using it/);
-    assert.strictEqual(button(), 'Try again');
+    assert.strictEqual(gate(), 'Speech synthesis: the app is open in another tab.');
+    assert.strictEqual(gateButton(), 'Try again');
+    await cannotTalk();
     assert.strictEqual(device.workers.length, 0);
     assert.strictEqual(stored['alcall.dvBusy'], 'synth');
     assert.strictEqual(reports().length, 0);
+    device.held.clear();                                      // the other tab is closed
+    await tap();
+    unlocked();
   },
-
   async 'a page opened in the background loads the model only when it is looked at'() {
     await page({ hidden: true });
     assert.strictEqual(device.workers.length, 0);
     document_.hidden = false; listeners.visibilitychange.forEach((fn) => fn({})); await advance(1000);
     assert.strictEqual(status(), 'Voice: on this device');
+  },
+
+  async 'the gate: every state of both parts is locked, device or server'() {
+    const g = require(web('gate.js'));
+    const R = { off: 'server', starting: 'busy', waiting: 'busy', downloading: 'busy', testing: 'busy', loading: 'busy',
+                ready: 'device', unsupported: 'server', storage: 'server', failed: 'server', broken: 'server', error: 'error' };
+    const S = { off: 'server', starting: 'busy', waiting: 'busy', later: 'busy', download: 'busy', load: 'busy', voice: 'busy',
+                consent: 'consent', ready: 'device', unsupported: 'server', unavailable: 'server', server_voice: 'server',
+                weak: 'server', failed: 'server', broken: 'server', storage: 'server', error: 'error' };
+    assert.deepStrictEqual(g.RECOGNITION, R);
+    assert.deepStrictEqual(g.SYNTHESIS, S);
+    const open = (v) => v === 'device' || v === 'server';
+    for (const [r, rv] of Object.entries(R)) {
+      for (const [s, sv] of Object.entries(S)) {
+        const d = g.decide({ state: r }, { state: s }), pair = r + ' + ' + s;
+        assert.strictEqual(d.locked, !(open(rv) && open(sv)), pair);
+        assert.deepStrictEqual([d.recognition, d.synthesis], [rv, sv], pair);
+        assert.strictEqual(d.kind, ['error', 'consent', 'busy'].find((k) => rv === k || sv === k) || null, pair);
+        if (d.kind === 'busy') assert(d.stage, pair + ': a wait says what it waits for');
+      }
+    }
+    for (const odd of ['', 'new_state', 'constructor', undefined]) {          // never open by accident
+      assert.strictEqual(g.decide({ state: odd }, { state: 'ready' }).kind, 'error', String(odd));
+      assert.strictEqual(g.decide({ state: 'ready' }, { state: odd }).kind, 'error', String(odd));
+    }
+    // every state that synthesis can be in is one the gate knows
+    const dv = require(web('device-voice.js'));
+    const base = { started: true, recognition: 'ready', voice: 'F1', files: true, seen: false, hidden: false, inCall: false };
+    for (const change of [{}, { loaded: true }, { files: false }, { files: false, seen: true }, { voice: null }, { voice: undefined },
+                          { hidden: true }, { started: false }, { unsupported: true }, { unavailable: true }, { verdict: 'x' },
+                          { broken: 'x' }, { error: 'x' }, { recognition: 'failed' }, { recognition: 'loading' }]) {
+      const now = dv.decide(Object.assign({}, base, change));
+      assert(now in S, now);
+    }
+    // bytes: only of what the device is going to do itself
+    const d = g.decide({ state: 'downloading', loaded: 50, total: 100 }, { state: 'waiting', loaded: 0, total: 400 });
+    assert.deepStrictEqual([d.loaded, d.total], [50, 500]);
+    assert.deepStrictEqual(g.decide({ state: 'downloading', loaded: 5, total: 100 }, { state: 'server_voice', total: 400 }).total, 100);
   },
 
   async 'the decisions'() {
@@ -717,6 +1050,7 @@ const scenarios = {
     assert.strictEqual(decide({ loaded: true }), 'ready');
     assert.strictEqual(decide({ files: false }), 'consent');
     assert.strictEqual(decide({ files: false, seen: true }), 'download');
+    assert.strictEqual(decide({ files: false, seen: true, inCall: true }), 'later');
     assert.strictEqual(decide({ voice: null }), 'server_voice');
     assert.strictEqual(decide({ voice: undefined }), 'starting');
     assert.strictEqual(decide({ hidden: true }), 'later');
@@ -724,9 +1058,9 @@ const scenarios = {
     for (const [k, v] of Object.entries({ unsupported: true, unavailable: true, verdict: 'slow', broken: 'synth', error: 'download' })) {
       assert.strictEqual(decide({ [k]: v, loaded: true }), { verdict: 'failed' }[k] || k);
     }
-    for (const phase of ['starting', 'loading', 'downloading', 'waiting', 'testing']) assert.strictEqual(decide({ recognition: phase }), 'waiting');
+    for (const phase of ['starting', 'loading', 'downloading', 'waiting', 'testing', 'error']) assert.strictEqual(decide({ recognition: phase }), 'waiting');
     for (const phase of ['failed', 'broken']) assert.strictEqual(decide({ recognition: phase, loaded: true }), 'weak');
-    for (const phase of ['ready', 'unsupported', 'error', 'off']) assert.strictEqual(dv.recognitionGate(phase), 'go');
+    for (const phase of ['ready', 'unsupported', 'storage', 'off']) assert.strictEqual(dv.recognitionGate(phase), 'go');
 
     assert.deepStrictEqual([dv.SLOW_RATIO, dv.SLOW_REPLIES, dv.MAX_CRASHES], [2, 2, 2]);
     assert.strictEqual(dv.slowStep(0, [9000], [4000]), 1);                      // 2.25 times

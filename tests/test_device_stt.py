@@ -199,6 +199,8 @@ class FeatureOnTests(ServerCase):
         page = data.decode()
         self.assertRegex(page, r"downloads about \d+ MB of speech recognition once and runs it on your device")
         self.assertIn("your audio stays on your device", page)
+        self.assertIn("You can talk when it is downloaded and loaded.", page)
+        self.assertNotIn("Until it is ready", page)                 # the server does not cover the download
         self.assertIn('<button id="go" type="button" hidden>Continue</button>', page)
 
     def test_no_way_to_turn_it_off_in_the_page(self):

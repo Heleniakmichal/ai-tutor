@@ -3,10 +3,11 @@
 import { synthesize, styleFromJson, writeWav } from './tts-test-pipeline.js';
 
 let ort = null, sessions = null, cfgs = null, indexer = null, style = null;
-let bytesPerSecond = 0;                                            // download limit (a call is running); 0 = none
 
 const fail = (code, message) => Object.assign(new Error(message || code), { code });
 const outOfMemory = (e) => /memory|alloc|OOM/i.test(String((e && e.message) || e));
+const network = (e) => /failed to fetch|dynamically imported module|importing a module|networkerror|network error|load failed/i
+  .test(String((e && e.message) || e));
 
 async function download(id, files, cacheName) {
   for (const name of await caches.keys()) {                        // files of an older version
@@ -27,10 +28,8 @@ async function download(id, files, cacheName) {
     if (!res.ok) throw fail('download', `HTTP ${res.status}`);
     let got = 0;
     const counted = res.body.pipeThrough(new TransformStream({
-      async transform(chunk, out) {
+      transform(chunk, out) {
         got += chunk.byteLength; loaded += chunk.byteLength; report(false); out.enqueue(chunk);
-        // waiting here slows the network read too (backpressure)
-        if (bytesPerSecond) await new Promise((done) => setTimeout(done, (1000 * chunk.byteLength) / bytesPerSecond));
       },
     }));
     await cache.put(file.url, new Response(counted, { headers: { 'Content-Length': String(file.size) } }));
@@ -84,9 +83,7 @@ async function load(id, { base, runtime, backend, cacheName, threads, voice, sty
 
 self.onmessage = async ({ data: m }) => {
   try {
-    if (m.type === 'rate') {
-      bytesPerSecond = m.bytesPerSecond;
-    } else if (m.type === 'style') {
+    if (m.type === 'style') {
       await useStyle(m.url, m.cacheName);
       self.postMessage({ id: m.id, type: 'done' });
     } else if (m.type === 'download') {
@@ -104,8 +101,10 @@ self.onmessage = async ({ data: m }) => {
   } catch (e) {
     const stage = { download: 'download', load: 'model_load', run: 'synth', style: 'download' }[m.type];
     const code = e.code && typeof e.code === 'string' ? e.code
-      : /quota/i.test(`${e.name} ${e.message}`) ? 'storage'
-        : outOfMemory(e) ? 'memory' : ort || m.type !== 'load' ? stage : 'runtime';
+      : /quota/i.test(`${e.name} ${e.message}`) ? 'storage' : outOfMemory(e) ? 'memory'
+        : m.type !== 'load' ? stage
+          // 'runtime' is tried again; a load that fails for another reason says this device cannot
+          : network(e) || (!ort && e.name !== 'SyntaxError') ? 'runtime' : stage;
     self.postMessage({ id: m.id, type: 'error', code, message: String((e && e.message) || e).slice(0, 300) });
   }
 };

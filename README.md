@@ -67,7 +67,7 @@ the Claude API or an [OpenCode](https://opencode.ai) agent (read-only by permiss
 | Conversations in Postgres, only after consent; a reply never waits for a write | the call keeps working when the database is away | [ADR 0006](docs/adr/0006-conversations-and-notes-in-postgres.md) (**Proposed**) |
 | Public access through a Cloudflare Tunnel | no inbound port; the price is that Cloudflare can read the traffic | [ADR 0007](docs/adr/0007-public-access-through-cloudflare-tunnel.md) (Accepted) |
 | One usage record per API request, no content | cost and latency are measured, not guessed | [ADR 0008](docs/adr/0008-api-usage-records.md) (**Proposed**) |
-| Speak the reply on the user's device; the server voice until it is ready and where it cannot | no server synthesis for capable phones; on the measured phone a reply starts later | [ADR 0009](docs/adr/0009-speech-synthesis-on-the-device.md) (**Proposed**) |
+| Speak the reply on the user's device; no call before it is ready, the server voice only where it cannot | no server synthesis for capable phones; a first visit waits for the download, and on the measured phone a reply starts later | [ADR 0009](docs/adr/0009-speech-synthesis-on-the-device.md) (**Proposed**) |
 
 Other things worth a look: turn-taking built for learners (a pause never ends your turn; [how](docs/using-the-app.md#how-to-end-your-turn-the-end-phrase)),
 a [security model](docs/security.md) written per setup, hash-pinned dependencies and checksum-verified models.
@@ -160,7 +160,7 @@ The link holds your access token: treat it like a password. Sending is limited t
 
 For the public deployment:
 
-* **Audio:** with on-device recognition your voice stays on the phone. When the phone is too weak, not ready yet or cannot
+* **Audio:** with on-device recognition your voice stays on the phone. When the phone is too weak or cannot
   do a part, that audio goes to the server, is held in a temporary file while recognised, and is not kept.
 * **Anthropic** receives the text of your turns, the recent history, the tutor's instructions and any notes. It deletes API
   inputs and outputs within 30 days, with exceptions (usage policy violations: up to 2 years; legal requirements). The news

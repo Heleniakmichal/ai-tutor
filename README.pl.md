@@ -163,7 +163,7 @@ dziennie.
 
 Dla wdrożenia publicznego:
 
-* **Dźwięk:** przy rozpoznawaniu na urządzeniu Twój głos zostaje w telefonie. Gdy telefon jest za słaby, jeszcze niegotowy
+* **Dźwięk:** przy rozpoznawaniu na urządzeniu Twój głos zostaje w telefonie. Gdy telefon jest za słaby
   albo nie radzi sobie z fragmentem, ten dźwięk trafia na serwer, na czas rozpoznawania leży w pliku tymczasowym i nie jest
   przechowywany.
 * **Anthropic** dostaje tekst Twoich wypowiedzi, ostatnią historię, instrukcje lektora i ewentualne notatki. Usuwa dane

@@ -101,7 +101,7 @@ def load(models_dir: Path | None = None, manifest: Path | None = None) -> Assets
 # why the server voice speaks; the page sends one code, or for a call a comma-separated list
 WHY = ("consent", "waiting", "weak", "downloading", "loading", "download", "storage", "signin", "unsupported",
        "unavailable", "voice", "other_tab", "memory", "model_load", "runtime", "synth", "worker_crash", "timeout",
-       "page_died", "slow")
+       "page_died", "slow", "unreachable")
 _WORDS = {
     "ev": ("call", "reply", "load", "download", "error", "off"),
     "path": ("device", "server", "mixed", "none"),

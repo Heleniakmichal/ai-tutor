@@ -306,6 +306,7 @@ class DeviceVoiceServerTests(ServerCase):
         self.assertRegex(page, r"downloads about \d+ MB once for the tutor's voice")
         self.assertIn(f'<a href="{LICENCE_URL.replace("&", "&amp;")}" target="_blank"', page)
         self.assertIn("use restrictions apply to you", page)
+        self.assertIn("You can talk when both downloads are done and loaded.", page)
         self.assertIn('<button id="go" type="button" hidden>Continue</button>', page)
         self.assertIn(f'data-voice="{self.app.tts_assets.tag}"', page)
         self.assertIn("localStorage.setItem('alcall.dvSeen',v)", page)

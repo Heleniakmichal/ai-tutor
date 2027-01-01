@@ -143,7 +143,7 @@ const stream = (() => {
 })();
 const window = { AudioContext, MediaRecorder, Worker, WebAssembly, OfflineAudioContext, ReadableStream,
                  caches: { open: async () => ({ match: async () => true }) }, addEventListener() {}, confirm: () => true,
-                 TutorVad: require(web('vad.js')), TutorTurn: require(web('turn.js')) };
+                 TutorVad: require(web('vad.js')), TutorTurn: require(web('turn.js')), TutorGate: require(web('gate.js')) };
 Object.assign(global, { window, document, localStorage, fetch, AudioContext, MediaRecorder, Worker, OfflineAudioContext,
                         caches: window.caches, history: { state: null }, location: {},
                         requestAnimationFrame: () => 0, cancelAnimationFrame() {} });     // the picture is never drawn
