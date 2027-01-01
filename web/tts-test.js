@@ -208,6 +208,8 @@
     var names = await caches.keys();
     await Promise.all(names.filter(function (n) { return n.startsWith('ai-tutor-ttstest-'); })
       .map(function (n) { return caches.delete(n); }));
+    // the call page uses these files too: it asks again before it downloads them, instead of fetching them unasked
+    try { localStorage.removeItem('alcall.dvSeen'); } catch (e) { /* private mode */ }
     report({ ev: 'deleted' });
     say('The downloaded files are deleted from this device.');
     await refresh();

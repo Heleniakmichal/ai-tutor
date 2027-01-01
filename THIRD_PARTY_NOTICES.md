@@ -61,8 +61,11 @@ the model), and people who hear the speech must be told it is machine-generated.
 sense (paragraph 4). The files are served unmodified, the licence file is served with them, and the page says before the
 download that the use restrictions (paragraph 5 and Attachment A) apply to whoever receives a copy. The page also uses the
 WebGPU build of ONNX Runtime Web 1.31.1 (file set `tts-test`, MIT).
-The experimental option *Voice on this device* of the call page sends the same files on the same terms, with the same
-notice before the download.
+
+**Calls do the same by default** (speech synthesis on the device): every signed-in browser that can run it gets the model,
+unmodified, with the CPU build of ONNX Runtime Web (MIT). Before the download it shows the name, the licence and that the
+use restrictions apply to whoever receives a copy: on the sign-in page, or on the call page for a browser signed in before.
+The owner of a server can turn this off with `AI_TUTOR_DEVICE_TTS=0`.
 
 ## Code ported into this repository
 

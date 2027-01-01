@@ -296,8 +296,8 @@ On unless `AI_TUTOR_DEVICE_STT=0` (or the files are not downloaded), see [ADR 00
 
 ## Speech synthesis speed test (`/tts-test`)
 
-A page for one measurement: can the phone synthesise Supertonic 3 itself? (A call uses its files only with the
-experimental option below.)
+A page for one measurement: can the phone synthesise Supertonic 3 itself? (Calls use a subset of its files, under the
+same URLs: see below.)
 
 * The page, its scripts, the files and `POST /api/tts-test-result` need the sign-in; the POST also the same origin. The
   URL can only name a file of the model manifest; the code among them is hashed by the server before it is served.
@@ -305,16 +305,23 @@ experimental option below.)
   system, browser and its major version, cores, memory class). It is limited to 1 KB and 120 a minute.
 * Only its worker and library scripts allow `'wasm-unsafe-eval'`; every `/tts-test` response is cross-origin isolated.
 
-## Voice on this device (experimental, off by default per browser)
+## Speech synthesis on the device (on by default)
 
-A call may leave the synthesis of a reply to the phone, with the files, worker and Content-Security-Policy of the speed test.
+The page speaks the replies itself ([ADR 0009](adr/0009-speech-synthesis-on-the-device.md)), with the worker and
+Content-Security-Policy of the speed test and its files without the WebGPU ones. `AI_TUTOR_DEVICE_TTS=0` turns it off:
+then the two endpoints below do not exist and the header is ignored.
 
+* The files and `GET /api/device-voice` need the sign-in; a URL can only name a file of the model manifest, and the code
+  among them is hashed by the server before it is served.
 * `X-Device-Voice: 1` on a turn only leaves out the audio; it changes nothing about the agent, model or limits.
 * `POST /api/speak` synthesises text given by the page (for a phone that fails part of the way). It needs the sign-in and
   the same origin; the text is at most 800 characters, the body 4 KB, 60 requests a minute. The text is not logged.
 * `POST /api/device-voice-report` becomes one log line of listed words and clamped numbers; 2 KB, 60 a minute.
-* The model is sent to the browser (see [THIRD_PARTY_NOTICES](../THIRD_PARTY_NOTICES.md)); the licence and its use
-  restrictions are shown on the call page next to the download button.
+* Every response is cross-origin isolated (needed for multi-threaded WASM), as with recognition.
+* The model is sent to every browser that uses this (see [THIRD_PARTY_NOTICES](../THIRD_PARTY_NOTICES.md)). Size, licence
+  and the use restrictions are shown before the download: on the sign-in page (with a link to the publisher's copy of the
+  licence) or, for a browser signed in before, on the call page.
+* The browser remembers in `localStorage` that the notice was shown, and a verdict about the device. Neither leaves it.
 
 ## Voice worker (a second machine, off by default)
 

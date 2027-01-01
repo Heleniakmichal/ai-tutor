@@ -1,8 +1,9 @@
-// Speed test worker (tts-test.js): downloads the files into Cache Storage, loads Supertonic 3 on one backend and
-// synthesises. The page starts a new worker for each backend and ends it afterwards, which frees the memory.
+// Supertonic 3 worker, for the speed test (tts-test.js) and for the call (device-voice.js): downloads the files into
+// Cache Storage, loads the model on one backend and synthesises. Ending the worker frees the memory.
 import { synthesize, styleFromJson, writeWav } from './tts-test-pipeline.js';
 
 let ort = null, sessions = null, cfgs = null, indexer = null, style = null;
+let bytesPerSecond = 0;                                            // download limit (a call is running); 0 = none
 
 const fail = (code, message) => Object.assign(new Error(message || code), { code });
 const outOfMemory = (e) => /memory|alloc|OOM/i.test(String((e && e.message) || e));
@@ -26,7 +27,11 @@ async function download(id, files, cacheName) {
     if (!res.ok) throw fail('download', `HTTP ${res.status}`);
     let got = 0;
     const counted = res.body.pipeThrough(new TransformStream({
-      transform(chunk, out) { got += chunk.byteLength; loaded += chunk.byteLength; report(false); out.enqueue(chunk); },
+      async transform(chunk, out) {
+        got += chunk.byteLength; loaded += chunk.byteLength; report(false); out.enqueue(chunk);
+        // waiting here slows the network read too (backpressure)
+        if (bytesPerSecond) await new Promise((done) => setTimeout(done, (1000 * chunk.byteLength) / bytesPerSecond));
+      },
     }));
     await cache.put(file.url, new Response(counted, { headers: { 'Content-Length': String(file.size) } }));
     if (got !== file.size) { await cache.delete(file.url); throw fail('download', 'the connection was cut off'); }
@@ -34,7 +39,20 @@ async function download(id, files, cacheName) {
   }
 }
 
-async function load(id, { base, runtime, backend, cacheName, threads, voice }) {
+// a voice style is small: fetched into the cache when it is not there yet (the call, when another voice is chosen)
+async function useStyle(url, cacheName) {
+  const cache = await caches.open(cacheName);
+  let res = await cache.match(url);
+  if (!res) {
+    const got = await fetch(url, { credentials: 'same-origin', cache: 'no-store', redirect: 'manual' });
+    if (!got.ok) throw fail('download', `HTTP ${got.status}`);
+    await cache.put(url, got.clone());
+    res = got;
+  }
+  style = styleFromJson(ort, await res.json());
+}
+
+async function load(id, { base, runtime, backend, cacheName, threads, voice, styleUrl }) {
   if (backend === 'webgpu') {
     if (!self.navigator.gpu) throw fail('no_webgpu', 'this browser offers no WebGPU');
     if (!await navigator.gpu.requestAdapter()) throw fail('no_adapter', 'WebGPU has no adapter here');
@@ -59,13 +77,19 @@ async function load(id, { base, runtime, backend, cacheName, threads, voice }) {
   }
   cfgs = await (await cached('model/onnx/tts.json')).json();
   indexer = await (await cached('model/onnx/unicode_indexer.json')).json();
-  style = styleFromJson(ort, await (await cached(`model/voice_styles/${voice}.json`)).json());
+  if (styleUrl) await useStyle(styleUrl, cacheName);
+  else style = styleFromJson(ort, await (await cached(`model/voice_styles/${voice}.json`)).json());
   return { load_ms: Math.round(performance.now() - t0), threads: ort.env.wasm.numThreads };
 }
 
 self.onmessage = async ({ data: m }) => {
   try {
-    if (m.type === 'download') {
+    if (m.type === 'rate') {
+      bytesPerSecond = m.bytesPerSecond;
+    } else if (m.type === 'style') {
+      await useStyle(m.url, m.cacheName);
+      self.postMessage({ id: m.id, type: 'done' });
+    } else if (m.type === 'download') {
       await download(m.id, m.files, m.cacheName);
       self.postMessage({ id: m.id, type: 'done' });
     } else if (m.type === 'load') {
@@ -78,7 +102,7 @@ self.onmessage = async ({ data: m }) => {
       self.postMessage({ id: m.id, type: 'done', synth_ms, audio_s: out.seconds, wav }, [wav]);
     }
   } catch (e) {
-    const stage = { download: 'download', load: 'model_load', run: 'synth' }[m.type];
+    const stage = { download: 'download', load: 'model_load', run: 'synth', style: 'download' }[m.type];
     const code = e.code && typeof e.code === 'string' ? e.code
       : /quota/i.test(`${e.name} ${e.message}`) ? 'storage'
         : outOfMemory(e) ? 'memory' : ort || m.type !== 'load' ? stage : 'runtime';

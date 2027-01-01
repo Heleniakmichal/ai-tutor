@@ -1,6 +1,7 @@
 """A spike (AT-011): can the phone synthesise Supertonic 3 itself fast enough? The page /tts-test times it.
 
-Nothing here is used by a call. The server synthesises nothing: it hands the signed-in browser the pinned files that
+A call that speaks on the device (device_voice.py) reads the same files under the same URLs, so that a device downloads
+them once; `wanted()` and `tag_of()` are shared for that. The server synthesises nothing: it hands the signed-in browser the pinned files that
 `scripts/download_models.py` put under <models> (the Supertonic 3 model, the CPU build of ONNX Runtime Web that speech
 recognition uses, and the set "tts-test": the WebGPU build of the same version) and writes the measured numbers to the
 log. As in device_stt, the manifest is the allowlist: a request never names a file path.
@@ -85,34 +86,55 @@ class Assets:
         }
 
 
+def wanted() -> dict[str, str]:
+    """URL name -> name in the manifest, of every file of the speed test page."""
+    return {**{"lib/" + f: "stt-browser/lib/" + f for f in CPU_RUNTIME},
+            **{"lib/" + f: f"{RUNTIME_SET}/lib/{f}" for f in GPU_RUNTIME},
+            **{"model/" + f: "supertonic3/" + f for f in MODEL_FILES}}
+
+
+def tag_of(entries: dict) -> str:
+    """The <tag> of the URLs and of the browser's cache. From the manifest alone: the same whether or not a server has the
+    WebGPU files. A change here makes every device download the model again."""
+    digest = hashlib.sha256()
+    for dest in wanted().values():
+        digest.update(f"{dest}={entries[dest]['sha256']};".encode())
+    return digest.hexdigest()[:12]
+
+
+def read_manifest(manifest: Path | None = None) -> dict:
+    """dest -> entry of scripts/models.manifest.json."""
+    try:
+        return {f["dest"]: f for f in json.loads((manifest or MANIFEST).read_text(encoding="utf-8"))["files"]}
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise Unavailable(f"cannot read the model manifest ({type(e).__name__})") from None
+
+
+def check_file(models_dir: Path, entry: dict, hashed: bool) -> Path:
+    dest = entry["dest"]
+    path = models_dir / dest
+    try:
+        if path.stat().st_size != entry["size"]:
+            raise Unavailable(f"{dest} has the wrong size (run {DOWNLOAD_COMMAND})")
+        if hashed and hashlib.sha256(path.read_bytes()).hexdigest() != entry["sha256"]:
+            raise Unavailable(f"{dest} is not the pinned file (run {DOWNLOAD_COMMAND})")
+    except OSError:
+        raise Unavailable(f"{dest} is missing (run {DOWNLOAD_COMMAND})") from None
+    return path
+
+
 def load(models_dir: Path | None = None, manifest: Path | None = None) -> Assets:
     """Check the downloaded files against the manifest: the code that runs in the browser (lib/) is hashed, the model
     files were hashed by the downloader and only their size is checked here."""
     models_dir = models_dir or config.MODELS_DIR
-    try:
-        entries = {f["dest"]: f for f in json.loads((manifest or MANIFEST).read_text(encoding="utf-8"))["files"]}
-    except (OSError, ValueError, KeyError, TypeError) as e:
-        raise Unavailable(f"cannot read the model manifest ({type(e).__name__})") from None
-    wanted = {**{"lib/" + f: "stt-browser/lib/" + f for f in CPU_RUNTIME},
-              **{"lib/" + f: f"{RUNTIME_SET}/lib/{f}" for f in GPU_RUNTIME},
-              **{"model/" + f: "supertonic3/" + f for f in MODEL_FILES}}
+    entries = read_manifest(manifest)
     files: dict[str, tuple[Path, int]] = {}
-    digest = hashlib.sha256()
-    for rel, dest in wanted.items():
+    for rel, dest in wanted().items():
         entry = entries.get(dest)
         if not entry:
             raise Unavailable(f"the model manifest does not list {dest}")
-        path = models_dir / dest
-        try:
-            if path.stat().st_size != entry["size"]:
-                raise Unavailable(f"{dest} has the wrong size (run {DOWNLOAD_COMMAND})")
-            if rel.startswith("lib/") and hashlib.sha256(path.read_bytes()).hexdigest() != entry["sha256"]:
-                raise Unavailable(f"{dest} is not the pinned file (run {DOWNLOAD_COMMAND})")
-        except OSError:
-            raise Unavailable(f"{dest} is missing (run {DOWNLOAD_COMMAND})") from None
-        files[rel] = (path, entry["size"])
-        digest.update(f"{dest}={entry['sha256']};".encode())
-    return Assets(files, digest.hexdigest()[:12])
+        files[rel] = (check_file(models_dir, entry, rel.startswith("lib/")), entry["size"])
+    return Assets(files, tag_of(entries))
 
 
 def report_line(body: bytes) -> str:

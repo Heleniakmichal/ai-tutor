@@ -368,6 +368,9 @@ TELEMETRY_FILE = env_path("AI_TUTOR_TELEMETRY_FILE", default=STATE_DIR / "teleme
 # Needs the files of `scripts/download_models.py --with stt-browser` (scripts/setup.sh fetches them); without them, or
 # with AI_TUTOR_DEVICE_STT=0, the server recognises everything.
 DEVICE_STT = (env("AI_TUTOR_DEVICE_STT", default="") or "").lower() not in ("0", "false", "no", "off")
+# Speech synthesis in the browser (docs/adr/0009). On by default, once the files are downloaded (scripts/download_models.py
+# --with supertonic-3 --with stt-browser); without them, or with AI_TUTOR_DEVICE_TTS=0, the server speaks everything.
+DEVICE_TTS = (env("AI_TUTOR_DEVICE_TTS", default="") or "").lower() not in ("0", "false", "no", "off")
 
 # ---- end-of-utterance phrase ---------------------------------------------------------------------
 # The learner ends a turn by saying this phrase (a pause only closes a speech segment); after END_TIMEOUT_MS of silence

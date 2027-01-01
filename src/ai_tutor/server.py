@@ -39,11 +39,12 @@ SECURITY MODEL (this controls an agent that can read files on this machine):
   * body size cap, utterance length cap, one turn at a time, turn + auth-failure rate limits;
   * POST /api/call-visibility takes a few numbers and two state words from a list, for one log line about a call while
     the page was hidden (same auth, same-origin, small body, rate limited; nothing else from it reaches the log);
-  * the speed test page /tts-test (tts_test.py) is not part of a call: same sign-in, its files are named by the model
-    manifest only, and POST /api/tts-test-result logs listed words and clamped numbers only;
-  * voice on this device (device_voice.py, experimental): header X-Device-Voice: 1 only leaves the synthesis of a turn to
-    the page; POST /api/speak synthesises at most 800 characters of given text (same auth, same-origin, rate limited) for
-    a phone that cannot after all; POST /api/device-voice-report logs listed words and clamped numbers only;
+  * the speed test page /tts-test (tts_test.py): same sign-in, its files are named by the model manifest only, and
+    POST /api/tts-test-result logs listed words and clamped numbers only;
+  * speech synthesis on the device (device_voice.py): the files are a subset of the speed test's; header
+    X-Device-Voice: 1 only leaves the synthesis of a turn to the page; POST /api/speak synthesises at most 800 characters
+    of given text (same auth, same-origin, rate limited) for a device that cannot after all;
+    POST /api/device-voice-report logs listed words and clamped numbers only;
   * the model (header X-Model) is picked from an allowlist (agent.MODELS); anything else is a 400; so is the reasoning
     effort (header X-Effort: default|low|medium|high, appended to the model id as an OpenCode variant `#low` ...);
   * PUBLIC MODE (AI_TUTOR_PUBLIC_MODE=cloudflare, docs/adr/0007; api backend only): the loopback peer is cloudflared, so
@@ -463,9 +464,11 @@ class App:
 
     def __init__(self, token: str, state_dir: Path, stt=stt_file, tts=tts_wav, agent=None, token_path: Path | None = None,
                  password_path: Path | None = None, epoch_path: Path | None = None,
-                 stt_assets: device_stt.Assets | None = None, session_alive=None, api=None):
+                 stt_assets: device_stt.Assets | None = None, session_alive=None, api=None,
+                 tts_assets: device_voice.Assets | None = None):
         self.token = token
         self.stt_assets = stt_assets          # not None = the page may recognise speech on the device (docs/adr/0001)
+        self.tts_assets = tts_assets          # not None = the page may speak the replies on the device (docs/adr/0009)
         self._tts_test: tts_test.Assets | None = None      # checked when the speed test page first asks
         self._tts_test_lock = threading.Lock()
         self._tts_test_reports: deque = deque()
@@ -850,7 +853,7 @@ STATIC_ROUTES = {
     "/saved.js": "saved.js",                   # asked for only when this server has a database
     "/call-clock.js": "call-clock.js",
     "/mic-warning.mp3": "mic-warning.mp3",     # spoken by the page when the system silences the microphone
-    "/device-voice.js": "device-voice.js",     # asked for only when "Voice on this device" is switched on
+    "/device-voice.js": "device-voice.js",     # asked for only when the server offers synthesis on the device
     "/sw.js": "sw.js",
     "/style.css": "style.css",
     "/icon-192.png": "icon-192.png",
@@ -893,7 +896,7 @@ background:#141922;color:inherit;margin-top:.6rem}button{background:#2563c9;bord
 p{color:#9aa4b2}#m{min-height:2.8em}#m.err{color:#ff8a8f}.row{display:flex;gap:.5rem}.row input{flex:1;min-width:0}
 .row button{width:auto;background:#2b3442;padding:.7rem .9rem}details{margin-top:1.4rem;color:#9aa4b2}
 summary{cursor:pointer;padding:.4rem 0}[hidden]{display:none!important}</style></head>
-<body data-pw="%(pw)s"><main><h1>AI tutor</h1>%(stt)s<p id="m"></p>
+<body data-pw="%(pw)s" data-voice="%(voice)s"><main><h1>AI tutor</h1>%(stt)s<p id="m"></p>
 <form id="pf" hidden><div class="row">
 <input id="p" type="password" name="password" autocomplete="current-password" inputmode="text" autocapitalize="off"
 autocorrect="off" spellcheck="false" enterkeyhint="go" maxlength="256" placeholder="password" aria-label="Password">
@@ -920,7 +923,9 @@ function lock(secs,viaPw){clearInterval(timer);var end=Date.now()+secs*1000;
 async function go(body,viaPw){if(!viaPw)alt.open=true;say('Signing in...');
  try{var r=await fetch('/auth/exchange',{method:'POST',headers:{'Content-Type':'application/json'},
   body:JSON.stringify(body),credentials:'same-origin'});
-  if(r.ok){history.replaceState(null,'',location.pathname);location.reload();return}
+  if(r.ok){var v=d.body.getAttribute('data-voice');   // the voice download was announced here: it may start by itself
+   try{if(v)localStorage.setItem('alcall.dvSeen',v)}catch(e){}
+   history.replaceState(null,'',location.pathname);location.reload();return}
   if(r.status===429){var j={};try{j=await r.json()}catch(e){}
    if(j.error==='busy')say('The server is busy. Try again in a moment.',true);
    else{var s=parseInt(r.headers.get('Retry-After')||'60',10);lock(isNaN(s)?60:s,viaPw)}}
@@ -941,12 +946,31 @@ window.addEventListener('hashchange',fromHash);fromHash();if(pw&&!location.hash)
 </script></body></html>"""
 
 
-# Shown on the sign-in page while recognition in the browser is on: whoever does not want the download learns of it before
-# entering. The private link then waits for a tap instead of signing in at once.
+# Shown on the sign-in page while recognition or synthesis in the browser is on: whoever does not want the downloads learns
+# of them before entering. The private link then waits for a tap instead of signing in at once.
 LOGIN_STT_NOTICE = (
     "<p>This app downloads about %d MB of speech recognition once and runs it on your device (better on Wi-Fi). "
-    "When it runs there, your audio stays on your device. Until it is ready, or if your device is too slow, the server listens.</p>"
-    '<button id="go" type="button" hidden>Continue</button>')
+    "When it runs there, your audio stays on your device. Until it is ready, or if your device is too slow, the server listens.</p>")
+LOGIN_VOICE_NOTICE = (
+    "<p>It also downloads about %d MB once for the tutor's voice, so that your device speaks the replies itself: "
+    "Supertonic 3 by Supertone Inc., under the BigScience Open RAIL-M <a href=\"%s\" target=\"_blank\" "
+    "rel=\"noopener noreferrer\">licence</a>, whose use restrictions apply to you. Until it is ready, or if your device "
+    "cannot run it, the server speaks.</p>")
+LOGIN_CONTINUE = '<button id="go" type="button" hidden>Continue</button>'
+
+
+def login_page(app: "App", nonce: str) -> str:
+    notice = ""
+    if app.stt_assets:
+        notice = LOGIN_STT_NOTICE % round(app.stt_assets.info()["total_bytes"] / 1e6)
+    # announced only when the device can speak the default voice: else nothing is downloaded until one it can speak is
+    # chosen, and the call page shows size and licence then
+    assets = app.tts_assets if app.tts_assets and tts.default_voice().engine == "supertonic" else None
+    if assets:
+        notice += LOGIN_VOICE_NOTICE % (round(assets.download_bytes() / 1e6), html.escape(assets.licence_url, quote=True))
+    return LOGIN_HTML % {"n": nonce, "pw": "1" if app.password_enabled else "0",
+                         "voice": assets.tag if assets else "",
+                         "stt": notice + LOGIN_CONTINUE if notice else ""}
 
 
 class ReusableServer(ThreadingHTTPServer):
@@ -1102,7 +1126,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
         self.send_header("Cache-Control", cache)
         # cross-origin isolation -> SharedArrayBuffer -> multi-threaded WASM
-        if self.app.stt_assets or url_parts(getattr(self, "path", "")).path.startswith("/tts-test"):
+        if (self.app.stt_assets or self.app.tts_assets
+                or url_parts(getattr(self, "path", "")).path.startswith("/tts-test")):
             self.send_header("Cross-Origin-Opener-Policy", "same-origin")
             self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -1193,15 +1218,19 @@ class Handler(BaseHTTPRequestHandler):
                 nonce = secrets.token_urlsafe(12)
                 csp = (f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
                        "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
-                notice = LOGIN_STT_NOTICE % round(app.stt_assets.info()["total_bytes"] / 1e6) if app.stt_assets else ""
-                body = LOGIN_HTML % {"n": nonce, "pw": "1" if app.password_enabled else "0", "stt": notice}
-                return self._send(401, body.encode(), "text/html; charset=utf-8", csp=csp)
+                return self._send(401, login_page(app, nonce).encode(), "text/html; charset=utf-8", csp=csp)
             return self._json(401, {"error": "unauthorized"})
 
         if self.command in ("GET", "HEAD"):
             if path in STATIC_ROUTES:
                 # workers compile WebAssembly (see STT_WORKER_CSP)
                 return self._static(STATIC_ROUTES[path], csp=STT_WORKER_CSP if path == "/tts-test-worker.js" else "")
+            if app.tts_assets:
+                if path == "/api/device-voice":
+                    return self._json(200, app.tts_assets.info(config.TTS_SPEED))
+                found = app.tts_assets.lookup(path)       # the same URLs as the speed test's, so one download
+                if found:
+                    return self._asset(found)
             if path == "/api/tts-test" or path.startswith("/tts-test/"):
                 return self._tts_test(path)
             if app.stt_assets:
@@ -1256,9 +1285,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._turn(text=True)
             if path == "/api/segment-text" and app.stt_assets:
                 return self._segment_text()
-            if path == "/api/speak":
+            if path == "/api/speak" and app.tts_assets:
                 return self._speak()
-            if path == "/api/device-voice-report":
+            if path == "/api/device-voice-report" and app.tts_assets:
                 return self._device_voice_report()
             if path == "/api/tts-test-result":
                 return self._tts_test_result()
@@ -1429,6 +1458,7 @@ class Handler(BaseHTTPRequestHandler):
                     data = data.replace(old, new)
             data = data.replace(b"__CONTEXT__", b"1" if CONTEXT_DIR is not None or self.app.api else b"0")
             data = data.replace(b"__STT__", b"1" if self.app.stt_assets else b"0")
+            data = data.replace(b"__TTS__", b"1" if self.app.tts_assets else b"0")
             if PUBLIC_MODE:
                 data = data.replace(*PUBLIC_PAGE)
         self._send(200, data, CONTENT_TYPES.get(f.suffix, "application/octet-stream"), csp=csp)
@@ -1600,7 +1630,8 @@ class Handler(BaseHTTPRequestHandler):
             # the news summary is a plain recap: always "chat" mode (no tips, no interview question)
             mode = "chat" if news else normalize_mode(self.headers.get("X-Mode"), self.headers.get("X-Practice"))
             voice_id = self.headers.get("X-Voice") or None
-            on_device = self.headers.get("X-Device-Voice") == "1"        # the page speaks this reply itself
+            # the page speaks this reply itself
+            on_device = app.tts_assets is not None and self.headers.get("X-Device-Voice") == "1"
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")
             self.send_header("Transfer-Encoding", "chunked")
@@ -1773,7 +1804,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, wav, "audio/wav")
 
     def _device_voice_report(self) -> None:
-        """POST /api/device-voice-report: what the phone measured for one reply (or a load, or a failure) -> one log line."""
+        """POST /api/device-voice-report: what the device measured for one reply, a load or a failure, and which voice a
+        call used -> one log line."""
         body = self._small_body(device_voice.MAX_REPORT_BODY)
         if body is None:
             return
@@ -2057,6 +2089,20 @@ def load_device_stt() -> tuple[device_stt.Assets | None, str]:
     return assets, (f"ok   on-device speech recognition: on ({assets.info()['total_bytes'] / 1e6:.0f} MB first "
                     "download per browser)")
 
+def load_device_voice() -> tuple[device_voice.Assets | None, str]:
+    """(files for synthesis in the browser, or None = the server speaks everything; the `--check` line)."""
+    if not config.DEVICE_TTS:
+        return None, "info on-device speech synthesis: off (AI_TUTOR_DEVICE_TTS=0), the server speaks"
+    try:
+        assets = device_voice.load()
+    except device_voice.Unavailable as e:
+        # nothing downloaded is a normal setup; a model folder with missing or altered files is worth a warning
+        level = "warn" if (config.MODELS_DIR / "supertonic3").exists() and (config.MODELS_DIR / "stt-browser").exists() else "info"
+        return None, f"{level} on-device speech synthesis: not available, the server speaks ({e})"
+    return assets, (f"ok   on-device speech synthesis: on ({assets.download_bytes() / 1e6:.0f} MB first download per "
+                    "browser)")
+
+
 def state_dir_default() -> Path:
     return config.STATE_DIR
 
@@ -2089,6 +2135,7 @@ def preflight() -> tuple[bool, list[str]]:
             lines.append("warn AI_TUTOR_WORKER_URL is set but the default voice is not Supertonic, the only engine the "
                          "worker speaks (AI_TUTOR_TTS=supertonic:F1)")
     lines.append(load_device_stt()[1])
+    lines.append(load_device_voice()[1])
     if config.TELEMETRY != "off":
         lines.append(f"info telemetry: {config.TELEMETRY}" + (
             f" -> {config.TELEMETRY_FILE}" if config.TELEMETRY == "jsonl" else ""))
@@ -2337,7 +2384,10 @@ def main(argv: list[str] | None = None) -> int:
     stt_assets, stt_line = load_device_stt()
     if stt_line.startswith("warn"):
         print(stt_line, file=sys.stderr)
-    app = App(token, state_dir, token_path=token_path, stt_assets=stt_assets)
+    tts_assets, tts_line = load_device_voice()
+    if tts_line.startswith("warn"):
+        print(tts_line, file=sys.stderr)
+    app = App(token, state_dir, token_path=token_path, stt_assets=stt_assets, tts_assets=tts_assets)
     if app.api and app.api.problem():
         print("warn " + app.api.problem(), file=sys.stderr)
     try:

@@ -171,21 +171,41 @@ cd /opt/ai-tutor/current && runuser -u ai-tutor -- env AI_TUTOR_ENV_FILE=/etc/ai
 Sign in, open `/tts-test` on the phone, press *Download* (about 440 MB, use Wi-Fi), then *Test WASM and WebGPU* and keep
 the page in front. Each measurement is a log line starting `tts test` (`journalctl -u ai-tutor | grep 'tts test'` on the
 public server). `ev=run` has `synth_ms` and `audio_s`; `ev=error` has a short `code` (`page_died` = the browser closed the
-page, often for lack of memory). *Delete the downloaded files* frees the phone again. The server needs the file sets
-`supertonic-3`, `stt-browser` and `tts-test` (`scripts/deploy-vps.sh` fetches them).
+page, often for lack of memory). *Delete the downloaded files* frees the phone again, of the call's copy too: both use the
+same files. The page needs the file sets `supertonic-3`, `stt-browser` and `tts-test` (`scripts/deploy-vps.sh` fetches
+them); calls need only the first two.
 
-### Voice on this device (experimental)
+### Speech synthesis on the device
 
-Off by default. On the call page: *Options* → *Voice on this device*, and the number of synthesis steps (8, 5 or 3; a
-change applies from the next reply). It uses the files of the speed test above and offers the download if they are not
-there. The server then answers a turn with text only and the phone speaks it; if the phone cannot, the server voice
-speaks for the rest of the call. Log lines start `device voice`:
+On by default ([configuration](configuration.md#speech-synthesis-on-the-phone),
+[ADR 0009](adr/0009-speech-synthesis-on-the-device.md)); `AI_TUTOR_DEVICE_TTS=0` turns it off. Log lines start
+`device voice`, and hold only numbers and listed words:
 
 | Line | Meaning |
 |---|---|
-| `ev=reply` | one reply: `steps`, `first_sound_ms` (turn sent → first sound), `synth_ms` and `audio_ms` per piece the phone made, `gap_ms` (total silence between pieces beyond the voice's own pauses), `threads`, `cold=1` (the model was still loading), `fallback=1` (part or all in the server voice), `interrupted`, `hidden` (the page was in the background) |
+| `ev=call` | one call, sent at hang-up or when the page is closed: `path` = who spoke (`device`, `server`, `mixed`, `none` = no reply), `why` the server did (comma-separated codes), `device_replies`, `server_replies`, `mixed_replies` (started on the device, finished by the server), `steps` |
+| `ev=off` | the browser will remember that this device uses the server, with the `code` |
+| `ev=reply` | one reply spoken by the device: `steps`, `first_sound_ms` (turn sent → first sound), `synth_ms` and `audio_ms` per piece, `gap_ms` (total silence between pieces beyond the voice's own pauses), `threads`, `cold=1` (the first after a load), `fallback=1` (part or all in the server voice), `interrupted`, `hidden` |
 | `ev=load`, `ev=download` | `load_ms` with `threads`, or `download_ms` |
-| `ev=error` | `stage` and a short `code` (`page_died` = the browser closed the page while the model ran; the option is then switched off) |
+| `ev=error` | `stage` and `code` (`page_died` = the browser closed the page while the model was working) |
+
+| `why` / `code` | The server spoke because |
+|---|---|
+| `downloading`, `loading`, `waiting` | not ready yet: the download, the model or the chosen voice, speech recognition first |
+| `consent` | the download was not announced on that browser, and *Continue* was not tapped |
+| `voice` | the chosen voice is only on the server |
+| `weak`, `memory`, `model_load`, `slow`, `page_died` | the device cannot: too weak for recognition, not enough memory, the model did not load, more than twice the audio length, the page closed twice |
+| `synth`, `worker_crash`, `timeout` | synthesis failed |
+| `download`, `storage`, `signin`, `runtime` | the files did not arrive or did not start |
+| `unsupported`, `unavailable`, `other_tab` | the browser cannot run it, the server did not give the file list, another tab holds the model |
+
+How many calls used which, on the public server:
+
+```bash
+journalctl -u ai-tutor --since -7d | grep -o 'device voice ev=call path=[a-z]*\( why=[a-z_,?-]*\)\?' | sort | uniq -c
+```
+
+A call can go uncounted: the line is lost when the browser kills the page.
 
 ### Usage, cost and latency
 

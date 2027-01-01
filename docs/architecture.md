@@ -19,7 +19,7 @@ the Claude API, Postgres and a Cloudflare Tunnel: see the [README](../README.md#
                                                └─────────────────────────────────────────┘
 ```
 
-**Audio never leaves your devices.** Speech recognition (on the phone, else on the computer) and speech synthesis are local.
+**Audio never leaves your devices.** Speech recognition and speech synthesis run on the phone, else on the computer.
 What leaves them is only the *text* of
 what you said (the transcript) and the tutor's reply text, sent by OpenCode to your model provider.
 The phone <-> computer hop is encrypted by Tailscale/HTTPS and only reachable inside your tailnet.
@@ -113,11 +113,15 @@ so the end phrase works the same. The page learns about the feature from `<meta 
 and loads the pinned files from
 `/stt/<tag>/...` (the model and the WASM binary are kept in Cache Storage).
 
-**Voice on this device (experimental, `web/device-voice.js`, `device_voice.py`).** A turn sent with `X-Device-Voice: 1`
-gets `"voice": "device"` in its `transcript` event and `reply` events without `audio`; the first piece of a long reply is
-cut at a punctuation mark (about 30 characters or the next one after). The page synthesises one piece at a time in a
-worker, the next while the previous one plays, schedules them like server audio and does not listen until the last one
-has played. A failed piece, and every later one of that call, comes from `POST /api/speak`.
+**Speech synthesis on the device** (ADR 0009, `web/device-voice.js`, `device_voice.py`; `AI_TUTOR_DEVICE_TTS=0` or
+missing files = step 6 only). The page sets the model up by itself, after recognition: download into Cache Storage, then
+load it into a worker, where it stays between calls. A turn sent with `X-Device-Voice: 1`, which the page does only when
+the model and the chosen voice are loaded, gets `"voice": "device"` in its `transcript` event and `reply` events without
+`audio`; the first piece of a long reply is cut at a punctuation mark (about 30 characters or the next one after). The
+page synthesises one piece at a time, the next while the previous one plays, schedules them like server audio and does
+not listen until the last one has played. A failed piece, and every later one of that reply, comes from
+`POST /api/speak`. The page learns about the feature from `<meta name="tutor-tts">` and `GET /api/device-voice`, and
+sends one `ev=call` line per call to `POST /api/device-voice-report`.
 
 NDJSON event types: `state`, `transcript`, `reply` (`spoken` true/false), `audio`, `ping`, `empty`, `error`, `done` (timings).
 Only the first ~800 characters of a reply are spoken; the rest stays text on the page. Replies that look Polish
@@ -131,7 +135,7 @@ Only the first ~800 characters of a reply are spoken; the rest stays text on the
 | `server.py` | HTTP server, auth (token -> cookie), limits, segment / segment-text / text-turn endpoints, hallucination guard, turn pipeline, `--check`, `--show-link`, `--rotate-token` |
 | `stt.py` | ffmpeg conversion, faster-whisper (one long-lived inference thread; also returns `rms`, `no_speech_prob`, `avg_logprob`), model lookup |
 | `device_stt.py` | allowlist and integrity check of the files for recognition in the browser |
-| `device_voice.py` | voice on this device: how the reply is cut for it, limits, the report line |
+| `device_voice.py` | speech synthesis on the device: the files, how the reply is cut for it, limits, the report line |
 | `tts.py` | voice catalogue (`kokoro:*`, `piper:*`, `supertonic:*`), synthesis, fallbacks, sharing with a voice worker (`speak`); one synthesis at a time per machine, first come first served |
 | `remote_tts.py` | client of the voice worker (deadline per sentence, circuit breaker) and the choice of machine for a sentence |
 | `tts_worker.py` | `python -m ai_tutor.tts_worker`: Supertonic for an app on another machine; bearer secret, bounded queue, loopback by default |

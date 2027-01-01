@@ -69,7 +69,9 @@
   }
 
   // ---------------------------------------------------------------- browser part
-  /* options.inCall: a call is already running; app.js reports later changes with setInCall() */
+  /* options.inCall: a call is already running; app.js reports later changes with setInCall().
+   * For synthesis on the device (device-voice.js), which must never cost recognition its place: options.onPhase(phase) is
+   * told every change, and options.makeRoom() frees the voice model after a memory failure (-> false: none was held). */
   function create(options) {
     var $ = function (id) { return document.getElementById(id); };
     var el = { box: $('sttBox'), status: $('sttStatus'), bar: $('sttBar'), change: $('sttChange') };
@@ -97,6 +99,7 @@
     var RETRY = { failed: 'Test this device again', broken: 'Try this device again', error: 'Try again' };
     function show(next, why) {
       phase = next;
+      if (options && options.onPhase) options.onPhase(next);
       var where = phase === 'ready' ? 'on this device' : 'on the server';
       el.status.textContent = phase === 'loading' ? 'Speech recognition loading…'
         : 'Speech recognition: ' + where + (why ? ' (' + why + ')' : '');
@@ -327,7 +330,11 @@
         // slow because the screen is off says nothing about the device: not counted, and no model reload in the background
         if (document.hidden) hiddenSlow = true;
         else if (mine === session && phase === 'ready') {
-          if (++failures >= MAX_FAILURES) { dropWorker(); show('broken', 'this device was too slow or failed'); }
+          // out of memory with the voice model beside it: the voice moves to the server and recognition starts afresh
+          if (/memory|alloc|OOM|crashed/i.test(e.message) && options && options.makeRoom && options.makeRoom()) {
+            failures = 0;
+            restart();
+          } else if (++failures >= MAX_FAILURES) { dropWorker(); show('broken', 'this device was too slow or failed'); }
           else restart();
         }
         return fallback(e.message === 'timeout' ? 'timeout' : 'worker');

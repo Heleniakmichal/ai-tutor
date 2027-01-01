@@ -8,8 +8,9 @@ Polish version / wersja polska: [README.pl.md](README.pl.md)
 It is a personal project, small enough to read and run, that deals with the problems of a real voice product:
 
 * **Speech recognition runs on the phone** (Moonshine in the browser); the server recognises only what the device cannot.
-* **Speech synthesis is self-hosted and split over two machines**: a small rented server and a computer at home, which
-  connects out over a restricted reverse SSH tunnel. If it is off, the server does everything.
+* **The reply is spoken by the phone too** (Supertonic in the browser); the server voice is the fallback.
+* **The server's synthesis is self-hosted and split over two machines**: a small rented server and a computer at home,
+  which connects out over a restricted reverse SSH tunnel. If it is off, the server does everything.
 * **Published without opening a port**, through a Cloudflare Tunnel with Cloudflare Access in front.
 * **The model is called directly**, with streaming, hard daily spending limits and one usage record per request.
 * **Decisions are written down** as [ADRs](#engineering-decisions), with measurements, including the
@@ -22,11 +23,12 @@ flowchart TB
     subgraph phone["Phone browser"]
         page["Call page: microphone, turn-taking, playback"]
         stt["Moonshine speech recognition, on the device"]
+        say["Supertonic speech synthesis, on the device"]
     end
     cf["Cloudflare Tunnel + Access<br/>(TLS ends here)"]
     subgraph vps["VPS, 2 vCPU"]
         app["ai-tutor server, loopback only"]
-        tts["Supertonic speech synthesis"]
+        tts["Supertonic speech synthesis, fallback"]
         whisper["faster-whisper, fallback recognition"]
         db[("Postgres: conversations, notes, usage")]
     end
@@ -35,7 +37,8 @@ flowchart TB
         worker["Supertonic synthesis worker"]
     end
     page --- stt
-    page <-->|"text up, audio down"| cf
+    page --- say
+    page <-->|"text, and audio when the phone cannot speak"| cf
     cf <--> app
     app <-->|"text, streamed"| claude
     app --- db
@@ -46,8 +49,9 @@ flowchart TB
     worker -->|"its audio"| app
 ```
 
-The reply is spoken while it is still being written: each finished sentence goes to whichever machine will have its audio
-sooner, and is played in order. [Request flow and modules](docs/architecture.md).
+The reply is spoken while it is still being written: the phone synthesises each finished piece of it. When it cannot,
+each sentence goes to whichever server machine will have its audio sooner. Both are played in order.
+[Request flow and modules](docs/architecture.md).
 
 You can also run everything on one computer, reached from your phone over Tailscale, with Kokoro or Piper voices and either
 the Claude API or an [OpenCode](https://opencode.ai) agent (read-only by permission policy) as the tutor's brain.
@@ -63,6 +67,7 @@ the Claude API or an [OpenCode](https://opencode.ai) agent (read-only by permiss
 | Conversations in Postgres, only after consent; a reply never waits for a write | the call keeps working when the database is away | [ADR 0006](docs/adr/0006-conversations-and-notes-in-postgres.md) (**Proposed**) |
 | Public access through a Cloudflare Tunnel | no inbound port; the price is that Cloudflare can read the traffic | [ADR 0007](docs/adr/0007-public-access-through-cloudflare-tunnel.md) (Accepted) |
 | One usage record per API request, no content | cost and latency are measured, not guessed | [ADR 0008](docs/adr/0008-api-usage-records.md) (**Proposed**) |
+| Speak the reply on the user's device; the server voice until it is ready and where it cannot | no server synthesis for capable phones; on the measured phone a reply starts later | [ADR 0009](docs/adr/0009-speech-synthesis-on-the-device.md) (**Proposed**) |
 
 Other things worth a look: turn-taking built for learners (a pause never ends your turn; [how](docs/using-the-app.md#how-to-end-your-turn-the-end-phrase)),
 a [security model](docs/security.md) written per setup, hash-pinned dependencies and checksum-verified models.

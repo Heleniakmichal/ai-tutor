@@ -48,7 +48,8 @@ real environment variables win). The old prototype names still work as fallbacks
 | `AI_TUTOR_BEAM` (`AL_VOICE_BEAM`) | `5` | Whisper beam size |
 | `AI_TUTOR_VENV`, `AI_TUTOR_PYTHON_VERSION` | `./.venv`, `3.10` | used by the `scripts/*.sh` helpers |
 | `AI_TUTOR_DEVICE_STT` | `1` | [speech recognition on the phone](#speech-recognition-on-the-phone); `0` = on the server only |
-| `AI_TUTOR_SUPERTONIC_STEPS` | `8` | Supertonic synthesis steps (fewer = faster, rougher) |
+| `AI_TUTOR_DEVICE_TTS` | `1` | [speech synthesis on the phone](#speech-synthesis-on-the-phone); `0` = on the server only |
+| `AI_TUTOR_SUPERTONIC_STEPS` | `8` | Supertonic synthesis steps on the server (fewer = faster, rougher); a phone has its own setting on the page |
 | `AI_TUTOR_WORKER_URL` | *(unset)* | second machine for more Supertonic capacity: address of the voice worker, `https://host[:port]` or `http://host:port` |
 | `AI_TUTOR_WORKER_SECRET` / `AI_TUTOR_WORKER_SECRET_FILE` | *(unset)* | shared secret (32+ characters) of the app and the worker |
 | `AI_TUTOR_WORKER_TIMEOUT` / `AI_TUTOR_WORKER_COOLDOWN` | `8` / `30` | seconds per sentence before it is spoken locally / seconds a failed worker is left alone |
@@ -157,9 +158,40 @@ The page must be HTTPS (as with `tailscale serve`; `http://127.0.0.1` also works
 
 Accuracy can be lower than the server's. Measured word errors and times are in the ADR.
 
+## Speech synthesis on the phone
+
+Part of the app ([ADR 0009](adr/0009-speech-synthesis-on-the-device.md)): the browser downloads Supertonic 3 once and
+speaks the replies itself. Your computer speaks until the device is ready, and for a device that cannot. It is on as soon
+as the server has the files; as the owner of the server you can turn it off with `AI_TUTOR_DEVICE_TTS=0`.
+
+```bash
+.venv/bin/python scripts/download_models.py --with supertonic-3 --with stt-browser   # once, ~500 MB, checksum-verified
+# then restart the server; `python -m ai_tutor --check` shows whether it is on (without the files it is simply off)
+```
+
+To hear a Supertonic voice by default, and to have your computer speak it while a device is not ready, also install the
+optional packages and set `AI_TUTOR_TTS` ([below](#supertonic-voice-worker-telemetry-and-load-test)). With a Kokoro or
+Piper default your computer speaks every reply until someone picks a Supertonic voice on the page. Read the model's
+licence first ([THIRD_PARTY_NOTICES](../THIRD_PARTY_NOTICES.md)): every device gets a copy.
+
+1. The sign-in page gives the size and the licence of the download, when the default voice is a Supertonic one. After
+   signing in the page downloads about 414 MB from your own server, **also on mobile data**. A browser that has not seen
+   that notice shows size, licence and a **Continue** button on the call page first. Files from the
+   [speed test page](operations.md#speech-synthesis-speed-test-tts-test) are reused.
+2. The download slows to 250 kB/s while a call is running, and your computer speaks meanwhile.
+3. Synthesis is set up after speech recognition. A device too weak for recognition uses the server for both.
+4. The device goes back to the server's voice, and the browser remembers it, when the model does not fit or load, the
+   page closed twice while the model was working (no good call between), or synthesis took more than twice the length of
+   the audio for two whole replies in a row (the limits are in `web/device-voice.js`). If memory runs out, recognition
+   stays on the device. **Try this device again** forgets the verdict; so does a new model version.
+5. One tab at a time holds the model. It needs a browser that allows multi-threaded WASM.
+
+Measured times are in the ADR: on the one phone measured, a reply started later than with the server voice.
+
 ## Supertonic, voice worker, telemetry and load test
 
-All optional; nothing here is on by default ([ADR 0003](adr/0003-single-voice-supertonic.md)).
+All optional; apart from [speech synthesis on the phone](#speech-synthesis-on-the-phone), nothing here is on by default
+([ADR 0003](adr/0003-single-voice-supertonic.md)).
 
 ```bash
 # once: the optional packages (hash-pinned) and the Supertonic 3 model files (~400 MB, checksum-verified)

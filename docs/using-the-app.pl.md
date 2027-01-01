@@ -14,13 +14,28 @@ Co robi strona podczas rozmowy. Wiersze o OpenCode, wariantach modelu i projekci
 | **End phrase** | fraza wysyłająca Twoją turę ([niżej](#jak-zakończyć-swoją-wypowiedź-fraza-końcowa)); puste = `AI_TUTOR_END_PHRASE` serwera |
 | **Restart server** | restartuje serwer na komputerze (okno potwierdzenia; ok. 20 s; tylko usługa systemd). Patrz [Obsługa](operations.pl.md) |
 | **Send** / **Clear** | widoczne, gdy coś czeka na wysłanie: wyślij od razu / wyrzuć |
-| **Voice** | zainstalowane głosy Kokoro/Piper (domyślnie `kokoro:af_heart`); zapamiętywane w przeglądarce |
+| **Voice** | zainstalowane głosy Kokoro/Piper/Supertonic (domyślnie `kokoro:af_heart`); zapamiętywane w przeglądarce. Gdy strona sama wypowiada odpowiedzi, głosy oznaczone **server only** czyta komputer |
+| **Voice steps on this device** | tylko dla [mowy na tym urządzeniu](#kto-wypowiada-odpowiedź): 3 (szybciej, gorzej), **5** (domyślnie) albo 8; działa od następnej odpowiedzi |
 | **Szybkość** | po stronie serwera: `AI_TUTOR_SPEED` (domyślnie 0,95; 1,0 = ustawienie modelu) |
 | **Let me interrupt the tutor** | przerwanie lektora głosem (używaj słuchawek; domyślnie wyłączone; eksperymentalne) |
 | **New conversation** | najpierw pyta, potem usuwa wiadomości ze strony i zaczyna nową sesję OpenCode ([odświeżenie](#odświeżenie-strony-i-nowa-rozmowa)). Z [zapisanymi rozmowami](configuration.pl.md#zapisane-rozmowy-i-notatki-backend-api-z-postgresem) o nic nie pyta: poprzednia zostaje |
 | **Chats** (góra strony) | tylko z bazą: zapisane rozmowy (otwórz, kontynuuj, usuń, usuń wszystkie, nowa) |
 | **Sign out** | najpierw pyta, potem wylogowuje tę przeglądarkę, usuwa zapisane wiadomości i kończy rozmowę po stronie lektora |
 | **What's new in my project?** | widoczny tylko z projektem kontekstowym: lektor zagląda do folderu i streszcza ostatnie zmiany |
+
+## Kto wypowiada odpowiedź
+
+Jeśli komputer to udostępnia ([konfiguracja](configuration.md#speech-synthesis-on-the-phone)), odpowiedzi lektora
+wypowiada samo urządzenie. Zanim będzie gotowe, i zawsze gdy nie da rady, mówi głos z komputera. Linia pod przyciskami
+rozmowy pokazuje, który z nich mówi i dlaczego.
+
+* **Za pierwszym razem:** ok. 414 MB, jednorazowo. Strona logowania o tym mówi i pokazuje licencję; pobieranie rusza
+  potem samo. Przeglądarka zalogowana już wcześniej pokazuje na stronie rozmowy rozmiar, licencję i przycisk
+  **Continue** i niczego nie pobiera, dopóki go nie dotkniesz. Strona nie sprawdza, czy to transfer komórkowy, więc
+  jeśli to ważne, użyj Wi-Fi.
+* **Później:** nic nie trzeba robić. Model ładuje się przy otwarciu strony, co trwa kilka sekund.
+* **Try this device again** pojawia się, gdy przeglądarka zapamiętała, że urządzenie nie daje rady (za mało pamięci, za
+  wolno albo strona dwa razy zamknęła się, gdy głos pracował).
 
 ## Odświeżenie strony i nowa rozmowa
 

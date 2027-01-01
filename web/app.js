@@ -31,7 +31,7 @@
     orb: $('orb'), opts: $('opts'), stateText: $('stateText'), log: $('log'), notice: $('notice'), timer: $('timer'),
     call: $('callBtn'), mute: $('muteBtn'), mode: $('mode'), model: $('model'), effort: $('effort'), restart: $('restartBtn'), voice: $('voice'), barge: $('barge'), reset: $('resetBtn'), news: $('newsBtn'),
     accBar: $('accBar'), accHint: $('accHint'), send: $('sendBtn'), clear: $('clearBtn'), phrase: $('phrase'), anim: $('anim'),
-    dvOn: $('dvOn'), dvSteps: $('dvSteps'), logout: $('logoutBtn')
+    dvSteps: $('dvSteps'), logout: $('logoutBtn')
   };
 
   el.news.hidden = !HAS_CONTEXT;                    // the button only exists with a context project
@@ -56,13 +56,37 @@
   // On-device speech recognition (stt-client.js): loaded only when the server offers it, otherwise `stt` stays null and
   // every segment goes to the server as audio. It is told about calls, so that its setup stays out of their way.
   var stt = null, inCall = false;
-  var dv = null, dvLoading = false;                     // voice on this device (below, under settings)
+  var dv = null;                                        // speech synthesis on this device (device-voice.js), below
   function setInCall(value) { inCall = value; if (stt && stt.setInCall) stt.setInCall(value); if (dv) dv.setInCall(value); }
+  var sttPhase = meta('tutor-stt') === '1' ? 'starting' : 'off';           // synthesis is set up after recognition
+  function onSttPhase(phase) { sttPhase = phase; if (dv) dv.setRecognition(phase); }
   if (meta('tutor-stt') === '1') {
     var sttScript = document.createElement('script');
     sttScript.src = '/stt-client.js';
-    sttScript.onload = function () { stt = window.TutorStt.create({ inCall: inCall }); };
+    sttScript.onload = function () {
+      stt = window.TutorStt.create({ inCall: inCall, onPhase: onSttPhase,
+                                     makeRoom: function () { return !!dv && dv.makeRoom(); } });
+    };
+    sttScript.onerror = function () { onSttPhase('off'); };
     document.head.appendChild(sttScript);
+  }
+  // On-device speech synthesis (docs/adr/0009), offered by the server like recognition: the server then answers with text
+  // only and this device speaks it. Whenever the device cannot, the server speaks, as it always did.
+  var HAS_DEVICE_VOICE = meta('tutor-tts') === '1', voicesKnown = false;
+  function deviceVoiceName() {          // 'F1' ... ; null = the chosen voice is only on the server; undefined = not known yet
+    var id = el.voice.value || '';
+    if (!voicesKnown) return undefined;
+    return id.indexOf('supertonic:') === 0 ? id.slice('supertonic:'.length) : null;
+  }
+  function voiceChosen() { if (dv) dv.setVoice(deviceVoiceName()); }
+  if (HAS_DEVICE_VOICE) {
+    var dvScript = document.createElement('script');
+    dvScript.src = '/device-voice.js';
+    dvScript.onload = function () {
+      dv = window.TutorDeviceVoice.create({ after: after, cancel: cancel, report: reportVoice, inCall: inCall,
+        say: function (message) { addMsg('sys', message); }, voice: deviceVoiceName(), recognition: sttPhase });
+    };
+    document.head.appendChild(dvScript);
   }
 
   // ---------------------------------------------------------------- the call's clock
@@ -242,39 +266,32 @@
   function effortTag(e) { return e && e !== 'default' && EFFORTS[e] ? ' · ' + e : ''; }   // " · low" (nothing for default)
   el.barge.checked = loadSetting('barge');
   el.barge.onchange = function () { saveSetting('barge', el.barge.checked); };
-  el.voice.onchange = function () { saveStr('voice', el.voice.value); };
-  // Voice on this device (experimental, device-voice.js): the server answers with text only and this device speaks it.
-  // Off unless switched on, and nothing of it is loaded or sent before.
+  el.voice.onchange = function () { saveStr('voice', el.voice.value); voiceChosen(); };
+  // how many synthesis steps this device takes per sentence (the server's voice has its own setting)
   var VOICE_STEPS = ['8', '5', '3'];
   el.dvSteps.value = VOICE_STEPS.indexOf(loadStr('dvsteps', '5')) >= 0 ? loadStr('dvsteps', '5') : '5';
   el.dvSteps.onchange = function () { saveStr('dvsteps', el.dvSteps.value); };
-  el.dvOn.checked = loadSetting('dv');
-  el.dvOn.onchange = function () { saveSetting('dv', el.dvOn.checked); useDeviceVoice(); };
-  function useDeviceVoice() {
-    if (dv) { dv.setOn(el.dvOn.checked); return; }
-    if (!el.dvOn.checked || dvLoading) return;
-    dvLoading = true;
-    var script = document.createElement('script');
-    script.src = '/device-voice.js';
-    script.onload = function () {
-      dv = window.TutorDeviceVoice.create({
-        after: after, cancel: cancel, report: reportVoice,
-        failed: function (message) { addMsg('sys', message); },
-        crashed: function () {
-          el.dvOn.checked = false; saveSetting('dv', false);
-          addMsg('sys', 'The page closed while the voice on this device was running, so it is switched off. (Options, to try again.)');
-        }
-      });
-      dv.setInCall(inCall);
-      dv.setOn(el.dvOn.checked);
-    };
-    script.onerror = function () { dvLoading = false; script.remove(); };
-    document.head.appendChild(script);
-  }
+  if (!HAS_DEVICE_VOICE && el.dvSteps.parentNode) el.dvSteps.parentNode.hidden = true;   // nothing for it to change
   function reportVoice(fields) {        // numbers and short codes, for the server's log
     fetch('/api/device-voice-report', { method: 'POST', credentials: 'same-origin', keepalive: true,
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(fields) }).catch(function () { /* a log line only */ });
   }
+  // which voice each call used, and why the server's: one line per call in the server's log
+  var callStats = null;
+  function newCallStats() { return { device: 0, server: 0, mixed: 0, why: [] }; }
+  function noteWhy(code) { if (callStats && code && callStats.why.indexOf(code) < 0) callStats.why.push(code); }
+  function reportCall() {
+    var c = callStats;
+    if (!c || !HAS_DEVICE_VOICE) return;
+    if (!c.device && !c.server && !c.mixed) noteWhy(dv ? dv.why() : 'loading');     // no reply: what it would have been
+    callStats = null;
+    var report = { ev: 'call', path: c.mixed || (c.device && c.server) ? 'mixed' : c.device ? 'device' : c.server ? 'server' : 'none',
+                   device_replies: c.device, server_replies: c.server, mixed_replies: c.mixed, steps: +el.dvSteps.value };
+    if (c.why.length) report.why = c.why.join(',');
+    reportVoice(report);
+    if (dv) dv.callEnded(c.device + c.mixed > 0);
+  }
+  window.addEventListener('pagehide', reportCall);
   // end phrase: server default (env AL_VOICE_END_PHRASE), optionally overridden per browser (empty field = server default)
   el.phrase.value = loadStr('phrase', '');
   function applyPhrase() { st.acc.configure({ phrase: el.phrase.value.trim() || st.serverPhrase }); }
@@ -289,11 +306,14 @@
     el.voice.innerHTML = '';
     d.voices.forEach(function (v) {
       var o = document.createElement('option');
-      o.value = v.id; o.textContent = v.label + (v.id === d.default ? ' (default)' : '');
+      o.value = v.id;
+      o.textContent = v.label + (v.id === d.default ? ' (default)' : '') +
+        (HAS_DEVICE_VOICE && v.id.indexOf('supertonic:') !== 0 ? ' · server only' : '');
       el.voice.appendChild(o); if (v.id === want) has = true;
     });
     el.voice.value = has ? want : d.default;
-  }).catch(function () { /* voice list is optional */ });
+  }).catch(function () { /* voice list is optional */ })
+    .then(function () { voicesKnown = true; voiceChosen(); });
 
   // ---------------------------------------------------------------- voice ribbons (the hero picture)
   // Translucent ribbons whose height follows the loudness of the microphone while you talk and of the played voice
@@ -832,21 +852,26 @@
   function voiceLeft(id) { return !!st.voice && st.voice.id === id && st.voice.left > 0; }
   function newVoiceTurn(id, signal) {
     return { id: id, signal: signal, steps: +el.dvSteps.value, sentAt: performance.now(), confirmed: false,
-             cold: dv.ready() ? 0 : 1, chain: Promise.resolve(), left: 0, pieces: 0, synthMs: [], audioMs: [],
+             chain: Promise.resolve(), left: 0, asked: 0, pieces: 0, synthMs: [], audioMs: [], why: [],
              firstSoundMs: null, gapMs: 0, fallback: 0, hidden: 0 };
   }
   function speakPiece(turn, text) {
     var stale = function () { return turn.id !== st.turnId; };
     turn.left++;
+    turn.asked++;
     turn.chain = turn.chain.then(async function () {
       if (stale()) return;
-      var made = null, bytes = null;
-      if (dv.usable()) {
-        try { made = await dv.synth(text, turn.steps, stale); } catch (e) { console.warn('device voice:', e.message); }
+      var made = null, bytes = null, why = '';
+      if (!turn.fallback && dv.usable()) {     // a reply that fell back stays in the server voice to its end
+        try { made = await dv.synth(text, turn.steps, stale); }
+        catch (e) { why = e.code; console.warn('device voice:', e.message); }
       }
       if (stale()) return;
       if (made) bytes = made.wav;
-      else { turn.fallback = 1; bytes = await serverSpeak(text, turn.signal); }     // never a silent reply
+      else {                                                                          // never a silent reply
+        turn.fallback = 1; turn.why.push(why || dv.why());
+        bytes = await serverSpeak(text, turn.signal);
+      }
       if (!bytes || stale()) return;
       if (document.hidden) turn.hidden = 1;
       enqueueSound(function () { return bytes; }, turn.id, made ? window.TutorDeviceVoice.tailSeconds(text) : 0,
@@ -879,9 +904,14 @@
   function closeVoiceTurn(interrupted) {          // the reply is over, played or not: one line for the server's log
     var turn = st.voice;
     st.voice = null;
-    if (!turn || !turn.confirmed) return;
+    if (!turn || !turn.confirmed || !turn.asked) return;
+    if (callStats) {
+      callStats[!turn.fallback ? 'device' : turn.synthMs.length ? 'mixed' : 'server']++;
+      turn.why.forEach(noteWhy);
+    }
+    var cold = dv.judge({ synthMs: turn.synthMs, audioMs: turn.audioMs, hidden: turn.hidden });   // the slow-device rule
     var report = { ev: 'reply', steps: turn.steps, pieces: turn.pieces, gap_ms: Math.round(turn.gapMs), synth_ms: turn.synthMs,
-                   audio_ms: turn.audioMs, threads: dv.threads(), cold: turn.cold, fallback: turn.fallback,
+                   audio_ms: turn.audioMs, threads: dv.threads(), cold: cold ? 1 : 0, fallback: turn.fallback,
                    interrupted: interrupted ? 1 : 0, hidden: turn.hidden };
     if (turn.firstSoundMs != null) {
       report.first_sound_ms = turn.firstSoundMs;
@@ -1326,7 +1356,9 @@
                     'X-Practice': el.mode.value === 'chat' ? '0' : '1' };   // legacy header: an old server still honours corrections on/off
     if (chat.saved && shelf) headers['X-Conversation'] = shelf.header();
     st.voice = null;
-    if (el.dvOn.checked && dv && dv.usable()) {
+    st.replied = false;
+    st.serverWhy = !HAS_DEVICE_VOICE ? '' : dv ? dv.why() : 'loading';
+    if (dv && dv.usable()) {                // the model is ready: from this reply on, this device speaks
       headers['X-Device-Voice'] = '1';
       st.voice = newVoiceTurn(id, st.abort.signal);
     }
@@ -1375,6 +1407,11 @@
       case 'reply':
         if (st.textTurn && st.meBubble) delete st.meBubble.dataset.pending;
         appendAl(ev.text);
+        if (!st.replied && callStats && !(st.voice && st.voice.confirmed)) {        // a reply in the server's voice
+          callStats.server++;
+          noteWhy(st.serverWhy || 'unavailable');
+        }
+        st.replied = true;
         if (ev.spoken && st.voice && st.voice.id === id && st.voice.confirmed) speakPiece(st.voice, ev.text);
         break;
       case 'audio':
@@ -1428,6 +1465,7 @@
       notice('Microphone access needs a secure (https) page in a modern browser.'); return;
     }
     setInCall(true);
+    callStats = newCallStats();
     st.ctx = new AC();
     unlockAudio(st.ctx);                            // synchronously inside the tap, before any await
     startNotification();
@@ -1438,7 +1476,7 @@
     } catch (e) {
       notice('Microphone not available: ' + (e.name === 'NotAllowedError' ? 'permission denied.' : e.message));
       try { st.ctx.close(); } catch (e2) { /* ignore */ }
-      st.ctx = null; setInCall(false); stopNotification(); return;
+      st.ctx = null; callStats = null; setInCall(false); stopNotification(); return;
     }
     var src = st.ctx.createMediaStreamSource(st.stream);
     st.analyser = st.ctx.createAnalyser(); st.analyser.fftSize = 1024;
@@ -1476,7 +1514,8 @@
   function hangUp() {
     st.turnId++;
     accDiscard();                                   // forget accumulated text, cancel segment uploads in flight
-    closeVoiceTurn(true);                           // before the model is dropped (setInCall below)
+    closeVoiceTurn(true);
+    reportCall();
     reportVisibility('end'); st.hidden = null;      // only when hung up while hidden (notification, lost session)
     unlock(); stopWarning(); st.warnBuf = null;     // the black screen never outlives the call
     if (blackBtn) blackBtn.hidden = true;
@@ -1607,6 +1646,5 @@
     blk.leaving = false;
   });
   setState('idle');
-  useDeviceVoice();
   syncChat();
 })();

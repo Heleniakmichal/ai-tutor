@@ -2,7 +2,7 @@
 
 [README po polsku](../README.pl.md) · English: [configuration.md](configuration.md)
 
-Rozpoznawanie mowy w telefonie, Supertonic, worker głosowy, telemetrię i test obciążeniowy opisuje tylko [wersja angielska](configuration.md#supertonic-voice-worker-telemetry-and-load-test).
+Rozpoznawanie i syntezę mowy w telefonie, Supertonic, worker głosowy, telemetrię i test obciążeniowy opisuje tylko [wersja angielska](configuration.md#supertonic-voice-worker-telemetry-and-load-test).
 
 Ustawienia pochodzą ze zmiennych środowiskowych albo z pliku `.env` w repozytorium (`scripts/setup.sh` tworzy go z [`.env.example`](../.env.example);
 prawdziwe zmienne środowiskowe mają pierwszeństwo). Stare nazwy z prototypu nadal działają jako zapasowe.
@@ -14,6 +14,7 @@ prawdziwe zmienne środowiskowe mają pierwszeństwo). Stare nazwy z prototypu n
 | `AI_TUTOR_STATE_DIR` (`AL_VOICE_CALL_STATE`) | `<home>/state` | token dostępu (chmod 600), identyfikator sesji |
 | `AI_TUTOR_MODELS_DIR` (`AL_VOICE_MODELS`) | `<home>/models` | pliki Whisper / Kokoro / Piper |
 | `AI_TUTOR_WEB_DIR` | `<home>/web` | strona |
+| `AI_TUTOR_DEVICE_TTS` | `1` | [synteza mowy w telefonie](configuration.md#speech-synthesis-on-the-phone) (po angielsku); `0` = mówi tylko serwer |
 | `AI_TUTOR_PORT` (`AL_VOICE_CALL_PORT`) | `8765` | port serwera (zawsze tylko 127.0.0.1) |
 | `AI_TUTOR_PUBLIC_MODE` | *(brak)* | `cloudflare` tylko na serwerze opublikowanym przez Cloudflare Tunnel: ostrzejsze zasady logowania, wymaga `AI_TUTOR_PUBLIC_HOST` i backendu `api` ([bezpieczeństwo](security.md#public-mode-behind-a-cloudflare-tunnel)) |
 | `AI_TUTOR_PUBLIC_HOST` | *(brak)* | **zalecane za `tailscale serve`**: nazwa hosta z linku https (`<maszyna>.<tailnet>.ts.net`). Inne nagłówki `Host` dostają **421** (to też utrudnia DNS rebinding); ciasteczko jest `Secure`, gdy host nie jest localhost. Brak = obsługiwany każdy host |

@@ -1,6 +1,7 @@
-// Node test: "Voice on this device". The real app.js, vad.js, turn.js and device-voice.js run together; only the browser
-// is replaced (DOM, microphone, audio output, speech worker, cache, server, clock). Synthesis itself is not run here.
-// Run by tests/test_device_voice.py or directly: node tests/device_voice_test.js [directory with the page's files]
+// Node test: speech synthesis on the device. The real app.js, vad.js, turn.js and device-voice.js run together (in one
+// scenario the real stt-client.js too); only the browser is replaced (DOM, microphone, audio output, the model workers,
+// cache, locks, server, clock). Synthesis itself is not run here.
+// Run by tests/test_device_voice.py or directly: node tests/device_voice_test.js [directory with the page's files] [name]
 const assert = require('assert');
 const path = require('path');
 const WEB = path.resolve(process.argv[2] || path.join(__dirname, '..', 'web'));
@@ -93,37 +94,68 @@ class MediaRecorder {
   static isTypeSupported() { return true; }
   constructor() { this.state = 'inactive'; this.mimeType = 'audio/webm'; }
   start() { this.state = 'recording'; recorders++; }
-  stop() { this.state = 'inactive'; setImmediate(() => { if (this.onstop) this.onstop(); }); }
+  stop() {
+    this.state = 'inactive';
+    setImmediate(() => { if (this.ondataavailable) this.ondataavailable({ data: new Blob([new Uint8Array(4000)]) });
+                         if (this.onstop) this.onstop(); });
+  }
+}
+class OfflineAudioContext {             // what the recognition client decodes a segment with
+  decodeAudioData(bytes, done) {
+    const pcm = new Float32Array(32000).map((_, i) => 0.2 * Math.sin(i / 5));
+    done({ numberOfChannels: 1, getChannelData: () => pcm });
+  }
 }
 
-// ---- the speech worker
+// ---- the model workers (synthesis; in one scenario recognition too)
 let device;                             // what the fake device does: set by page()
 const TAG = { device: 1000, server: 2000 };
 class Worker {
   constructor(url) {
-    if (url !== '/tts-test-worker.js') throw new Error('no clock worker here');
-    this.dead = false; device.workers.push(this);
+    if (url !== '/tts-test-worker.js' && url !== '/stt-worker.js') throw new Error('no clock worker here');
+    this.stt = url === '/stt-worker.js';
+    this.dead = false;
+    if (!this.stt) device.workers.push(this);
   }
   postMessage(m) {
-    device.messages.push(m);
     const reply = (ms, data) => setTimeout(() => { if (!this.dead) this.onmessage({ data: Object.assign({ id: m.id }, data) }); }, ms);
+    if (this.stt) {
+      if (m.type === 'rate') return;
+      if (m.type !== 'run') return reply(100, { type: 'done' });
+      const next = device.heard.shift() || { text: 'hello' };
+      return reply(100, next.error ? { type: 'error', message: next.error } : { type: 'done', text: next.text, ms: 400 });
+    }
+    device.messages.push(m);
+    if (m.type === 'rate') return;
     if (m.type === 'load') {
       reply(device.loadMs, device.loadError ? { type: 'error', code: device.loadError } : { type: 'done', load_ms: device.loadMs, threads: m.threads });
+    } else if (m.type === 'style') {
+      reply(device.styleMs, { type: 'done' });
     } else if (m.type === 'download') {
-      setTimeout(() => { device.cached = true; }, 100); reply(200, { type: 'done' });
+      const total = m.files.reduce((a, f) => a + f.size, 0);
+      reply(device.downloadMs / 2, { type: 'progress', loaded: total / 2 });
+      setTimeout(() => { if (!this.dead) m.files.forEach((f) => device.cache.add(f.url)); }, device.downloadMs - 10);
+      reply(device.downloadMs, { type: 'done' });
     } else if (m.type === 'run') {
-      const n = device.messages.filter((x) => x.type === 'run').length;
-      const what = device.run(m, n);
+      const what = device.run(m, runs().length);
       if (what === 'hang') return;
-      if (what === 'error') return reply(device.synthMs, { type: 'error', code: 'memory' });
-      reply(device.synthMs, { type: 'done', synth_ms: device.synthMs, audio_s: device.audioS, wav: file(device.audioS, TAG.device + n) });
+      if (what !== 'ok') return reply(device.synthMs, { type: 'error', code: what });
+      reply(device.synthMs, { type: 'done', synth_ms: device.synthMs, audio_s: device.audioS, wav: file(device.audioS, TAG.device + runs().length) });
     }
   }
   terminate() { this.dead = true; }
 }
 
 // ---- server
+const BASE = '/tts-test/t/';
+const INFO = {
+  tag: 't', base: BASE, lang: 'en', speed: 0.95, runtime: { module: 'lib/a.mjs', mjs: 'lib/b.mjs', wasm: 'lib/c.wasm' },
+  files: [{ url: BASE + 'lib/c.wasm', size: 15e6 }, { url: BASE + 'model/m.onnx', size: 398e6 }],
+  voices: { F1: { url: BASE + 'model/voice_styles/F1.json', size: 3e5 }, M1: { url: BASE + 'model/voice_styles/M1.json?v=1', size: 3e5 } }
+};
+const VOICES = [{ id: 'supertonic:F1', label: 'Woman 1' }, { id: 'supertonic:M1', label: 'Man 1' }, { id: 'piper:alba', label: 'Alba' }];
 let requests = [], streams = [];
+const everyReport = [];
 function stream(signal) {
   const queue = [], enc = new TextEncoder();
   let wake = null, closed = false;
@@ -144,12 +176,12 @@ async function fetch(url, opts = {}) {
   const json = (d) => ({ ok: true, status: 200, json: async () => d, text: async () => '', arrayBuffer: async () => file(0, 0) });
   const body = typeof opts.body === 'string' && opts.body ? JSON.parse(opts.body) : null;
   requests.push({ url, headers: opts.headers || {}, body });
-  if (url === '/api/voices') return json({ voices: [], end_timeout_ms: 10000 });
+  if (url === '/api/voices') return json({ voices: VOICES, default: 'supertonic:F1', end_timeout_ms: 10000 });
   if (url === '/api/conversation') return { ok: false, status: 404 };
-  if (url === '/api/tts-test') {
-    return json({ tag: 't', base: '/tts-test/t/', files: [{ url: '/tts-test/t/model/x', size: 10 }], total_bytes: 442e6,
-                  runtime: { wasm: { module: 'lib/a' } }, voice: 'F1', lang: 'en', steps: 8, speed: 0.95 });
-  }
+  if (url === '/api/device-voice') return json(INFO);
+  if (url === '/api/stt') return json({ tag: 't', base: '/', model: 'm', files: [], total_bytes: 1 });
+  if (url === '/api/device-voice-report') everyReport.push(body);
+  if (url === '/api/segment-text') return json({ text: body.text, dropped: body.text ? '' : 'empty', stt_ms: body.stt_ms });
   if (url === '/api/context-news' || url === '/api/text-turn') {
     const s = stream(opts.signal); streams.push(s);
     return { ok: true, status: 200, body: s.body };
@@ -162,27 +194,38 @@ async function fetch(url, opts = {}) {
 }
 
 // ---- the page
-let byId, window_;
+let byId, window_, document_, listeners, stt_;
 const $ = (id) => byId[id] || (byId[id] = new El(id));
 const stored = {};
-async function page(settings, options = {}) {
-  timers.clear(); sources = []; requests = []; streams = []; level = 0;
-  device = Object.assign({ cached: true, loadMs: 500, synthMs: 2000, audioS: 1, loadError: '', run: () => 'ok', workers: [],
-                           messages: [], scripts: [] }, options);
+const ALL = () => INFO.files.concat(INFO.voices.F1).map((f) => f.url);
+/* o: stored (localStorage), cached (false = nothing downloaded), tts (false = the server does not offer it),
+ * stt ('fake': the test sets the phases; 'real': stt-client.js), locked (another tab holds the model) + the device */
+async function page(o = {}) {
+  timers.clear(); sources = []; requests = []; streams = []; level = 0; recorders = 0; listeners = {}; stt_ = null;
+  device = Object.assign({ loadMs: 500, synthMs: 2000, audioS: 1, styleMs: 200, downloadMs: 6000, loadError: '',
+                           run: () => 'ok', workers: [], messages: [], scripts: [], heard: [] }, o);
+  device.cache = new Set(o.cached === false ? [] : ALL());
   for (const key of Object.keys(stored)) delete stored[key];
-  Object.assign(stored, settings);
+  Object.assign(stored, o.stored);
   byId = {};
   const head = new El('head');
   head.appendChild = (script) => {
     device.scripts.push(script.src);
-    if (script.src === '/device-voice.js') {
-      setImmediate(() => { window_.TutorDeviceVoice = require(web('device-voice.js')); script.onload(); });
-    }
+    setImmediate(() => {
+      if (script.src === '/device-voice.js') window_.TutorDeviceVoice = require(web('device-voice.js'));
+      else if (script.src === '/stt-client.js' && o.stt === 'real') window_.TutorStt = require(web('stt-client.js'));
+      else if (script.src === '/stt-client.js') {
+        window_.TutorStt = { create: (options) => { stt_ = options; return { setInCall() {}, recognize: async () => ({ location: 'server' }) }; } };
+      }
+      script.onload();
+    });
   };
-  const document = {
-    hidden: false, visibilityState: 'visible', head, documentElement: new El('html'), getElementById: $,
-    createElement: (tag) => new El(tag), addEventListener() {},
-    querySelector: (s) => (s === 'main' ? $('main') : /tutor-context/.test(s) ? { content: '1' } : null)
+  const on = (type, fn) => { (listeners[type] = listeners[type] || []).push(fn); };
+  document_ = {
+    hidden: !!o.hidden, visibilityState: 'visible', head, documentElement: new El('html'), getElementById: $,
+    createElement: (tag) => new El(tag), addEventListener: on,
+    querySelector: (s) => (s === 'main' ? $('main') : /tutor-context/.test(s) ? { content: '1' }
+      : /tutor-tts/.test(s) ? { content: o.tts === false ? '0' : '1' } : /tutor-stt/.test(s) ? { content: o.stt ? '1' : '0' } : null)
   };
   const localStorage = { getItem: (k) => (k in stored ? stored[k] : null), setItem: (k, v) => { stored[k] = String(v); },
                          removeItem: (k) => { delete stored[k]; } };
@@ -190,62 +233,86 @@ async function page(settings, options = {}) {
     const track = { enabled: true, muted: false, readyState: 'live', stop() {} };
     return { getAudioTracks: () => [track], getTracks: () => [track] };
   })();
-  const caches = { has: async () => device.cached, open: async () => ({ match: async () => (device.cached ? {} : undefined) }) };
-  window_ = { AudioContext, MediaRecorder, addEventListener() {}, confirm: () => true,
-              TutorVad: require(web('vad.js')), TutorTurn: require(web('turn.js')), crossOriginIsolated: true };
-  Object.assign(global, { window: window_, document, localStorage, fetch, AudioContext, MediaRecorder, Worker, caches,
-                          history: { state: null }, location: {}, requestAnimationFrame: () => 0, cancelAnimationFrame() {} });
+  const caches = { has: async () => device.cache.size > 0,
+                   open: async () => ({ match: async (url) => (device.cache.has(url) || undefined) }) };
+  const held = new Set(o.locked ? ['ai-tutor-voice'] : []);
+  const locks = { async request(name, options, work) {
+    if (held.has(name)) return work(null);
+    held.add(name);
+    try { return await work({}); } finally { held.delete(name); }
+  } };
+  window_ = { AudioContext, MediaRecorder, Worker, WebAssembly, TransformStream, OfflineAudioContext, ReadableStream, caches,
+              crossOriginIsolated: true, addEventListener: on, confirm: () => true,
+              TutorVad: require(web('vad.js')), TutorTurn: require(web('turn.js')) };
+  Object.assign(global, { window: window_, document: document_, localStorage, fetch, AudioContext, MediaRecorder, Worker,
+                          OfflineAudioContext, caches, history: { state: null }, location: {},
+                          requestAnimationFrame: () => 0, cancelAnimationFrame() {} });
   Object.defineProperty(global, 'navigator', { configurable: true,
-    value: { userAgent: 'node', hardwareConcurrency: 8, mediaDevices: { getUserMedia: async () => media } } });
+    value: { userAgent: 'node', hardwareConcurrency: 8, locks, mediaDevices: { getUserMedia: async () => media } } });
   delete require.cache[require.resolve(web('app.js'))];
   require(web('app.js'));
-  await advance(100);
+  await advance(1200);
 }
 console.warn = () => {};
 const log = console.log;
 console.log = () => {};
 
-const ON = { 'alcall.dv': '1' };
 const sent = (url) => requests.filter((r) => r.url === url);
-const reports = () => sent('/api/device-voice-report').map((r) => r.body);
-const replies = () => reports().filter((r) => r.ev === 'reply');
+const reports = (ev) => sent('/api/device-voice-report').map((r) => r.body).filter((r) => !ev || r.ev === ev);
 const chat = () => $('log').children.map((d) => d.querySelector('.txt').textContent);
 const state = () => $('orb').className.replace('orb ', '');
+const status = () => $('dvStatus').textContent;
+const button = () => ($('dvButton').hidden ? '' : $('dvButton').textContent);
 const played = () => sources.filter((s) => s.buffer.tag).map((s) => s.buffer.tag);
-const runs = () => device.messages.filter((m) => m.type === 'run');
+const messages = (type) => device.messages.filter((m) => m.type === type);
+const runs = () => messages('run');
+const turns = () => sent('/api/context-news');
+const onDevice = () => turns()[turns().length - 1].headers['X-Device-Voice'] === '1';
+const saved = (key) => JSON.parse(stored['alcall.' + key] || 'null');
 async function call() { $('callBtn').onclick(); await advance(800); }
+async function hangUp() { $('callBtn').onclick(); await advance(200); }
 async function ask() { $('newsBtn').onclick(); await advance(20); return streams[streams.length - 1]; }
 const transcript = (voice) => Object.assign({ type: 'transcript', text: 'news?', model: 'sonnet', effort: 'default' },
                                             voice ? { voice } : {});
 const reply = (seq, text) => ({ type: 'reply', seq, text, spoken: true });
+const audio = (seq) => ({ type: 'audio', seq, data: Buffer.from(file(1, 5)).toString('base64') });
 const done = { type: 'done' };
-function answer(s, texts) { s.send(transcript('device'), ...texts.map((t, i) => reply(i, t)), done); s.end(); }
+/* one turn, answered as the server would: text only when asked for, else with its own audio */
+async function turn(texts = ['One sentence here.'], wait = 8000) {
+  const s = await ask();
+  if (onDevice()) s.send(transcript('device'), ...texts.map((t, i) => reply(i, t)), done);
+  else s.send(transcript(), reply(0, texts.join(' ')), audio(0), done);
+  s.end();
+  await advance(wait);
+  assert.strictEqual(state(), 'listening');
+}
+const SEEN = { 'alcall.dvSeen': 't' };
+const record = (fields) => JSON.stringify(Object.assign({ tag: 't' }, fields));
 
 const scenarios = {
-  async 'switched off: nothing is loaded, asked or sent that was not before'() {
-    await page({});
+  async 'a server that does not offer it: nothing is loaded, asked or sent'() {
+    await page({ tts: false });
     await call();
-    const s = await ask();
-    s.send(transcript(), reply(0, 'Hello there.'), { type: 'audio', seq: 0, data: Buffer.from(file(1, 5)).toString('base64') }, done);
-    s.end();
-    await advance(3000);
-    assert.deepStrictEqual(device.scripts.filter((x) => x !== '/stt-client.js'), []);
-    assert.deepStrictEqual(Object.keys(sent('/api/context-news')[0].headers).sort(),
+    await turn();
+    await hangUp();
+    assert.deepStrictEqual(device.scripts, []);
+    assert.deepStrictEqual(Object.keys(turns()[0].headers).sort(),
                            ['Content-Type', 'X-Effort', 'X-Mode', 'X-Model', 'X-Practice', 'X-Voice']);
-    assert.deepStrictEqual(requests.map((r) => r.url).filter((u) => /tts-test|speak|device-voice/.test(u)), []);
+    assert.deepStrictEqual(requests.map((r) => r.url).filter((u) => /speak|device-voice/.test(u)), []);
     assert.deepStrictEqual(played(), [5]);
     assert.strictEqual(device.workers.length, 0);
-    assert.strictEqual(state(), 'listening');
   },
 
-  async 'the reply is spoken here, in order, and the page does not listen in between'() {
-    await page(ON, { synthMs: 2000, audioS: 1 });
+  async 'by default, with the files already there: no tap, loaded with the page, spoken in order without listening'() {
+    await page({ audioS: 1, synthMs: 2000 });       // nothing stored at all: files from the speed test page
+    assert.strictEqual(status(), 'Voice: on this device');
+    assert.strictEqual(button(), '');
+    assert.strictEqual(messages('download').length, 0);
+    const load = messages('load')[0];
+    assert.deepStrictEqual([load.backend, load.threads, load.voice, load.styleUrl], ['wasm', 4, 'F1', INFO.voices.F1.url]);
     await call();
-    assert.strictEqual($('dvStatus').textContent, 'Voice: on this device');
-    const load = device.messages[0];
-    assert.deepStrictEqual([load.type, load.backend, load.threads], ['load', 'wasm', 4]);
     const s = await ask();
-    assert.strictEqual(sent('/api/context-news')[0].headers['X-Device-Voice'], '1');
+    assert(onDevice());
     const before = recorders;
     s.send(transcript('device'), reply(0, 'Well, that is nice,'), reply(1, 'and here is the rest of it.'));
     await advance(100);
@@ -258,198 +325,415 @@ const scenarios = {
     s.send(done); s.end();
     level = 0.2;                                              // the tutor's voice in the microphone, all along
     await advance(1500);                                      // between the pieces: nothing plays, the second is not ready
-    assert.strictEqual(played().length, 1);
     assert.strictEqual(state(), 'speaking');
     assert.strictEqual(recorders, before);
     level = 0;
     await advance(3000);
     assert.deepStrictEqual(played(), [1001, 1002]);
     assert.strictEqual(state(), 'listening');
-    assert.strictEqual(sent('/api/segment').length, 0);
     assert.deepStrictEqual(chat().slice(-1), ['Well, that is nice, and here is the rest of it.']);
     assert.strictEqual(sent('/api/speak').length, 0);
-    const r = replies();
-    assert.strictEqual(r.length, 1);
-    assert.deepStrictEqual([r[0].steps, r[0].pieces, r[0].synth_ms, r[0].audio_ms, r[0].fallback, r[0].interrupted, r[0].cold],
-                           [5, 2, [2000, 2000], [1000, 1000], 0, 0, 0]);
-    assert(r[0].first_sound_ms >= 2000 && r[0].first_sound_ms < 2200, String(r[0].first_sound_ms));
-    // the second piece was ready 2000 ms after the first; the first had played for 1000 ms and had 80 ms of pause
-    assert(r[0].gap_ms > 850 && r[0].gap_ms < 1000, String(r[0].gap_ms));
-    assert.match($('dvStatus').textContent, /first sound after 2\.\d s/);
-    for (const v of Object.values(r[0])) assert(typeof v !== 'string' || v === 'reply');   // numbers only
+    const r = reports('reply')[0];
+    assert.deepStrictEqual([r.steps, r.pieces, r.synth_ms, r.audio_ms, r.fallback, r.interrupted, r.cold],
+                           [5, 2, [2000, 2000], [1000, 1000], 0, 0, 1]);
+    assert(r.first_sound_ms >= 2000 && r.first_sound_ms < 2200, String(r.first_sound_ms));
+    assert(r.gap_ms > 850 && r.gap_ms < 1000, String(r.gap_ms));
+    assert.match(status(), /first sound after 2\.\d s/);
+    await hangUp();
+    assert.deepStrictEqual(reports('call'), [{ ev: 'call', path: 'device', device_replies: 1, server_replies: 0,
+                                               mixed_replies: 0, steps: 5 }]);
+    assert(!device.workers[0].dead, 'the model stays for the next call, like recognition');
   },
 
-  async 'the steps can be changed between replies of one call'() {
-    await page(ON, { synthMs: 100 });
+  async 'first visit after the sign-in notice: downloads by itself, the server speaks meanwhile, then the device'() {
+    await page({ cached: false, stored: SEEN, downloadMs: 9000 });
+    assert.match(status(), /on the server \(downloading it once, \d+ of 413 MB; then this device speaks\)/);
+    assert.strictEqual(button(), '');
+    assert.strictEqual($('dvNote').hidden, false);
     await call();
-    for (const steps of ['8', '3']) {
-      $('dvSteps').value = steps; $('dvSteps').onchange();
-      answer(await ask(), ['One sentence here.']);
-      await advance(2000);
-    }
-    assert.deepStrictEqual(runs().map((m) => m.steps), [8, 3]);
-    assert.deepStrictEqual(replies().map((r) => r.steps), [8, 3]);
-    assert.strictEqual(stored['alcall.dvsteps'], '3');
-    assert.strictEqual(device.messages.filter((m) => m.type === 'load').length, 1);
+    assert.match(status(), /slowly during the call/);
+    assert.deepStrictEqual(messages('rate').map((m) => m.bytesPerSecond), [0, 250000]);
+    await turn();
+    assert(!onDevice());
+    assert.deepStrictEqual(played(), [5]);                    // never silent: the server's audio
+    await advance(3000);
+    assert.strictEqual(status(), 'Voice: on this device');
+    assert.deepStrictEqual(messages('download')[0].files.map((f) => f.url), ALL());
+    await turn();
+    assert(onDevice(), 'from a following reply the device speaks');
+    await hangUp();
+    const c = reports('call')[0];
+    assert.deepStrictEqual([c.path, c.device_replies, c.server_replies, c.why], ['mixed', 1, 1, 'downloading']);
   },
 
-  async 'a server that ignores the header is not spoken twice'() {
-    await page(ON);
+  async 'never announced on this device: size and licence first, nothing until Continue'() {
+    await page({ cached: false });
+    assert.strictEqual(button(), 'Continue');
+    assert.match(status(), /on the server for now.*one-time download/);
+    assert.strictEqual($('dvNote').hidden, false);
+    assert.strictEqual(String($('dvSize').textContent), '413');
+    assert.strictEqual($('dvLicence').href, BASE + 'model/LICENSE');
+    assert.strictEqual(device.messages.length, 0);
+    await call(); await turn(); await hangUp();
+    assert.strictEqual(device.messages.length, 0);
+    assert.deepStrictEqual([reports('call')[0].path, reports('call')[0].why], ['server', 'consent']);
+    await $('dvButton').onclick(); await advance(8000);
+    assert.strictEqual(status(), 'Voice: on this device');
+    assert.strictEqual(stored['alcall.dvSeen'], 't');
+  },
+
+  async 'synthesis waits for recognition, and gives way while recognition is set up again'() {
+    await page({ stt: 'fake' });
+    assert.match(status(), /waiting until speech recognition is set up/);
+    assert.strictEqual(device.workers.length, 0);
+    for (const phase of ['loading', 'testing', 'waiting']) stt_.onPhase(phase);
+    await advance(500);
+    assert.strictEqual(device.workers.length, 0);
+    stt_.onPhase('ready'); await advance(1000);
+    assert.strictEqual(status(), 'Voice: on this device');
+    stt_.onPhase('loading'); await advance(100);
+    assert(device.workers[0].dead, 'no second model beside a loading one');
+    stt_.onPhase('ready'); await advance(1000);
+    assert.strictEqual(messages('load').length, 2);
+
+    device.synthMs = 3000;                                    // ... also in the middle of a reply
     await call();
     const s = await ask();
-    s.send(transcript(), reply(0, 'Old server.'), { type: 'audio', seq: 0, data: Buffer.from(file(1, 5)).toString('base64') }, done);
-    s.end();
-    await advance(4000);
-    assert.deepStrictEqual(played(), [5]);
-    assert.strictEqual(runs().length, 0);
-    assert.strictEqual(replies().length, 0);
+    s.send(transcript('device'), reply(0, 'First.'), reply(1, 'Second.'), done); s.end();
+    await advance(500);
+    stt_.onPhase('loading'); await advance(8000);
+    assert.deepStrictEqual(played(), [2001, 2002]);           // the server finishes the reply
     assert.strictEqual(state(), 'listening');
+    await hangUp();
+    assert.deepStrictEqual([reports('call')[0].path, reports('call')[0].why], ['server', 'waiting']);
+    assert.strictEqual(reports('error').length, 0, 'dropping the model on purpose is not a failure');
+    assert.strictEqual(stored['alcall.dvOff'], undefined);
   },
 
-  async 'synthesis fails: the rest of the reply and of the call is in the server voice'() {
-    await page(ON, { synthMs: 300, run: (m, n) => (n === 2 ? 'error' : 'ok') });
+  async 'a device too weak for recognition is not asked to synthesise, and downloads nothing'() {
+    await page({ stt: 'fake', cached: false, stored: SEEN });
+    stt_.onPhase('failed'); await advance(1000);
+    assert.match(status(), /too weak/);
+    assert.strictEqual(device.messages.length, 0);
+    await call(); await turn(); await hangUp();
+    assert.deepStrictEqual([reports('call')[0].path, reports('call')[0].why], ['server', 'weak']);
+  },
+
+  async 'recognition runs out of memory beside the voice: the voice goes, recognition stays on the device'() {
+    await page({ stt: 'real', stored: { 'alcall.sttTest': record({ ok: true }) } });
+    await advance(1000);
+    assert.strictEqual($('sttStatus').textContent, 'Speech recognition: on this device');
+    assert.strictEqual(status(), 'Voice: on this device');
     await call();
-    answer(await ask(), ['First sentence.', 'Second sentence.', 'Third sentence.']);
-    await advance(6000);
+    device.heard.push({ error: 'RangeError: Out of memory' });
+    level = 0.2; await advance(900); level = 0; await advance(2000);
+    assert.match(status(), /on the server \(not enough memory\)/);
+    assert.strictEqual($('sttStatus').textContent, 'Speech recognition: on this device');
+    assert.strictEqual(saved('dvOff').why, 'memory');
+    assert.strictEqual(saved('sttTest').ok, true);
+    assert(device.workers.every((w) => w.dead));
+    level = 0.2; await advance(900); level = 0; await advance(2000);
+    assert.strictEqual(sent('/api/segment-text').length, 1, 'the next part is recognised here again');
+    assert.strictEqual(sent('/api/segment').length, 1);       // only the part that failed went to the server
+  },
+
+  async 'the model does not fit: remembered, shown, and a way to try again'() {
+    await page({ loadError: 'memory' });
+    assert.match(status(), /on the server \(not enough memory\)/);
+    assert.strictEqual(button(), 'Try this device again');
+    assert.deepStrictEqual(reports().map((r) => [r.ev, r.stage, r.code]), [['error', 'load', 'memory'], ['off', undefined, 'memory']]);
+    const kept = Object.assign({}, stored);
+    await page({ stored: kept });
+    assert.strictEqual(device.workers.length, 0, 'not loaded again on the next visit');
+    await call(); await turn(); await hangUp();
+    assert.deepStrictEqual([reports('call')[0].path, reports('call')[0].why], ['server', 'memory']);
+    await $('dvButton').onclick(); await advance(1000);
+    assert.strictEqual(status(), 'Voice: on this device');
+    assert.strictEqual(stored['alcall.dvOff'], undefined);
+  },
+
+  async 'a load that fails for the network is not held against the device'() {
+    await page({ loadError: 'runtime' });
+    assert.match(status(), /its program did not load/);
+    assert.strictEqual(button(), 'Try again');
+    assert.strictEqual(stored['alcall.dvOff'], undefined);
+  },
+
+  async 'a new model version forgets the old verdict'() {
+    await page({ stored: { 'alcall.dvOff': JSON.stringify({ tag: 'older', why: 'slow' }) } });
+    assert.strictEqual(status(), 'Voice: on this device');
+  },
+
+  async 'one page death is forgiven, a second is not; a good call clears the first'() {
+    await page({ stored: { 'alcall.dvBusy': 'load' } });
+    assert.strictEqual(status(), 'Voice: on this device', 'tried once more');
+    assert.strictEqual(saved('dvCrashes').n, 1);
+    assert.deepStrictEqual(reports('error'), [{ ev: 'error', stage: 'load', code: 'page_died' }]);
+    await call(); await turn(); await hangUp();
+    assert.strictEqual(stored['alcall.dvCrashes'], undefined);
+
+    await page({ stored: { 'alcall.dvBusy': 'synth', 'alcall.dvCrashes': record({ n: 1 }) } });
+    assert.match(status(), /the page closed while it was running/);
+    assert.strictEqual(button(), 'Try this device again');
+    assert.strictEqual(device.workers.length, 0);
+    assert.strictEqual(saved('dvOff').why, 'page_died');
+    assert(chat().some((t) => /closed again/.test(t)));
+  },
+
+  async 'only a working model leaves a marker: an idle or closed page counts nothing'() {
+    await page({ loadMs: 5000 });
+    assert.strictEqual(stored['alcall.dvBusy'], 'load');
+    listeners.pagehide.forEach((fn) => fn({}));               // closed normally while loading
+    assert.strictEqual(stored['alcall.dvBusy'], undefined);
+    await page({ synthMs: 3000 });
+    assert.strictEqual(stored['alcall.dvBusy'], undefined);   // loaded and idle
+    await call();
+    const s = await ask();
+    s.send(transcript('device'), reply(0, 'One.'), done); s.end();
+    await advance(100);
+    assert.strictEqual(stored['alcall.dvBusy'], 'synth');
+    await advance(5000);
+    assert.strictEqual(stored['alcall.dvBusy'], undefined);
+  },
+
+  async 'a sentence fails: the server finishes the reply, the model restarts; twice in a row and the server stays'() {
+    const bad = new Set([2]);
+    await page({ synthMs: 300, run: (m, n) => (bad.has(n) ? 'synth' : 'ok') });
+    await call();
+    await turn(['First sentence.', 'Second sentence.', 'Third sentence.']);
     assert.deepStrictEqual(played(), [1001, 2001, 2002]);
     assert.deepStrictEqual(sent('/api/speak').map((r) => r.body.text), ['Second sentence.', 'Third sentence.']);
-    assert.strictEqual(state(), 'listening');
-    assert(chat().some((t) => /server voice is used for the rest of this call/.test(t)));
-    assert.match($('dvStatus').textContent, /on the server \(not enough memory\)/);
-    assert.deepStrictEqual([replies()[0].fallback, replies()[0].pieces], [1, 3]);
-    assert.deepStrictEqual(reports().filter((r) => r.ev === 'error'), [{ ev: 'error', stage: 'synth', code: 'memory' }]);
+    assert(chat().some((t) => /while it restarts/.test(t)));
+    assert.strictEqual(status().startsWith('Voice: on this device'), true);
+    await turn();                                             // a good one: the count starts again
+    assert(onDevice());
+    assert.deepStrictEqual(reports('reply').map((r) => r.fallback), [1, 0]);
+    bad.add(runs().length + 1);
+    await turn();
+    bad.add(runs().length + 1);
+    await turn();
+    assert.match(status(), /on the server \(it failed\)/);
+    assert.strictEqual(button(), 'Try this device again');
+    assert.strictEqual(stored['alcall.dvOff'], undefined, 'for this visit only');
+    await turn();
+    assert(!onDevice());
+    await hangUp();
+    const c = reports('call')[0];
+    assert.deepStrictEqual([c.path, c.device_replies, c.server_replies, c.mixed_replies], ['mixed', 1, 3, 1]);
+    assert.strictEqual(c.why, 'synth,loading');           // failed, and once asked while it was restarting
+  },
+
+  async 'a reply that fell back stays in the server voice, also when the model is ready again before its end'() {
+    await page({ synthMs: 300, run: (m, n) => (n === 1 ? 'synth' : 'ok') });
+    await call();
+    const s = await ask();
+    s.send(transcript('device'), reply(0, 'First sentence.'));
+    await advance(3000);
+    assert.strictEqual(status().startsWith('Voice: on this device'), true, 'the model has restarted');
+    s.send(reply(1, 'Second sentence.'), done); s.end();
+    await advance(5000);
+    assert.deepStrictEqual(played(), [2001, 2002]);
+    assert.strictEqual(runs().length, 1);
+    await turn();
+    assert(onDevice(), 'the following reply is on the device again');
+    assert.deepStrictEqual(played().slice(-1), [1002]);
+  },
+
+  async 'out of memory while speaking: the server finishes the reply, and it is remembered'() {
+    await page({ synthMs: 300, run: () => 'memory' });
+    await call();
+    await turn(['First sentence.', 'Second sentence.']);
+    assert.deepStrictEqual(played(), [2001, 2002]);
+    assert.strictEqual(saved('dvOff').why, 'memory');
+    assert.strictEqual(button(), 'Try this device again');
     assert(device.workers.every((w) => w.dead));
-    await ask();
-    assert.strictEqual(sent('/api/context-news')[1].headers['X-Device-Voice'], undefined);
-    // the next call tries again
-    $('callBtn').onclick(); await advance(100); await call();
-    await ask();
-    assert.strictEqual(sent('/api/context-news')[2].headers['X-Device-Voice'], '1');
+  },
+
+  async 'a failure while the page is hidden is not counted'() {
+    await page({ synthMs: 300, run: (m, n) => (n === 1 ? 'memory' : 'ok') });
+    await call();
+    document_.hidden = true;
+    await turn();
+    assert.deepStrictEqual(played(), [2001]);
+    assert.strictEqual(stored['alcall.dvOff'], undefined);
+    document_.hidden = false; listeners.visibilitychange.forEach((fn) => fn({})); await advance(1000);
+    await turn();
+    assert(onDevice());
   },
 
   async 'synthesis hangs: the server voice takes over, the call is not stuck'() {
-    await page(ON, { run: () => 'hang' });
+    await page({ run: () => 'hang' });
     await call();
-    answer(await ask(), ['A sentence that never comes.']);
+    const s = await ask();
+    s.send(transcript('device'), reply(0, 'A sentence that never comes.'), done); s.end();
     await advance(29000);
     assert.strictEqual(state(), 'thinking');
     await advance(3000);
     assert.deepStrictEqual(played(), [2001]);
     assert.strictEqual(state(), 'listening');
-    assert.strictEqual(reports().filter((r) => r.ev === 'error')[0].code, 'timeout');
+    assert.strictEqual(reports('error')[0].code, 'timeout');
   },
 
-  async 'the model cannot load: the server voice, shown'() {
-    await page(ON, { loadError: 'memory' });
+  async 'hopelessly slow: two slow replies in a row, not counting the first, move to the server for good'() {
+    await page({ audioS: 4, synthMs: 12000 });                // three times the length of the audio
     await call();
-    assert.match($('dvStatus').textContent, /on the server \(not enough memory\)/);
-    await ask();
-    assert.strictEqual(sent('/api/context-news')[0].headers['X-Device-Voice'], undefined);
+    await turn(undefined, 20000);                             // the first after a load does not count
+    await turn(undefined, 20000);
+    assert(onDevice());
+    assert.strictEqual(saved('dvSlow').n, 1);
+    await turn(undefined, 20000);
+    assert.match(status(), /too slow for it/);
+    assert.strictEqual(saved('dvOff').why, 'slow');
+    await turn(undefined, 20000);
+    assert(!onDevice());
+    await hangUp();
+    assert.deepStrictEqual([reports('call')[0].path, reports('call')[0].why], ['mixed', 'slow']);
+    assert.strictEqual(button(), 'Try this device again');
   },
 
-  async 'the model fails to load after the turn was sent as text only: still spoken'() {
-    await page(ON, { loadMs: 5000, loadError: 'model_load' });
+  async 'a phone at 1.2 times the audio length never trips it, nor one slow reply now and then'() {
+    await page({ audioS: 4, synthMs: 4800 });
     await call();
-    answer(await ask(), ['Said before the model was ready.']);
-    assert.strictEqual(sent('/api/context-news')[0].headers['X-Device-Voice'], '1');
-    await advance(8000);
-    assert.deepStrictEqual(played(), [2001]);
+    for (let i = 0; i < 6; i++) await turn(undefined, 12000);
+    for (const synthMs of [12000, 4800, 12000, 4800]) { device.synthMs = synthMs; await turn(undefined, 20000); }
+    assert(onDevice());
+    assert.strictEqual(stored['alcall.dvOff'], undefined);
+  },
+
+  async 'a voice that only the server has: no download; a Supertonic voice is heard on the device'() {
+    await page({ cached: false, stored: Object.assign({ 'alcall.voice': 'piper:alba' }, SEEN) });
+    assert.match(status(), /the chosen voice is only there/);
+    assert.strictEqual(device.messages.length, 0);
+    assert.deepStrictEqual($('voice').children.map((o) => o.textContent),
+                           ['Woman 1 (default)', 'Man 1', 'Alba · server only']);
+    await call(); await turn(); await hangUp();
+    assert.deepStrictEqual([reports('call')[0].path, reports('call')[0].why], ['server', 'voice']);
+    $('voice').value = 'supertonic:M1'; $('voice').onchange(); await advance(8000);
+    assert.strictEqual(status(), 'Voice: on this device');
+    assert.strictEqual(messages('download')[0].files.slice(-1)[0].url, INFO.voices.M1.url);
+    assert.strictEqual(messages('load')[0].voice, 'M1');
+  },
+
+  async 'another Supertonic voice loads its style only; the server speaks until it has'() {
+    await page({ styleMs: 3000 });
+    await call();
+    $('voice').value = 'supertonic:M1'; $('voice').onchange(); await advance(100);
+    assert.match(status(), /loading the chosen voice/);
+    await turn(undefined, 2000);
+    assert(!onDevice());
+    await advance(2000);
+    await turn();
+    assert(onDevice());
+    assert.deepStrictEqual(messages('style').map((m) => m.url), [INFO.voices.M1.url]);
+    assert.strictEqual(messages('load').length, 1);
+    await hangUp();
+    assert.strictEqual(reports('call')[0].why, 'loading');
+  },
+
+  async 'the steps can be changed between replies of one call'() {
+    await page({ synthMs: 100 });
+    await call();
+    for (const steps of ['8', '3']) { $('dvSteps').value = steps; $('dvSteps').onchange(); await turn(); }
+    assert.deepStrictEqual(runs().map((m) => m.steps), [8, 3]);
+    assert.deepStrictEqual(reports('reply').map((r) => r.steps), [8, 3]);
+    assert.strictEqual(stored['alcall.dvsteps'], '3');
+    assert.strictEqual(messages('load').length, 1);
+  },
+
+  async 'a server that ignores the header is not spoken twice'() {
+    await page({});
+    await call();
+    const s = await ask();
+    s.send(transcript(), reply(0, 'Old server.'), audio(0), done); s.end();
+    await advance(4000);
+    assert.deepStrictEqual(played(), [5]);
+    assert.strictEqual(runs().length, 0);
+    assert.strictEqual(reports('reply').length, 0);
     assert.strictEqual(state(), 'listening');
-    assert.strictEqual(replies()[0].cold, 1);
   },
 
-  async 'interrupt, hang-up and mute'() {
-    await page(Object.assign({ 'alcall.barge': '1' }, ON), { synthMs: 1000, audioS: 5 });
+  async 'interrupt, mute, hang-up and new conversation'() {
+    await page({ stored: { 'alcall.barge': '1' }, synthMs: 1000, audioS: 5 });
     await call();
-    answer(await ask(), ['The first one.', 'The second one.', 'The third one.']);
+    let s = await ask();
+    s.send(transcript('device'), reply(0, 'The first one.'), reply(1, 'The second one.'), reply(2, 'The third one.'), done); s.end();
     await advance(1500);
     assert.strictEqual(state(), 'speaking');
     $('muteBtn').onclick(); await advance(100); $('muteBtn').onclick(); await advance(100);     // playback goes on
     assert.strictEqual(state(), 'speaking');
-    level = 0.5; await advance(600); level = 0;                 // barge-in
+    level = 0.5; await advance(600); level = 0;               // barge-in
     assert.strictEqual(state(), 'hearing');
-    assert(sources.every((s) => s.stopped || s.done));
-    assert.deepStrictEqual(replies().map((r) => [r.interrupted, r.pieces]), [[1, 2]]);
+    assert(sources.every((x) => x.stopped || x.done));
+    assert.deepStrictEqual(reports('reply').map((r) => [r.interrupted, r.pieces]), [[1, 2]]);
     await advance(8000);
     assert.strictEqual(played().length, 2);                   // nothing of that reply comes later
     assert.strictEqual(sent('/api/speak').length, 0);
 
-    // hang-up while a sentence is being made; the next call's first reply does not wait for or play the old one
-    await page(ON, { synthMs: 3000 });
+    await page({ synthMs: 3000 });                            // hang up while a sentence is being made
     await call();
-    answer(await ask(), ['Never heard.', 'Nor this.']);
+    s = await ask();
+    s.send(transcript('device'), reply(0, 'Never heard.'), reply(1, 'Nor this.'), done); s.end();
     await advance(500);
-    $('callBtn').onclick(); await advance(10000);
+    await hangUp(); await advance(10000);
     assert.strictEqual(played().length, 0);
     assert.strictEqual(runs().length, 1);
-    assert(device.workers.every((w) => w.dead), 'the model is freed at hang-up');
-    assert.deepStrictEqual(replies().map((r) => [r.interrupted, r.pieces]), [[1, 0]]);
     assert.strictEqual(state(), 'idle');
     assert.strictEqual(stored['alcall.dvBusy'], undefined);
-    await call();
-    answer(await ask(), ['Heard.']);
-    await advance(6000);
+    await call(); await turn();
     assert.strictEqual(played().length, 1);
-    assert.strictEqual(state(), 'listening');
-  },
 
-  async 'new conversation while a reply is being spoken'() {
-    await page(ON, { synthMs: 1000, audioS: 4 });
+    await page({ synthMs: 1000, audioS: 4 });                 // new conversation while a reply is spoken
     await call();
-    answer(await ask(), ['One.', 'Two.']);
+    s = await ask();
+    s.send(transcript('device'), reply(0, 'One.'), reply(1, 'Two.'), done); s.end();
     await advance(1500);
     $('resetBtn').onclick(); await advance(6000);
     assert.strictEqual(played().length, 1);
     assert.strictEqual(state(), 'listening');
-    assert.strictEqual(replies()[0].interrupted, 1);
+    assert.strictEqual(reports('reply')[0].interrupted, 1);
   },
 
-  async 'files missing: said, offered, downloaded, then used'() {
-    await page(ON, { cached: false });
-    await call();
-    assert.strictEqual($('dvGet').hidden, false);
-    assert.strictEqual($('dvGet').textContent, 'Download about 442 MB');
-    assert.strictEqual($('dvNote').hidden, false);
-    assert.strictEqual(device.workers.length, 0);             // nothing is downloaded without a tap
-    await ask();
-    assert.strictEqual(sent('/api/context-news')[0].headers['X-Device-Voice'], undefined);
-    streams[0].end(); await advance(500);
-    $('dvGet').onclick(); await advance(2000);
-    assert.strictEqual($('dvStatus').textContent, 'Voice: on this device');
-    assert.strictEqual($('dvGet').hidden, true);
-    assert.deepStrictEqual(device.messages.map((m) => m.type), ['download', 'load']);
-    await ask();
-    assert.strictEqual(sent('/api/context-news')[1].headers['X-Device-Voice'], '1');
-    // deleted on the speed test page: the next call says so instead of failing
-    $('callBtn').onclick(); await advance(100); device.cached = false; await call();
-    assert.strictEqual($('dvGet').hidden, false);
-  },
-
-  async 'switched on during a call, and off again'() {
-    await page({});
-    await call();
-    assert.strictEqual($('dvBox').hidden, false);             // (the fake page starts with every element shown)
-    $('dvOn').checked = true; $('dvOn').onchange(); await advance(1500);
-    assert.strictEqual($('dvStatus').textContent, 'Voice: on this device');
-    $('dvOn').checked = false; $('dvOn').onchange(); await advance(100);
-    assert.strictEqual($('dvBox').hidden, true);
-    assert(device.workers.every((w) => w.dead));
-    await ask();
-    assert.strictEqual(sent('/api/context-news')[0].headers['X-Device-Voice'], undefined);
-  },
-
-  async 'the page died while the model ran: switched off, and said'() {
-    await page(Object.assign({ 'alcall.dvBusy': 'synth' }, ON));
-    assert.strictEqual($('dvOn').checked, false);
-    assert.strictEqual(stored['alcall.dv'], '0');
-    assert.deepStrictEqual(reports(), [{ ev: 'error', stage: 'synth', code: 'page_died' }]);
-    assert(chat().some((t) => /switched off/.test(t)));
-    await call();
+  async 'another tab holds the model: the server voice, and its marker is left alone'() {
+    await page({ locked: true, stored: { 'alcall.dvBusy': 'synth' } });
+    assert.match(status(), /another tab is using it/);
+    assert.strictEqual(button(), 'Try again');
     assert.strictEqual(device.workers.length, 0);
+    assert.strictEqual(stored['alcall.dvBusy'], 'synth');
+    assert.strictEqual(reports().length, 0);
   },
 
-  async 'the timeouts and pauses'() {
+  async 'a page opened in the background loads the model only when it is looked at'() {
+    await page({ hidden: true });
+    assert.strictEqual(device.workers.length, 0);
+    document_.hidden = false; listeners.visibilitychange.forEach((fn) => fn({})); await advance(1000);
+    assert.strictEqual(status(), 'Voice: on this device');
+  },
+
+  async 'the decisions'() {
     const dv = require(web('device-voice.js'));
+    const s = { started: true, recognition: 'ready', voice: 'F1', files: true, seen: false, hidden: false, inCall: false };
+    const decide = (changes) => dv.decide(Object.assign({}, s, changes));
+    assert.strictEqual(decide({}), 'load');                                     // the default: no choice to make
+    assert.strictEqual(decide({ loaded: true }), 'ready');
+    assert.strictEqual(decide({ files: false }), 'consent');
+    assert.strictEqual(decide({ files: false, seen: true }), 'download');
+    assert.strictEqual(decide({ voice: null }), 'server_voice');
+    assert.strictEqual(decide({ voice: undefined }), 'starting');
+    assert.strictEqual(decide({ hidden: true }), 'later');
+    assert.strictEqual(decide({ hidden: true, inCall: true }), 'load');
+    for (const [k, v] of Object.entries({ unsupported: true, unavailable: true, verdict: 'slow', broken: 'synth', error: 'download' })) {
+      assert.strictEqual(decide({ [k]: v, loaded: true }), { verdict: 'failed' }[k] || k);
+    }
+    for (const phase of ['starting', 'loading', 'downloading', 'waiting', 'testing']) assert.strictEqual(decide({ recognition: phase }), 'waiting');
+    for (const phase of ['failed', 'broken']) assert.strictEqual(decide({ recognition: phase, loaded: true }), 'weak');
+    for (const phase of ['ready', 'unsupported', 'error', 'off']) assert.strictEqual(dv.recognitionGate(phase), 'go');
+
+    assert.deepStrictEqual([dv.SLOW_RATIO, dv.SLOW_REPLIES, dv.MAX_CRASHES], [2, 2, 2]);
+    assert.strictEqual(dv.slowStep(0, [9000], [4000]), 1);                      // 2.25 times
+    assert.strictEqual(dv.slowStep(1, [8000], [4000]), 0);                      // 2.0 is not "slower than 2"
+    assert.strictEqual(dv.slowStep(1, [4800], [4000]), 0);                      // the owner's phone: about 1.2
+    assert.strictEqual(dv.slowStep(1, [9000], [2000]), 1);                      // too short to say anything
+    assert.strictEqual(dv.slowStep(0, [9000, 3000], [2000, 4000]), 0);          // the whole reply, not one sentence
     assert.strictEqual(dv.synthTimeoutMs('short'), 30000);
     assert.strictEqual(dv.synthTimeoutMs('x'.repeat(200)), 60000);
     assert.deepStrictEqual([2, 5, 6, 8, 32].map(dv.threadsFor), [1, 3, 3, 4, 4]);
@@ -459,10 +743,12 @@ const scenarios = {
 
 (async () => {
   const only = process.argv[3];
-  let failed = 0;
+  let failed = 0, passed = 0;
   for (const [name, run] of Object.entries(scenarios)) {
     if (only && !name.startsWith(only)) continue;
-    try { await run(); log('ok   ' + name); } catch (e) { failed++; log('FAIL ' + name + '\n' + e.stack); }
+    try { await run(); passed++; log('ok   ' + name); } catch (e) { failed++; log('FAIL ' + name + '\n' + e.stack); }
   }
+  log('REPORTS ' + JSON.stringify(everyReport));
+  if (!failed) log(`device voice page ok ${passed}`);
   process.exit(failed ? 1 : 0);
 })();

@@ -17,13 +17,27 @@ screen (about 900 px and up, or a phone held sideways) the conversation is on th
 | **End phrase** | the phrase that sends your turn ([below](#how-to-end-your-turn-the-end-phrase)); empty = the server's `AI_TUTOR_END_PHRASE` |
 | **Restart server** | restarts the server on the computer (confirm dialog; about 20 s; systemd service only). See [Operations](operations.md) |
 | **Send** / **Clear** | appear while something is waiting to be sent: send it now / throw it away |
-| **Voice** | the installed Kokoro/Piper voices (default `kokoro:af_heart`); remembered per browser |
+| **Voice** | the installed Kokoro/Piper/Supertonic voices (default `kokoro:af_heart`); remembered per browser. Where the page speaks the replies itself, voices marked **server only** are spoken by the computer |
+| **Voice steps on this device** | only for [speech on this device](#who-speaks-the-reply): 3 (faster, rougher), **5** (default) or 8; applies from the next reply |
 | **Speed** | server-side: `AI_TUTOR_SPEED` (default 0.95; 1.0 = model default) |
 | **Let me interrupt the tutor** | speak over the tutor to stop it (use headphones; off by default; experimental) |
 | **New conversation** | asks first, then removes the messages from the page and starts a fresh OpenCode session ([reload](#reload-and-starting-over)). With [saved conversations](configuration.md#saved-conversations-and-notes-api-backend-with-postgres) it asks nothing: the previous one is kept |
 | **Chats** (top of the page) | only with a database: the saved conversations (open, continue, delete, delete all, new) |
 | **Sign out** | asks first, then signs this browser out, removes the stored messages and ends the conversation for the tutor |
 | **What's new in my project?** | only visible with a context project: the tutor looks at the folder and summarises recent changes |
+
+## Who speaks the reply
+
+Where the computer offers it ([configuration](configuration.md#speech-synthesis-on-the-phone)), your device speaks the
+tutor's replies itself. The computer's voice speaks until the device is ready, and whenever it cannot. The line under
+the call buttons says which of the two it is, and why.
+
+* **First time:** about 414 MB, once. The sign-in page says so and shows the licence; the download then starts by itself.
+  A browser that was signed in before shows the size, the licence and a **Continue** button on the call page, and
+  downloads nothing until you tap it. It does not check for mobile data, so use Wi-Fi if that matters.
+* **Later:** nothing to do. The model is loaded when the page opens, which takes a few seconds.
+* **Try this device again** appears when the browser has remembered that the device cannot (not enough memory, too slow,
+  or the page closed twice while the voice was running).
 
 ## Reload and starting over
 
