@@ -60,6 +60,16 @@
       <button id="clearBtn" class="btn clear">Clear</button>
     </section>
 
+    <section id="dvBox" class="sttbox" hidden>
+      <span id="dvStatus" aria-live="polite"></span>
+      <button id="dvGet" class="link" hidden></button>
+      <progress id="dvBar" hidden></progress>
+      <small id="dvNote" hidden>About <span id="dvSize">440</span> MB, downloaded once and kept on this device; use Wi-Fi.
+        The Supertonic 3 model is by Supertone Inc., under the BigScience Open RAIL-M
+        <a id="dvLicence" target="_blank" rel="noopener">licence</a>: its use restrictions (paragraph 5, Attachment A) apply
+        to you and to anyone you give it to. The speed test page can delete it.</small>
+    </section>
+
     <section id="sttBox" class="sttbox" hidden>
       <span id="sttStatus" aria-live="polite">Speech recognition: on the server</span>
       <button id="sttChange" class="link" hidden></button>
@@ -96,6 +106,14 @@
       </label>
       <label class="sel">End phrase <small>(say it to send your turn)</small>
         <input type="text" id="phrase" maxlength="80" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="that's over for now">
+      </label>
+      <label class="check"><input type="checkbox" id="dvOn"> Voice on this device <small>(experimental)</small></label>
+      <label class="sel">Voice steps on this device <small>(fewer = faster, rougher)</small>
+        <select id="dvSteps">
+          <option value="8">8 (as the server)</option>
+          <option value="5" selected>5</option>
+          <option value="3">3</option>
+        </select>
       </label>
       <label class="check"><input type="checkbox" id="barge"> Let me interrupt the tutor <small>(use headphones)</small></label>
       <label class="check"><input type="checkbox" id="anim"> Voice animation</label>

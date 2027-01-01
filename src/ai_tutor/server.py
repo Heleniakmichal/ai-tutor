@@ -41,6 +41,9 @@ SECURITY MODEL (this controls an agent that can read files on this machine):
     the page was hidden (same auth, same-origin, small body, rate limited; nothing else from it reaches the log);
   * the speed test page /tts-test (tts_test.py) is not part of a call: same sign-in, its files are named by the model
     manifest only, and POST /api/tts-test-result logs listed words and clamped numbers only;
+  * voice on this device (device_voice.py, experimental): header X-Device-Voice: 1 only leaves the synthesis of a turn to
+    the page; POST /api/speak synthesises at most 800 characters of given text (same auth, same-origin, rate limited) for
+    a phone that cannot after all; POST /api/device-voice-report logs listed words and clamped numbers only;
   * the model (header X-Model) is picked from an allowlist (agent.MODELS); anything else is a 400; so is the reasoning
     effort (header X-Effort: default|low|medium|high, appended to the model id as an OpenCode variant `#low` ...);
   * PUBLIC MODE (AI_TUTOR_PUBLIC_MODE=cloudflare, docs/adr/0007; api backend only): the loopback peer is cloudflared, so
@@ -85,8 +88,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import agent as agentmod
-from . import (agent_policy, api_agent, auth, claude_api, config, db, device_stt, prompts, saved, speech_text, stt, telemetry,
-               tts, tts_test)
+from . import (agent_policy, api_agent, auth, claude_api, config, db, device_stt, device_voice, prompts, saved, speech_text,
+               stt, telemetry, tts, tts_test)
 from .agent import (AgentError, DEFAULT_EFFORT, DEFAULT_MODEL, EFFORTS, MODEL_LABELS, MODELS, SessionStore,  # noqa: F401
                     log, parse_effort, parse_model, resolve_effort, run_agent_stream, voice_agent_problem)
 from .prompts import MODES, DEFAULT_MODE, build_prompt, normalize_mode  # noqa: F401
@@ -466,6 +469,9 @@ class App:
         self._tts_test: tts_test.Assets | None = None      # checked when the speed test page first asks
         self._tts_test_lock = threading.Lock()
         self._tts_test_reports: deque = deque()
+        self._speaks: deque = deque()                 # POST /api/speak and /api/device-voice-report
+        self._voice_reports: deque = deque()
+        self._voice_lock = threading.Lock()
         self.token_path = token_path          # when given, a rotated token file is picked up without a restart
         # Password files live next to the token file; without a token_path (unit tests) there is no password support,
         # so a stray file in a shared temp dir can never switch it on.
@@ -792,6 +798,22 @@ class App:
             self._tts_test_reports.append(now)
             return True
 
+    def _under_limit(self, times: deque, per_minute: int) -> bool:
+        with self._voice_lock:
+            now = time.monotonic()
+            while times and now - times[0] > 60:
+                times.popleft()
+            if len(times) >= per_minute:
+                return False
+            times.append(now)
+            return True
+
+    def speak_allowed(self) -> bool:
+        return self._under_limit(self._speaks, device_voice.SPEAK_PER_MINUTE)
+
+    def voice_report_allowed(self) -> bool:
+        return self._under_limit(self._voice_reports, device_voice.REPORTS_PER_MINUTE)
+
     # -- auth
     def check_credentials(self, authorization: str | None, cookie_header: str | None) -> str:
         """'ok' | 'bad' (credentials presented but wrong) | 'none'."""
@@ -828,6 +850,7 @@ STATIC_ROUTES = {
     "/saved.js": "saved.js",                   # asked for only when this server has a database
     "/call-clock.js": "call-clock.js",
     "/mic-warning.mp3": "mic-warning.mp3",     # spoken by the page when the system silences the microphone
+    "/device-voice.js": "device-voice.js",     # asked for only when "Voice on this device" is switched on
     "/sw.js": "sw.js",
     "/style.css": "style.css",
     "/icon-192.png": "icon-192.png",
@@ -1233,6 +1256,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._turn(text=True)
             if path == "/api/segment-text" and app.stt_assets:
                 return self._segment_text()
+            if path == "/api/speak":
+                return self._speak()
+            if path == "/api/device-voice-report":
+                return self._device_voice_report()
             if path == "/api/tts-test-result":
                 return self._tts_test_result()
             if path == "/api/call-visibility":
@@ -1573,6 +1600,7 @@ class Handler(BaseHTTPRequestHandler):
             # the news summary is a plain recap: always "chat" mode (no tips, no interview question)
             mode = "chat" if news else normalize_mode(self.headers.get("X-Mode"), self.headers.get("X-Practice"))
             voice_id = self.headers.get("X-Voice") or None
+            on_device = self.headers.get("X-Device-Voice") == "1"        # the page speaks this reply itself
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")
             self.send_header("Transfer-Encoding", "chunked")
@@ -1586,7 +1614,7 @@ class Handler(BaseHTTPRequestHandler):
                     question = api_agent.NEWS_QUESTION if app.api else CONTEXT_NEWS_TEXT
                     self._run_turn(body, mode, t_in, voice_id, fixed_text=question if news else user_text,
                                    model=model, meta=meta, effort=effort, news=news,
-                                   wanted=(self.headers.get("X-Conversation") or "")[:40])
+                                   wanted=(self.headers.get("X-Conversation") or "")[:40], on_device=on_device)
                 release()
                 self.wfile.write(b"0\r\n\r\n")
             except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
@@ -1705,6 +1733,59 @@ class Handler(BaseHTTPRequestHandler):
         self._segment_reply(text, reason, num["stt_ms"], num["audio_s"], "device",
                             self._fallback_why() if dropped_by_page else "")
 
+    def _small_body(self, limit: int) -> bytes | None:
+        """The body of a small JSON POST; None = it was refused here (or never arrived)."""
+        try:
+            n = int(self.headers.get("Content-Length") or "")
+        except ValueError:
+            return self._reject_and_close(411, "Content-Length required")
+        if n <= 0 or "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            return self._reject_and_close(400, "empty body")
+        if n > limit:
+            return self._reject_and_close(413, f"body too large (limit {limit} bytes)")
+        body = self._read_exact(n)
+        if body is None:
+            self.close_connection = True
+        return body
+
+    def _speak(self) -> None:
+        """POST /api/speak {"text"}: one sentence in the server's voice (X-Voice) -> audio/wav. For a page that speaks a
+        reply itself (X-Device-Voice) and fails part of the way: the rest of the reply is still heard."""
+        body = self._small_body(device_voice.MAX_SPEAK_BODY)
+        if body is None:
+            return
+        try:
+            d = json.loads(body.decode("utf-8"))
+            text = clean_text(d["text"]) if isinstance(d.get("text"), str) else ""
+        except (ValueError, AttributeError, KeyError, RecursionError):
+            text = ""
+        if len(re.sub(r"[^A-Za-z0-9]", "", text)) < 1:
+            return self._reject_and_close(400, "missing text")
+        if len(text) > device_voice.MAX_SPEAK_CHARS:
+            return self._reject_and_close(413, f"text too long (limit {device_voice.MAX_SPEAK_CHARS} characters)")
+        if not self.app.speak_allowed():
+            return self._reject_and_close(429, "too many sentences")
+        try:
+            wav, _ = self.app.speak(text, self.headers.get("X-Voice") or None, {"first": True})
+        except VoiceError as e:
+            log(f"tts failed: {e}")
+            return self._json(503, {"error": "speech synthesis failed"})
+        self._send(200, wav, "audio/wav")
+
+    def _device_voice_report(self) -> None:
+        """POST /api/device-voice-report: what the phone measured for one reply (or a load, or a failure) -> one log line."""
+        body = self._small_body(device_voice.MAX_REPORT_BODY)
+        if body is None:
+            return
+        if not self.app.voice_report_allowed():
+            return self._reject_and_close(429, "too many reports")
+        try:
+            line = device_voice.report_line(body)
+        except ValueError as e:
+            return self._reject_and_close(400, str(e))
+        log(line)
+        self._json(200, {"ok": True})
+
     def _tts_test_result(self) -> None:
         """POST /api/tts-test-result: one measurement of the speed test page -> one log line."""
         try:
@@ -1774,7 +1855,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _run_turn(self, body: bytes, mode: str, t_in: float, voice_id: str | None = None,
                   fixed_text: str | None = None, model: str = DEFAULT_MODEL, meta: dict | None = None,
-                  effort: str = "default", news: bool = False, wanted: str = "") -> None:
+                  effort: str = "default", news: bool = False, wanted: str = "", on_device: bool = False) -> None:
         app = self.app
         try:
             voice = tts.resolve(voice_id)   # unknown / uninstalled ids fall back to the default
@@ -1809,7 +1890,7 @@ class Handler(BaseHTTPRequestHandler):
             timings["store_wait_ms"] = round(1000 * app.store.store_wait_s)      # added before the request to the model
             kept = {"store": app.store.status(), "memory": app.store.memory_ok(conv)}
         self._emit({"type": "transcript", "text": text, "model": model, "effort": resolve_effort(effort),
-                    "conversation": conv, **kept})
+                    "conversation": conv, **kept, **({"voice": "device"} if on_device else {})})
         self._emit({"type": "state", "state": "thinking"})
 
         t_agent = time.time()
@@ -1847,7 +1928,7 @@ class Handler(BaseHTTPRequestHandler):
                 if first_text is None:
                     first_text = time.time() - t_agent
                 planned: list[tuple[str, dict | None]] = []        # (sentence, None = shown but not spoken)
-                for sentence in speakable_sentences(chunk, voice, first=is_first_chunk):
+                for sentence in speakable_sentences(chunk, device_voice.SPLIT if on_device else voice, first=is_first_chunk):
                     reply_chars += len(sentence)
                     can_speak = spoken_chars < MAX_SPOKEN_CHARS and not speech_text.looks_non_english(sentence)
                     if can_speak:
@@ -1855,6 +1936,11 @@ class Handler(BaseHTTPRequestHandler):
                     # "first": nothing of this reply is playing yet, so it goes first in the queue for a machine
                     first = first_audio is None and not any(i is not None for _, i in planned)
                     planned.append((sentence, {"first": first} if can_speak else None))
+                if on_device:                       # text only: "spoken" says which sentences the page is to speak
+                    for sentence, tts_info in planned:
+                        self._emit({"type": "reply", "seq": seq, "text": sentence, "spoken": tts_info is not None})
+                        seq += 1
+                    continue
                 # with a voice worker, two sentences are synthesised at a time; they are always sent in order
                 calls = [functools.partial(app.speak, sentence, voice.id if voice else None, tts_info)
                          for sentence, tts_info in planned if tts_info is not None]
@@ -1910,7 +1996,7 @@ class Handler(BaseHTTPRequestHandler):
         timings["total_s"] = round(time.time() - t_in, 2)
         timings["sentences"] = seq
         timings["mode"] = mode
-        timings["voice"] = voice.id if voice else None
+        timings["voice"] = "device" if on_device else voice.id if voice else None
         used = info.get("model", model)                  # differs from the request only after a provider fallback
         timings["model"] = used
         timings["model_requested"] = model
@@ -1948,6 +2034,7 @@ class Handler(BaseHTTPRequestHandler):
                 used, timings["effort"], mode, timings.get("stt_ms", "-"), timings["agent_first_text_ms"], timings["agent_total_ms"],
                 timings["tts_first_ms"], timings["first_audio_ms"], round(1000 * timings["total_s"]), seq, reply_chars,
                 (" fallback=1" if info.get("fallback") else "")
+                + (" voice=device" if on_device else "")
                 + (f" voice_fallback={voice_fallback}" if voice_fallback else ""), phrase_log, api_log))
 
 

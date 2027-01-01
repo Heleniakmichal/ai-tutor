@@ -31,7 +31,7 @@
     orb: $('orb'), opts: $('opts'), stateText: $('stateText'), log: $('log'), notice: $('notice'), timer: $('timer'),
     call: $('callBtn'), mute: $('muteBtn'), mode: $('mode'), model: $('model'), effort: $('effort'), restart: $('restartBtn'), voice: $('voice'), barge: $('barge'), reset: $('resetBtn'), news: $('newsBtn'),
     accBar: $('accBar'), accHint: $('accHint'), send: $('sendBtn'), clear: $('clearBtn'), phrase: $('phrase'), anim: $('anim'),
-    logout: $('logoutBtn')
+    dvOn: $('dvOn'), dvSteps: $('dvSteps'), logout: $('logoutBtn')
   };
 
   el.news.hidden = !HAS_CONTEXT;                    // the button only exists with a context project
@@ -47,7 +47,7 @@
     // phrase mode: one accumulator per turn; accGen invalidates replies of cleared / sent turns
     acc: Turn.createAccumulator({}), accGen: 0, segCtl: new Set(), segVoiced: 0, swapping: false,
     liveBubble: null, lastAccTick: 0, serverPhrase: Turn.DEFAULT_PHRASE, textTurn: false,
-    turnInfo: null,
+    turnInfo: null, voice: null,             // voice: a reply that this device speaks (device-voice.js), else null
     outAnalyser: null, outBuf: null          // loudness of the tutor's voice (drives the ribbons; not the mic analyser)
   };
   var vadListen = Vad.createVad({ startMs: 120, endSilenceMs: SEGMENT_SILENCE_MS, minVoicedMs: 350 });
@@ -56,7 +56,8 @@
   // On-device speech recognition (stt-client.js): loaded only when the server offers it, otherwise `stt` stays null and
   // every segment goes to the server as audio. It is told about calls, so that its setup stays out of their way.
   var stt = null, inCall = false;
-  function setInCall(value) { inCall = value; if (stt && stt.setInCall) stt.setInCall(value); }
+  var dv = null, dvLoading = false;                     // voice on this device (below, under settings)
+  function setInCall(value) { inCall = value; if (stt && stt.setInCall) stt.setInCall(value); if (dv) dv.setInCall(value); }
   if (meta('tutor-stt') === '1') {
     var sttScript = document.createElement('script');
     sttScript.src = '/stt-client.js';
@@ -242,6 +243,38 @@
   el.barge.checked = loadSetting('barge');
   el.barge.onchange = function () { saveSetting('barge', el.barge.checked); };
   el.voice.onchange = function () { saveStr('voice', el.voice.value); };
+  // Voice on this device (experimental, device-voice.js): the server answers with text only and this device speaks it.
+  // Off unless switched on, and nothing of it is loaded or sent before.
+  var VOICE_STEPS = ['8', '5', '3'];
+  el.dvSteps.value = VOICE_STEPS.indexOf(loadStr('dvsteps', '5')) >= 0 ? loadStr('dvsteps', '5') : '5';
+  el.dvSteps.onchange = function () { saveStr('dvsteps', el.dvSteps.value); };
+  el.dvOn.checked = loadSetting('dv');
+  el.dvOn.onchange = function () { saveSetting('dv', el.dvOn.checked); useDeviceVoice(); };
+  function useDeviceVoice() {
+    if (dv) { dv.setOn(el.dvOn.checked); return; }
+    if (!el.dvOn.checked || dvLoading) return;
+    dvLoading = true;
+    var script = document.createElement('script');
+    script.src = '/device-voice.js';
+    script.onload = function () {
+      dv = window.TutorDeviceVoice.create({
+        after: after, cancel: cancel, report: reportVoice,
+        failed: function (message) { addMsg('sys', message); },
+        crashed: function () {
+          el.dvOn.checked = false; saveSetting('dv', false);
+          addMsg('sys', 'The page closed while the voice on this device was running, so it is switched off. (Options, to try again.)');
+        }
+      });
+      dv.setInCall(inCall);
+      dv.setOn(el.dvOn.checked);
+    };
+    script.onerror = function () { dvLoading = false; script.remove(); };
+    document.head.appendChild(script);
+  }
+  function reportVoice(fields) {        // numbers and short codes, for the server's log
+    fetch('/api/device-voice-report', { method: 'POST', credentials: 'same-origin', keepalive: true,
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(fields) }).catch(function () { /* a log line only */ });
+  }
   // end phrase: server default (env AL_VOICE_END_PHRASE), optionally overridden per browser (empty field = server default)
   el.phrase.value = loadStr('phrase', '');
   function applyPhrase() { st.acc.configure({ phrase: el.phrase.value.trim() || st.serverPhrase }); }
@@ -655,6 +688,7 @@
   function stopTurn() {                     // the turn that is running (or being spoken) belongs to what is being left
     accDiscard();                           // half a sentence is never carried over
     if (!busy()) return;
+    closeVoiceTurn(true);
     st.turnId++;
     if (st.abort) { try { st.abort.abort(); } catch (e) { /* ignore */ } }
     stopPlayback(); resumeListening();
@@ -760,17 +794,20 @@
       if (p && p.catch) p.catch(rej);
     });
   }
-  function enqueueAudio(b64, id) {
+  function enqueueAudio(b64, id) { enqueueSound(function () { return b64ToBuf(b64); }, id); }
+  /* `bytes()` -> an audio file; `pause`: seconds of quiet after it; `starting(at, previousEnd)` when it is scheduled */
+  function enqueueSound(bytes, id, pause, starting) {
     st.pending++;
     st.playChain = st.playChain.then(function () {
       if (id !== st.turnId || !st.ctx) return null;
-      return decode(b64ToBuf(b64));
+      return decode(bytes());
     }).then(function (buf) {
       if (!buf || id !== st.turnId || !st.ctx) return;
       var src = st.ctx.createBufferSource();
       src.buffer = buf; src.connect(st.outAnalyser || st.ctx.destination);
       var t = Math.max(st.ctx.currentTime + 0.03, st.nextTime);
-      src.start(t); st.nextTime = t + buf.duration;
+      if (starting) starting(t, st.nextTime);
+      src.start(t); st.nextTime = t + buf.duration + (pause || 0);
       st.sources.add(src);
       src.onended = function () { st.sources.delete(src); src.disconnect(); maybeFinishPlayback(id); };
     }).catch(function (e) { console.warn('audio decode/play failed', e); })
@@ -781,11 +818,77 @@
     st.sources.clear(); st.nextTime = 0; st.playChain = Promise.resolve();
   }
   function maybeFinishPlayback(id) {
-    if (id !== st.turnId || !st.streamDone || st.pending > 0 || st.sources.size > 0) return;
+    if (id !== st.turnId || !st.streamDone || st.pending > 0 || st.sources.size > 0 || voiceLeft(id)) return;
     if (st.state !== 'thinking' && st.state !== 'speaking') return;
     after(AFTER_PLAYBACK_MS, function () {
       if (id === st.turnId && st.sources.size === 0 && (st.state === 'thinking' || st.state === 'speaking')) resumeListening();
     });
+  }
+
+  // ---------------------------------------------------------------- a reply spoken on this device
+  // The server sends sentences without audio. Each one is synthesised in turn (the next while the previous one plays) and
+  // scheduled like server audio. `left` counts the sentences not yet scheduled: the page does not listen while any is.
+  var SPEAK_TIMEOUT_MS = 30000;
+  function voiceLeft(id) { return !!st.voice && st.voice.id === id && st.voice.left > 0; }
+  function newVoiceTurn(id, signal) {
+    return { id: id, signal: signal, steps: +el.dvSteps.value, sentAt: performance.now(), confirmed: false,
+             cold: dv.ready() ? 0 : 1, chain: Promise.resolve(), left: 0, pieces: 0, synthMs: [], audioMs: [],
+             firstSoundMs: null, gapMs: 0, fallback: 0, hidden: 0 };
+  }
+  function speakPiece(turn, text) {
+    var stale = function () { return turn.id !== st.turnId; };
+    turn.left++;
+    turn.chain = turn.chain.then(async function () {
+      if (stale()) return;
+      var made = null, bytes = null;
+      if (dv.usable()) {
+        try { made = await dv.synth(text, turn.steps, stale); } catch (e) { console.warn('device voice:', e.message); }
+      }
+      if (stale()) return;
+      if (made) bytes = made.wav;
+      else { turn.fallback = 1; bytes = await serverSpeak(text, turn.signal); }     // never a silent reply
+      if (!bytes || stale()) return;
+      if (document.hidden) turn.hidden = 1;
+      enqueueSound(function () { return bytes; }, turn.id, made ? window.TutorDeviceVoice.tailSeconds(text) : 0,
+                   function (at, previousEnd) {
+        var wait = 1000 * (at - st.ctx.currentTime);
+        if (turn.firstSoundMs == null) turn.firstSoundMs = Math.round(performance.now() - turn.sentAt + wait);
+        else turn.gapMs += Math.max(0, 1000 * (at - previousEnd));
+        turn.pieces++;
+        if (made) { turn.synthMs.push(made.synthMs); turn.audioMs.push(made.audioMs); }
+        if (st.state === 'thinking') setState('speaking');
+      });
+    }).catch(function (e) { console.warn('device voice:', e.message); })
+      .then(function () { turn.left--; maybeFinishPlayback(turn.id); });
+  }
+  async function serverSpeak(text, signal) {      // one sentence in the server's voice -> WAV bytes, or null
+    var ctl = new AbortController(), stop = function () { ctl.abort(); };
+    if (signal.aborted) return null;
+    signal.addEventListener('abort', stop);
+    var timer = after(SPEAK_TIMEOUT_MS, stop);
+    try {
+      var r = await fetch('/api/speak', { method: 'POST', credentials: 'same-origin', signal: ctl.signal,
+        headers: { 'Content-Type': 'application/json', 'X-Voice': el.voice.value || '' }, body: JSON.stringify({ text: text }) });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return await r.arrayBuffer();
+    } catch (e) {
+      if (!signal.aborted) notice('A part of the reply could not be spoken. It is on the screen.');
+      return null;
+    } finally { cancel(timer); signal.removeEventListener('abort', stop); }
+  }
+  function closeVoiceTurn(interrupted) {          // the reply is over, played or not: one line for the server's log
+    var turn = st.voice;
+    st.voice = null;
+    if (!turn || !turn.confirmed) return;
+    var report = { ev: 'reply', steps: turn.steps, pieces: turn.pieces, gap_ms: Math.round(turn.gapMs), synth_ms: turn.synthMs,
+                   audio_ms: turn.audioMs, threads: dv.threads(), cold: turn.cold, fallback: turn.fallback,
+                   interrupted: interrupted ? 1 : 0, hidden: turn.hidden };
+    if (turn.firstSoundMs != null) {
+      report.first_sound_ms = turn.firstSoundMs;
+      dv.note('last reply: first sound after ' + (turn.firstSoundMs / 1000).toFixed(1) + ' s, ' +
+              (turn.gapMs / 1000).toFixed(1) + ' s of silence between pieces');
+    }
+    reportVoice(report);
   }
 
   // ---------------------------------------------------------------- recorder
@@ -1030,6 +1133,7 @@
     }
   }
   function resumeListening() {
+    closeVoiceTurn(false);
     if (!st.stream) return;
     accDiscard();                         // every turn starts with an empty buffer
     setState('listening');
@@ -1037,6 +1141,7 @@
     startRecorder();
   }
   function bargeIn() {
+    closeVoiceTurn(true);
     st.turnId++;
     if (st.abort) { try { st.abort.abort(); } catch (e) { /* ignore */ } }
     stopPlayback();
@@ -1220,6 +1325,11 @@
     var headers = { 'Content-Type': ctype, 'X-Mode': el.mode.value, 'X-Model': el.model.value, 'X-Effort': el.effort.value, 'X-Voice': el.voice.value || '',
                     'X-Practice': el.mode.value === 'chat' ? '0' : '1' };   // legacy header: an old server still honours corrections on/off
     if (chat.saved && shelf) headers['X-Conversation'] = shelf.header();
+    st.voice = null;
+    if (el.dvOn.checked && dv && dv.usable()) {
+      headers['X-Device-Voice'] = '1';
+      st.voice = newVoiceTurn(id, st.abort.signal);
+    }
     try {
       var r = await fetch(url, { method: 'POST', body: body, credentials: 'same-origin', signal: st.abort.signal, headers: headers });
       if (r.status === 401) { signedOut(); return; }
@@ -1245,7 +1355,7 @@
     }
     if (id !== st.turnId) return;
     st.streamDone = true;
-    if (st.pending === 0 && st.sources.size === 0) {
+    if (st.pending === 0 && st.sources.size === 0 && !voiceLeft(id)) {
       if (st.state === 'thinking' || st.state === 'speaking') resumeListening();
     } else maybeFinishPlayback(id);
   }
@@ -1259,10 +1369,14 @@
         if (ev.conversation) followConversation(ev.conversation, st.textTurn ? st.meBubble : null);
         if (ev.store && shelf) shelf.turn(ev.store, ev.memory);
         if (!st.textTurn) addMsg('me', ev.text, 'You');   // a phrase-mode turn already shows the live bubble
+        // an older server ignores the header and sends audio: then nothing is spoken here
+        if (st.voice && ev.voice === 'device') st.voice.confirmed = true;
         break;
       case 'reply':
         if (st.textTurn && st.meBubble) delete st.meBubble.dataset.pending;
-        appendAl(ev.text); break;
+        appendAl(ev.text);
+        if (ev.spoken && st.voice && st.voice.id === id && st.voice.confirmed) speakPiece(st.voice, ev.text);
+        break;
       case 'audio':
         if (st.state === 'thinking') setState('speaking');
         if (st.turnInfo && st.turnInfo.firstAudioAt == null) st.turnInfo.firstAudioAt = performance.now();
@@ -1362,6 +1476,7 @@
   function hangUp() {
     st.turnId++;
     accDiscard();                                   // forget accumulated text, cancel segment uploads in flight
+    closeVoiceTurn(true);                           // before the model is dropped (setInCall below)
     reportVisibility('end'); st.hidden = null;      // only when hung up while hidden (notification, lost session)
     unlock(); stopWarning(); st.warnBuf = null;     // the black screen never outlives the call
     if (blackBtn) blackBtn.hidden = true;
@@ -1492,5 +1607,6 @@
     blk.leaving = false;
   });
   setState('idle');
+  useDeviceVoice();
   syncChat();
 })();

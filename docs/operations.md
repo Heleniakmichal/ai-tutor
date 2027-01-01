@@ -174,6 +174,19 @@ public server). `ev=run` has `synth_ms` and `audio_s`; `ev=error` has a short `c
 page, often for lack of memory). *Delete the downloaded files* frees the phone again. The server needs the file sets
 `supertonic-3`, `stt-browser` and `tts-test` (`scripts/deploy-vps.sh` fetches them).
 
+### Voice on this device (experimental)
+
+Off by default. On the call page: *Options* → *Voice on this device*, and the number of synthesis steps (8, 5 or 3; a
+change applies from the next reply). It uses the files of the speed test above and offers the download if they are not
+there. The server then answers a turn with text only and the phone speaks it; if the phone cannot, the server voice
+speaks for the rest of the call. Log lines start `device voice`:
+
+| Line | Meaning |
+|---|---|
+| `ev=reply` | one reply: `steps`, `first_sound_ms` (turn sent → first sound), `synth_ms` and `audio_ms` per piece the phone made, `gap_ms` (total silence between pieces beyond the voice's own pauses), `threads`, `cold=1` (the model was still loading), `fallback=1` (part or all in the server voice), `interrupted`, `hidden` (the page was in the background) |
+| `ev=load`, `ev=download` | `load_ms` with `threads`, or `download_ms` |
+| `ev=error` | `stage` and a short `code` (`page_died` = the browser closed the page while the model ran; the option is then switched off) |
+
 ### Usage, cost and latency
 
 On the server, as root (`--days` counts today too; default 30; days are UTC):
