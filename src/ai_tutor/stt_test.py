@@ -78,11 +78,11 @@ SENTENCES = (
 )
 
 # what the recordings of a set were made with, as the person says on the page (the browser is not asked for device names)
-MICS = ("bluetooth", "wired", "phone")
+MICS = ("bluetooth", "wired", "phone", "split")       # split: the phone records, the headphones stay connected
 
 # -- POST /api/stt-test-reference: one recording -> the server's own recognition of it
 MAX_TAKE_BYTES = 2 * 1024 * 1024        # a take is at most 59 s of opus/aac, about half of this
-REFERENCES_PER_MINUTE = 60              # three sets of the 20 sentences
+REFERENCES_PER_MINUTE = 80              # four sets of the 20 sentences
 
 # -- the report: listed words, clamped numbers, and the text recognised in one of the fixed sentences
 MAX_REPORT_BODY = 2048

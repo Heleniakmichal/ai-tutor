@@ -185,6 +185,10 @@ every route.
   "I can't hear you" warning: loudness levels, counts and
   sizes, never audio or words. Only clamped numbers and state words from a fixed list reach the log.
 
+* `POST /api/mic-report` (same sign-in and same-origin rules, 512 bytes, 60/min per user) writes one log line when a page
+  opens the microphone: listed words and clamped numbers only. The names and ids of the input devices stay in the
+  browser (`localStorage`), where the choice is kept per device, not per account.
+
 ## Resource limits
 
 Request body <= 4 MB, utterance <= 60 s, audio segment <= 2 MB (90 per minute, 4 in flight), text turn <= 4000 characters / 32 KB, 20 turns/minute, one turn at a time (these per user; see [Users](#users)), 16 connections, agent timeout 150 s, header read

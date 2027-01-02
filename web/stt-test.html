@@ -25,9 +25,16 @@ log gets numbers and the text recognised in these sentences, so read only the se
 <option value="bluetooth">Bluetooth headset</option>
 <option value="wired">wired headset</option>
 <option value="phone">phone microphone</option>
+<option value="split">phone microphone, headphones connected</option>
 </select></p>
-<p class="note">Choose before you record. Each choice keeps its own set of recordings, so you can compare them. For the
-phone microphone, disconnect the headphones first.</p>
+<p class="note">Choose before you record. Each choice keeps its own set of recordings, so you can compare them. For
+"phone microphone", disconnect the headphones first. This only names the set: what records is chosen below, the same
+choice as in the call's Options.</p>
+<p><label for="micInput">Microphone:</label>
+<select id="micInput"><option value="">Default (as before)</option></select></p>
+<p><label><input id="micEcho" type="checkbox" checked> Echo cancellation</label></p>
+<p class="note" id="micNote" role="status"></p>
+<p><button id="micFind" type="button" hidden>Find microphones</button></p>
 <p id="counter"></p>
 <p id="sentence" class="sentence"></p>
 <p class="note">Read it as you would say it. Where you see "..." stop for a moment, as if you were thinking.</p>
@@ -96,6 +103,7 @@ browser needs more than that for the whole page.</p>
 <p><a href="/">Back to the call</a></p>
 </main>
 <script src="/vad.js"></script>
+<script src="/mic.js"></script>
 <script src="/stt-client.js"></script>
 <script src="/stt-test-score.js"></script>
 <script src="/stt-test.js"></script>

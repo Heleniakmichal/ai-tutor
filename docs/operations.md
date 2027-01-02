@@ -195,14 +195,41 @@ What it does not show: the sentences are read, not spontaneous; one speaker in o
 recordings, so a few words of difference are noise; the streaming models are cut by this page's pause rule, not driven
 from a live microphone; their thread count is the library's own (base is capped at two threads on a phone, as in a call).
 
-**Recorded with** (Bluetooth headset, wired headset, phone microphone) is chosen before recording; each choice keeps its
-own set of recordings and results, and is on every log line (`mic=`). A `ev=record` line says what the browser reports
+**Recorded with** (Bluetooth headset, wired headset, phone microphone, phone microphone with the headphones connected =
+`split`) is chosen before recording; each choice keeps its own set of recordings and results, and is on every log line
+(`mic=`). It only names the set: which input records is the page's **Microphone** and **Echo cancellation**, the same
+choice as in the call. A `ev=record` line says what the browser reports
 for the microphone track (`rate`, `echo`, `noise`, `gain`) and the recorder's type (`mime`); no device names. **Words
 right** on the page is 100 minus the errors per 100 words; the log keeps `errors` and `words`.
 
 **Reference from the server** (owner): the button sends the chosen set to this server, where the recognition a call uses
 there (`AI_TUTOR_STT_MODEL`) transcribes each recording; `model=server` lines and a table row. Server right and the
 phone's models wrong: the recordings are fine. Both wrong: look at the recordings.
+
+### Which microphone records on a phone
+
+Every opening of the microphone, in a call (`where=call`) or on `/stt-test` (`where=test`), is one log line starting
+`mic `, with listed words and numbers only, never a device's name or id: `why` (`open`, `change` = chosen in Options,
+`lost` = the one in use went away), `input` (`phone`, `bluetooth`, `wired`, `other`), `chosen` (the chosen one was
+opened), `missing` (it was not there), and the track's `rate`, `echo`, `noise`, `gain`.
+
+`input` is what was **asked for**, read from the names the browser lists, not a measurement of which microphone Android
+used; `rate` does not tell a Bluetooth microphone apart either. To find out on a phone, with the headphones connected:
+
+1. In a call, choose *Speakerphone* and switch echo cancellation off. Listen where the tutor's voice comes from.
+2. Tap lightly beside the phone's microphone, then beside the headset's: the ribbons move for the one that records.
+3. On `/stt-test`, record the 20 sentences as **phone microphone, headphones connected**, send them for the reference and
+   compare with the earlier sets: close to the phone microphone's result means the phone recorded.
+
+Why these two controls (read from the sources, not measured): on Android, Chrome offers routes, not microphones, and a
+route sets Android's *communication device*. With echo cancellation on, Chrome puts the phone in
+`MODE_IN_COMMUNICATION`, where Android routes media like a call, so sound is expected to leave Bluetooth headphones when
+a phone route is chosen. With it off the mode stays normal and the microphone is opened with the generic preset: media is
+expected to stay on the headphones (A2DP) and the phone's microphone to record. The default route asks for the Bluetooth
+headset even then. Android's handling of such a request differs between versions and makers, and an LE Audio headset may
+be preferred for recording regardless. Sources: Chromium `media/audio/android/audio_manager_android.cc`,
+`aaudio_stream_wrapper.cc`, `CommunicationDeviceSelector*.java`; Android `AudioDeviceBroker.java` and the audio
+policy's `Engine.cpp`.
 
 ### Speech synthesis on the device
 

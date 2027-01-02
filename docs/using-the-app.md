@@ -16,6 +16,8 @@ screen (about 900 px and up, or a phone held sideways) the conversation is on th
 | **Effort** | reasoning effort of the model: **Default** (no variant) · **Low** · **Medium** · **High**; remembered per browser, shown in the answer label (*Al · Sonnet · low*) and in the state line. Lower effort usually shortens the time to the first text; try it and see what suits you (no measured numbers yet). Technically it is an OpenCode model *variant*: `--model claude-agent/sonnet#low` ([docs](https://opencode.ai/docs/models/), *Variants*). `xhigh` / `max` are intentionally not offered |
 | **End phrase** | the phrase that sends your turn ([below](#how-to-end-your-turn-the-end-phrase)); empty = the server's `AI_TUTOR_END_PHRASE` |
 | **Restart server** | restarts the server on the computer (confirm dialog; about 20 s; systemd service only). See [Operations](operations.md) |
+| **Microphone** | which input records, in the call and on `/stt-test`; **Default (as before)** unless you choose ([below](#which-microphone-records)) |
+| **Echo cancellation** | on by default. Off: nothing removes the tutor's voice from what the microphone picks up, so on a loudspeaker the tutor may hear itself |
 | **Send** / **Clear** | appear while something is waiting to be sent: send it now / throw it away |
 | **Voice** | the installed Kokoro/Piper/Supertonic voices (default `kokoro:af_heart`); remembered per browser. Where the page speaks the replies itself, voices marked **server only** are spoken by the computer |
 | **Voice steps on this device** | only for [speech on this device](#who-speaks-the-reply): 3 (faster, rougher), **5** (default) or 8; applies from the next reply |
@@ -25,6 +27,20 @@ screen (about 900 px and up, or a phone held sideways) the conversation is on th
 | **Chats** (top of the page) | only with a database: the saved conversations (open, continue, delete, delete all, new) |
 | **Sign out** | asks first, then signs this browser out, removes the stored messages and ends the conversation for the tutor |
 | **What's new in my project?** | only visible with a context project: the tutor looks at the folder and summarises recent changes |
+
+## Which microphone records
+
+A Bluetooth headset's own microphone is recognised much worse than the phone's (measured on one Android phone with the
+same 20 sentences: server 51 % of words right against 95 %). **Options → Microphone** chooses another input. The choice
+and the **Echo cancellation** switch are remembered per browser, apply from the next part of what you say (a running call
+opens the microphone again) and from the next call, and a chosen input that has gone is replaced by the default one, with
+a line in the chat. Names are listed once the browser has been allowed to use the microphone (**Find microphones**).
+
+Chrome and Brave on Android list no microphones, only routes that set sound and microphone together: *Speakerphone*,
+*Headset earpiece*, *Bluetooth headset*, *Wired headset*, *USB audio*. To listen in Bluetooth headphones and record with
+the phone, try **Speakerphone** with **Echo cancellation off**. This follows from the sources of Chromium and Android,
+not from a test on a phone: with echo cancellation on, the phone goes into call mode and all sound follows the chosen
+route; with it off it does not. How to check it: [operations](operations.md#which-microphone-records-on-a-phone).
 
 ## Before you can talk
 

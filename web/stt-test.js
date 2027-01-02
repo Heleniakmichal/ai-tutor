@@ -14,12 +14,14 @@
   var MODELS = ['base', 'tiny', 'small', 'medium'];
   var NAMES = { server: 'Server (reference)', base: 'Moonshine base (now)', tiny: 'Tiny Streaming',
                 small: 'Small Streaming', medium: 'Medium Streaming' };
-  var MICS = { bluetooth: 'Bluetooth headset', wired: 'wired headset', phone: 'phone microphone' };
+  var MICS = { bluetooth: 'Bluetooth headset', wired: 'wired headset', phone: 'phone microphone',
+               split: 'phone microphone, headphones connected' };
   // the stored key of a recording: sentence number + the offset of its set ('' = made before there was a choice)
-  var OFFSET = { '': 0, bluetooth: 100, wired: 200, phone: 300 };
+  var OFFSET = { '': 0, bluetooth: 100, wired: 200, phone: 300, split: 400 };
   var VOICE_LINE = 'That sounds good. Tell me more about it.';
   var $ = function (id) { return document.getElementById(id); };
-  var Score = window.TutorSttScore, Stt = window.TutorStt, Vad = window.TutorVad;
+  var Score = window.TutorSttScore, Stt = window.TutorStt, Vad = window.TutorVad, Mic = window.TutorMic;
+  var micPanel = null;               // the microphone controls (mic.js), the choice the call uses too
 
   var info = null, sttInfo = null, voiceInfo = null;
   var account = '';                  // whose sign-in this page was opened with
@@ -159,7 +161,7 @@
     await refresh();
   }
 
-  // ---------------------------------------------------------------- recording (the call's microphone settings)
+  // ---------------------------------------------------------------- recording (the call's microphone and settings)
   function trackSettings() {                  // what the browser says about the track; no device names
     var track = stream.getAudioTracks()[0], s = track && track.getSettings ? track.getSettings() : {};
     var out = {};
@@ -170,8 +172,30 @@
     return out;
   }
   function releaseMic() {
-    if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
+    if (stream) stream.getTracks().forEach(function (t) { t.onended = null; t.stop(); });
     stream = null;
+    if (micPanel) micPanel.use(null);
+  }
+  async function openMic() {
+    var opened = await Mic.open(navigator.mediaDevices, Mic.prefs());
+    stream = opened.stream;
+    stream.getAudioTracks().forEach(function (t) { t.onended = micGone; });
+    await micPanel.refresh();
+    if (stream !== opened.stream) throw new Error('it stopped');
+    micPanel.use(stream.getAudioTracks()[0]);
+    Mic.report('test', 'open', opened, micPanel.devices());
+    return opened.missing ? 'The chosen microphone is not available, using the default one. ' : '';
+  }
+  function micGone() {                        // the device went away: a recording under way is lost
+    var lost = !!recorder;
+    clearTimeout(takeTimer); recorder = null;
+    releaseMic();
+    $('recStatus').textContent = 'The microphone stopped.' + (lost ? ' Please record the sentence again.' : '');
+    showSentence();
+  }
+  function micChanged() {                     // the next recording opens what is chosen now
+    if (recorder) return;                     // (the one under way goes on with the microphone it started with)
+    releaseMic();
   }
   function showSentence() {
     var n = current + 1, take = takes[n];
@@ -185,6 +209,7 @@
     $('record').classList.toggle('recording', !!recorder);
     $('record').disabled = busy || !mic;
     $('mic').disabled = busy || !!recorder;
+    $('micInput').disabled = $('micEcho').disabled = busy || !!recorder;
     $('prev').disabled = busy || !!recorder || current === 0;
     $('next').disabled = busy || !!recorder || current === info.sentences.length - 1;
   }
@@ -192,12 +217,9 @@
     if (recorder) return stopRecording();
     $('record').disabled = true;
     $('recStatus').textContent = 'Opening the microphone…';
+    var note = '';
     try {
-      if (!stream) {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
-        });
-      }
+      if (!stream) note = await openMic();
       var mime = Vad.pickRecorderMime(window.MediaRecorder);
       recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
     } catch (e) {
@@ -210,7 +232,7 @@
     recorder.ondataavailable = function (e) { if (e.data && e.data.size) chunks.push(e.data); };
     recorder.start(250);
     takeTimer = setTimeout(stopRecording, MAX_TAKE_MS);
-    $('recStatus').textContent = 'Recording: wait a moment, read the sentence, then press Stop.';
+    $('recStatus').textContent = note + 'Recording: wait a moment, read the sentence, then press Stop.';
     showSentence();
   }
   function stopRecording() {
@@ -690,6 +712,8 @@
                code: 'page_died', n: left.n || undefined });
     }
     toFirstMissing();
+    micPanel = Mic.panel({ md: navigator.mediaDevices, select: $('micInput'), echo: $('micEcho'), note: $('micNote'),
+                           find: $('micFind'), changed: micChanged, devicesChanged: micChanged });
     $('mic').onchange = chooseMic;
     $('send').onclick = sendForReference;
     $('record').onclick = toggleRecord;

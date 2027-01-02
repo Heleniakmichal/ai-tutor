@@ -78,7 +78,7 @@ let level = 0;                          // loudness of the fake microphone
 class AudioContext {
   constructor() { this.state = 'running'; this.destination = {}; }
   get currentTime() { return now / 1000; }
-  createMediaStreamSource() { return { connect() {} }; }
+  createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
   createAnalyser() { return { connect() {}, disconnect() {}, getFloatTimeDomainData: (buf) => buf.fill(level) }; }
   createBuffer() { return {}; }
   createBufferSource() {
@@ -279,7 +279,8 @@ async function page(o = {}) {
   } };
   window_ = { AudioContext, MediaRecorder, Worker, WebAssembly, TransformStream, OfflineAudioContext, ReadableStream, caches,
               crossOriginIsolated: o.isolated !== false, addEventListener: on, confirm: () => true,
-              TutorVad: require(web('vad.js')), TutorTurn: require(web('turn.js')), TutorGate: require(web('gate.js')) };
+              TutorVad: require(web('vad.js')), TutorTurn: require(web('turn.js')), TutorGate: require(web('gate.js')),
+              TutorMic: require(web('mic.js')) };
   Object.assign(global, { window: window_, document: document_, localStorage, fetch, AudioContext, MediaRecorder, Worker,
                           OfflineAudioContext, caches, history: { state: null }, location: { reload: () => { device.reloads++; } },
                           requestAnimationFrame: () => 0, cancelAnimationFrame() {} });

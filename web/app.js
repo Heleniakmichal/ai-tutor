@@ -22,7 +22,7 @@
   // Pass-through service worker (no caching), only so the browser offers a real "Install app".
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(function () {});
 
-  var Vad = window.TutorVad, Turn = window.TutorTurn;
+  var Vad = window.TutorVad, Turn = window.TutorTurn, Mic = window.TutorMic;
   var meta = function (n) { var m = document.querySelector('meta[name="' + n + '"]'); return m ? m.content : ''; };
   var TUTOR = meta('tutor-name') || 'Tutor';
   var HAS_CONTEXT = meta('tutor-context') === '1';   // optional read-only context project configured on the server
@@ -32,6 +32,7 @@
     call: $('callBtn'), mute: $('muteBtn'), mode: $('mode'), model: $('model'), effort: $('effort'), restart: $('restartBtn'), voice: $('voice'), barge: $('barge'), reset: $('resetBtn'), news: $('newsBtn'),
     accBar: $('accBar'), accHint: $('accHint'), send: $('sendBtn'), clear: $('clearBtn'), phrase: $('phrase'), anim: $('anim'),
     dvSteps: $('dvSteps'), logout: $('logoutBtn'),
+    micInput: $('micInput'), micEcho: $('micEcho'), micNote: $('micNote'), micFind: $('micFind'),
     gate: $('gateBox'), gateTitle: $('gateTitle'), gateStage: $('gateStage'), gateBar: $('gateBar'), gateButton: $('gateButton'),
     gateHint: $('gateHint')
   };
@@ -50,7 +51,9 @@
     acc: Turn.createAccumulator({}), accGen: 0, segCtl: new Set(), segVoiced: 0, swapping: false,
     liveBubble: null, lastAccTick: 0, serverPhrase: Turn.DEFAULT_PHRASE, textTurn: false,
     turnInfo: null, voice: null,             // voice: a reply that this device speaks (device-voice.js), else null
-    outAnalyser: null, outBuf: null          // loudness of the tutor's voice (drives the ribbons; not the mic analyser)
+    outAnalyser: null, outBuf: null,         // loudness of the tutor's voice (drives the ribbons; not the mic analyser)
+    // the microphone (mic.js): the chosen device that is open ('' = default), its kind, and a reopening under way
+    micId: '', micKind: '', reopening: false, reopenAgain: '', micLosses: 0
   };
   var vadListen = Vad.createVad({ startMs: 120, endSilenceMs: SEGMENT_SILENCE_MS, minVoicedMs: 350 });
   var vadBarge = Vad.createVad({ startMs: 350, endSilenceMs: 800, minVoicedMs: 350, startMult: 3, startFloor: 0.05 });
@@ -215,7 +218,7 @@
       if (st.ctx !== ctx) return;                                   // hung up meanwhile
       var node = new AudioWorkletNode(ctx, 'mic-level'), silent = ctx.createGain();
       silent.gain.value = 0;                                        // connected only so that the node keeps running
-      src.connect(node); node.connect(silent); silent.connect(ctx.destination);
+      st.micSrc.connect(node); node.connect(silent); silent.connect(ctx.destination);     // the microphone of now
       node.port.onmessage = function (e) {
         if (st.ctx !== ctx) return;
         st.lastFrame = performance.now();
@@ -1040,6 +1043,7 @@
 
   // ---------------------------------------------------------------- recorder
   function startRecorder() {
+    if (st.reopening || micState() === 'ended') return;     // no microphone to record from (it is being opened again)
     discardRecorder();
     var chunks = [];
     st.recChunks = chunks;
@@ -1256,7 +1260,7 @@
     var now = performance.now(), ev;
     if (st.hidden) countHidden(rms, now - st.lastTick, heard && !st.muted);
     st.lastTick = now;
-    if (st.muted || !st.stream) return;
+    if (st.muted || !st.stream || st.reopening) return;
     if (st.hidden) watchMic(rms, dt, heard);
     if (st.warning) return;         // the warning is playing: what the microphone picks up now is not the user
     if (st.state === 'listening' || st.state === 'hearing') {
@@ -1574,6 +1578,78 @@
     postTurn('/api/context-news', '{}', 'application/json', id);
   }
 
+  // ---------------------------------------------------------------- the microphone (the choice: mic.js)
+  var micPanel = Mic.panel({ md: navigator.mediaDevices, select: el.micInput, echo: el.micEcho, note: el.micNote,
+    find: el.micFind, changed: function () { reopenMic('change'); }, devicesChanged: devicesChanged });
+  var MIC_RETRIES = 3;                  // a microphone that keeps stopping is not opened for ever
+
+  function attachMic(opened) {
+    st.stream = opened.stream; st.micId = opened.id;
+    st.micSrc = st.ctx.createMediaStreamSource(st.stream);
+    st.micSrc.connect(st.analyser);
+    if (st.micNode) st.micSrc.connect(st.micNode);
+    st.stream.getAudioTracks().forEach(function (t) {
+      t.enabled = !st.muted;
+      t.onmute = noteMute;
+      t.onended = micEnded;
+    });
+  }
+  function detachMic() {
+    st.stream.getTracks().forEach(function (t) { t.onmute = t.onended = null; t.stop(); });
+    st.micSrc.disconnect();
+    micPanel.use(null);
+  }
+  function micStopped() {               // never leave that behind a black screen
+    if (blk.on) unlock();
+    notice('The microphone stopped. Hang up and call again.');
+  }
+  function micEnded() {                 // the device went away, or the system closed it
+    noteStates();
+    if (++st.micLosses > MIC_RETRIES) micStopped(); else reopenMic('lost');
+  }
+  function warnKind(kind) {             // once, each time a Bluetooth microphone comes into use
+    if (kind === 'bluetooth' && st.micKind !== kind) addMsg('sys', Mic.SLOW + ' To change it: Options, Microphone.');
+    st.micKind = kind;
+  }
+  /* `why`: 'open' (the call starts), 'change' (chosen in Options), 'lost' (the one in use went away) */
+  async function micOpened(opened, why) {
+    await micPanel.refresh();                                   // names are listed once the microphone was allowed
+    if (st.stream !== opened.stream) return;                    // hung up or changed again meanwhile
+    var track = st.stream.getAudioTracks()[0];
+    micPanel.use(track);
+    Mic.report('call', why, opened, micPanel.devices());
+    if (opened.missing) addMsg('sys', 'The chosen microphone is not available. Using the default one.');
+    else if (why === 'lost') addMsg('sys', 'The microphone stopped and was opened again.');
+    warnKind(micPanel.kind());
+  }
+  function devicesChanged() {
+    if (!st.stream || st.reopening) return;
+    var devices = micPanel.devices();
+    if (st.micId && devices.length && !devices.some(function (d) { return d.id === st.micId; })) { reopenMic('lost'); return; }
+    micPanel.use(st.stream.getAudioTracks()[0]);
+    warnKind(micPanel.kind());
+  }
+  // The old track is stopped before the new one is asked for: a browser changes how it records (and on Android where
+  // sound goes) only when no microphone is open.
+  async function reopenMic(why) {
+    if (!st.stream) return;                                     // no call: the next one opens what is chosen
+    if (st.reopening) { st.reopenAgain = why; return; }
+    var ctx = st.ctx, opened = null;
+    st.reopening = true; st.reopenAgain = '';
+    if (st.state === 'hearing') { vadListen.reset(); setState('listening'); await cutSegment(); }    // keep what was said
+    if (st.ctx !== ctx) return;                                 // hung up meanwhile
+    discardRecorder(); vadListen.reset(); vadBarge.reset();
+    detachMic();
+    try { opened = await Mic.open(navigator.mediaDevices, Mic.prefs()); } catch (e) { console.warn('microphone:', e.message); }
+    if (st.ctx !== ctx) { if (opened) opened.stream.getTracks().forEach(function (t) { t.stop(); }); return; }
+    st.reopening = false;
+    if (!opened) { noteStates(); micStopped(); return; }
+    attachMic(opened);
+    if (st.state === 'listening' && !st.warning) startRecorder();
+    micOpened(opened, why);
+    if (st.reopenAgain === 'change') reopenMic('change');
+  }
+
   // ---------------------------------------------------------------- call lifecycle
   async function startCall() {
     notice('');
@@ -1586,38 +1662,29 @@
     st.ctx = new AC();
     unlockAudio(st.ctx);                            // synchronously inside the tap, before any await
     startNotification();
+    var opened;
     try {
-      st.stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
-      });
+      opened = await Mic.open(navigator.mediaDevices, Mic.prefs());
     } catch (e) {
       notice('Microphone not available: ' + (e.name === 'NotAllowedError' ? 'permission denied.' : e.message));
       try { st.ctx.close(); } catch (e2) { /* ignore */ }
       st.ctx = null; callStats = null; setInCall(false); stopNotification(); return;
     }
-    var src = st.ctx.createMediaStreamSource(st.stream);
     st.analyser = st.ctx.createAnalyser(); st.analyser.fftSize = 1024;
     st.buf = new Float32Array(st.analyser.fftSize); st.bytes = new Uint8Array(st.analyser.fftSize);
-    src.connect(st.analyser);
+    st.muted = false; st.micKind = ''; st.micLosses = 0; st.reopening = false; st.reopenAgain = '';
+    attachMic(opened);
     st.outAnalyser = st.ctx.createAnalyser(); st.outAnalyser.fftSize = 1024;   // tutor voice -> speakers, measured on the way
     st.outBuf = st.outAnalyser.getFloatTimeDomainData ? new Float32Array(1024) : new Uint8Array(1024);
     st.outAnalyser.connect(st.ctx.destination);
-    st.muted = false; st.turnId++;
+    st.turnId++;
     st.callStart = Date.now();
     st.clockTimer = setInterval(function () { el.timer.textContent = fmt(Date.now() - st.callStart); }, 500);
     st.lastTick = performance.now(); st.lastFrame = 0;
-    st.micSrc = src;
     startClockWorker();
     st.vadTimer = setInterval(poll, TICK_MS);
-    startAudioClock(st.ctx, src);
+    startAudioClock(st.ctx, st.micSrc);
     st.ctx.onstatechange = function () { noteStates(); resumeAudio(); };
-    st.stream.getAudioTracks().forEach(function (t) {
-      t.onmute = noteMute;
-      t.onended = function () {                            // the microphone is gone: never leave that behind a black screen
-        noteStates();
-        if (blk.on) { unlock(); notice('The microphone stopped. Hang up and call again.'); }
-      };
-    });
     loadWarning(st.ctx);
     if (!chat.ready) syncChat();
     if (blackBtn) blackBtn.hidden = false;
@@ -1627,6 +1694,7 @@
     addMsg('sys', 'Connected. Just start talking. Model: ' + MODELS[el.model.value] + effortTag(el.effort.value) + ' · mode: ' + el.mode.value);
     keepAwake();
     resumeListening();
+    micOpened(opened, 'open');
   }
   function hangUp() {
     st.turnId++;
@@ -1649,6 +1717,7 @@
     if (st.wake) { try { st.wake.release(); } catch (e) { /* ignore */ } st.wake = null; }
     var secs = st.callStart ? fmt(Date.now() - st.callStart) : '';
     st.stream = null; st.ctx = null; st.analyser = null; st.muted = false; st.pending = 0; st.streamDone = true;
+    st.reopening = false; st.reopenAgain = ''; micPanel.use(null);
     setState('idle'); renderAcc();
     setInCall(false);
     el.call.textContent = 'Call'; el.call.classList.remove('active');
@@ -1754,7 +1823,7 @@
     noteStates(); reportVisibility('visible'); st.hidden = null;
     resumeAudio();
     if (keeper && keeper.paused) playKeeper();      // another player took over for a while
-    if (st.stream && st.stream.getAudioTracks().every(function (t) { return t.readyState === 'ended'; })) {
+    if (st.stream && !st.reopening && st.stream.getAudioTracks().every(function (t) { return t.readyState === 'ended'; })) {
       notice('The microphone stopped while the page was in the background. Hang up and call again.');
     }
     keepAwake();    // the system releases the lock whenever the page is hidden, so take it again

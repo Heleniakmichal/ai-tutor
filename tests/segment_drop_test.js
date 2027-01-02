@@ -67,7 +67,7 @@ class El {
 let level = 0;                          // loudness of the fake microphone
 class AudioContext {
   constructor() { this.state = 'running'; this.currentTime = 0; this.destination = {}; }
-  createMediaStreamSource() { return { connect() {} }; }
+  createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
   createAnalyser() { return { connect() {}, disconnect() {}, getFloatTimeDomainData: (buf) => buf.fill(level) }; }
   createBuffer() { return {}; }
   createBufferSource() { return { connect() {}, start() {}, stop() {}, disconnect() {} }; }
@@ -143,7 +143,8 @@ const stream = (() => {
 })();
 const window = { AudioContext, MediaRecorder, Worker, WebAssembly, OfflineAudioContext, ReadableStream,
                  caches: { open: async () => ({ match: async () => true }) }, addEventListener() {}, confirm: () => true,
-                 TutorVad: require(web('vad.js')), TutorTurn: require(web('turn.js')), TutorGate: require(web('gate.js')) };
+                 TutorVad: require(web('vad.js')), TutorTurn: require(web('turn.js')), TutorGate: require(web('gate.js')),
+                 TutorMic: require(web('mic.js')) };
 Object.assign(global, { window, document, localStorage, fetch, AudioContext, MediaRecorder, Worker, OfflineAudioContext,
                         caches: window.caches, history: { state: null }, location: {},
                         requestAnimationFrame: () => 0, cancelAnimationFrame() {} });     // the picture is never drawn

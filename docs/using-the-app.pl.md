@@ -13,6 +13,8 @@ Co robi strona podczas rozmowy. Wiersze o OpenCode, wariantach modelu i projekci
 | **Effort** | wysiłek rozumowania modelu: **Default** (bez wariantu) · **Low** · **Medium** · **High**; zapamiętywany w przeglądarce, widoczny w podpisie odpowiedzi (*Al · Sonnet · low*) i w linii stanu. Niższy wysiłek zwykle skraca czas do pierwszego tekstu; wypróbuj i zobacz, co Ci odpowiada (nie ma jeszcze zmierzonych liczb). Technicznie to *wariant* modelu w OpenCode: `--model claude-agent/sonnet#low` ([dokumentacja](https://opencode.ai/docs/models/), *Variants*). `xhigh` / `max` celowo nie są oferowane |
 | **End phrase** | fraza wysyłająca Twoją turę ([niżej](#jak-zakończyć-swoją-wypowiedź-fraza-końcowa)); puste = `AI_TUTOR_END_PHRASE` serwera |
 | **Restart server** | restartuje serwer na komputerze (okno potwierdzenia; ok. 20 s; tylko usługa systemd). Patrz [Obsługa](operations.pl.md) |
+| **Microphone** | które wejście nagrywa, w rozmowie i na `/stt-test`; **Default (as before)**, dopóki nie wybierzesz ([niżej](#który-mikrofon-nagrywa)) |
+| **Echo cancellation** | domyślnie włączone. Wyłączone: nic nie usuwa głosu lektora z tego, co zbiera mikrofon, więc na głośniku lektor może słyszeć sam siebie |
 | **Send** / **Clear** | widoczne, gdy coś czeka na wysłanie: wyślij od razu / wyrzuć |
 | **Voice** | zainstalowane głosy Kokoro/Piper/Supertonic (domyślnie `kokoro:af_heart`); zapamiętywane w przeglądarce. Gdy strona sama wypowiada odpowiedzi, głosy oznaczone **server only** czyta komputer |
 | **Voice steps on this device** | tylko dla [mowy na tym urządzeniu](#kto-wypowiada-odpowiedź): 3 (szybciej, gorzej), **5** (domyślnie) albo 8; działa od następnej odpowiedzi |
@@ -22,6 +24,20 @@ Co robi strona podczas rozmowy. Wiersze o OpenCode, wariantach modelu i projekci
 | **Chats** (góra strony) | tylko z bazą: zapisane rozmowy (otwórz, kontynuuj, usuń, usuń wszystkie, nowa) |
 | **Sign out** | najpierw pyta, potem wylogowuje tę przeglądarkę, usuwa zapisane wiadomości i kończy rozmowę po stronie lektora |
 | **What's new in my project?** | widoczny tylko z projektem kontekstowym: lektor zagląda do folderu i streszcza ostatnie zmiany |
+
+## Który mikrofon nagrywa
+
+Mikrofon w słuchawkach Bluetooth jest rozpoznawany dużo gorzej niż mikrofon telefonu (pomiar na jednym telefonie z
+Androidem, te same 20 zdań: serwer 51 % poprawnych słów wobec 95 %). **Options → Microphone** wybiera inne wejście.
+Wybór i przełącznik **Echo cancellation** są zapamiętywane w przeglądarce, działają od następnego fragmentu wypowiedzi
+(trwająca rozmowa otwiera mikrofon ponownie) i od następnej rozmowy, a gdy wybrane wejście znika, zastępuje je domyślne,
+z informacją w czacie. Nazwy są widoczne dopiero po zgodzie na mikrofon (**Find microphones**).
+
+Chrome i Brave na Androidzie nie pokazują mikrofonów, tylko trasy ustawiające dźwięk i mikrofon razem: *Speakerphone*,
+*Headset earpiece*, *Bluetooth headset*, *Wired headset*, *USB audio*. Żeby słuchać w słuchawkach Bluetooth i nagrywać
+telefonem, spróbuj **Speakerphone** z **wyłączonym Echo cancellation**. Wynika to ze źródeł Chromium i Androida, nie z
+testu na telefonie: przy włączonym usuwaniu echa telefon przechodzi w tryb rozmowy i cały dźwięk idzie wybraną trasą;
+przy wyłączonym nie. Jak to sprawdzić: [operations](operations.md#which-microphone-records-on-a-phone).
 
 ## Zanim zaczniesz mówić
 

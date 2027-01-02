@@ -39,6 +39,7 @@ SECURITY MODEL (this controls an agent that can read files on this machine):
   * every signed-in request belongs to one user (users.py), and history, consent, notes, daily count, turn lock and rate
     limits are that user's; today the owner is the only one (docs/adr/0010, step 1);
   * body size cap, utterance length cap, one turn at a time per user and a few over all, turn + auth-failure rate limits;
+  * POST /api/mic-report logs listed words and clamped numbers about the opened microphone, never a device's name or id;
   * POST /api/call-visibility takes a few numbers and two state words from a list, for one log line about a call while
     the page was hidden (same auth, same-origin, small body, rate limited; nothing else from it reaches the log);
   * the speed test page /tts-test (tts_test.py): same sign-in, its files are named by the model manifest only, and
@@ -149,6 +150,8 @@ MAX_SEGMENT_BYTES = 2 * 1024 * 1024     # one segment (the page cuts at 30 s; ~6
 SEGMENTS_PER_MINUTE = 90                # a person cannot produce more than ~40 real segments a minute
 VISIBILITY_PER_MINUTE = 60              # per switch of a running call away / back, and every 15 s while hidden
 MAX_VISIBILITY_BODY = 1024
+MIC_REPORTS_PER_MINUTE = 60             # POST /api/mic-report: one per opening of the microphone
+MAX_MIC_BODY = 512
 TTS_TEST_REPORTS_PER_MINUTE = 120      # POST /api/tts-test-result: one line per measurement of the speed test page
 MAX_SEGMENTS_INFLIGHT = 4               # queued + running segment STT jobs of one user (one shared Whisper thread)
 MAX_SEGMENTS_INFLIGHT_ALL = 8           # ... and of all users together
@@ -267,6 +270,21 @@ def visibility_line(body: bytes) -> str:
             "segs={segs} ctx={ctx} mic={mic} muted={muted} mutes={mutes} frames={frames} rms_max={rms_max:.5f} "
             "rms_mean={rms_mean:.5f} zero_pct={zero_pct} near_pct={near_pct} listen_ms={listen_ms} voiced_ms={voiced_ms} "
             "rec_bytes={rec_bytes} audio_clock={audio_clock} ended={ended}").format(**nums, **levels, **states)
+
+
+def mic_line(body: bytes) -> str:
+    """The log line for one POST /api/mic-report: which kind of microphone was opened and what the browser says about its
+    track. Only listed words and clamped numbers get into it, never a device's name or id."""
+    words = {"where": ("call", "test"), "why": ("open", "change", "lost"),
+             "input": ("phone", "bluetooth", "wired", "other")}
+    tops = {"chosen": 1, "missing": 1, "rate": 10 ** 6, "echo": 1, "noise": 1, "gain": 1}
+    try:
+        d = json.loads(body)
+        out = {k: d.get(k) if d.get(k) in allowed else "?" for k, allowed in words.items()}
+        out.update({k: max(0, min(top, int(d[k]))) for k, top in tops.items() if d.get(k) is not None})
+    except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
+        raise ValueError("not a microphone report") from None
+    return "mic " + " ".join(f"{k}={v}" for k, v in out.items())
 
 
 def parse_segment_text(body: bytes) -> tuple[str, dict]:
@@ -853,6 +871,9 @@ class App:
     def visibility_allowed(self, space: users.Space) -> bool:
         return space.visibility.allow(VISIBILITY_PER_MINUTE)
 
+    def mic_report_allowed(self, space: users.Space) -> bool:
+        return space.mic_reports.allow(MIC_REPORTS_PER_MINUTE)
+
     def voice_report_allowed(self, space: users.Space) -> bool:
         return space.voice_reports.allow(device_voice.REPORTS_PER_MINUTE)
 
@@ -922,6 +943,7 @@ STATIC_ROUTES = {
     "/turn.js": "turn.js",
     "/gate.js": "gate.js",                    # when a call may start (pure)
     "/chat-store.js": "chat-store.js",
+    "/mic.js": "mic.js",                       # which microphone to record with (the call and /stt-test)
     "/saved.js": "saved.js",                   # asked for only when this server has a database
     "/call-clock.js": "call-clock.js",
     "/mic-warning.mp3": "mic-warning.mp3",     # spoken by the page when the system silences the microphone
@@ -1382,6 +1404,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._stt_test_reference()
             if path == "/api/call-visibility":
                 return self._call_visibility()
+            if path == "/api/mic-report":
+                return self._mic_report()
             if path == "/api/context-news":
                 if CONTEXT_DIR is None and not app.api:      # feature off: nothing to ask about
                     return self._reject_and_close(404, "no context project configured (AI_TUTOR_CONTEXT_DIR)")
@@ -2058,6 +2082,20 @@ class Handler(BaseHTTPRequestHandler):
             line = visibility_line(body)
         except TextTurnError as e:
             return self._reject_and_close(e.code, e.message)
+        log(line)
+        self._json(200, {"ok": True})
+
+    def _mic_report(self) -> None:
+        """POST /api/mic-report: a page opened the microphone -> one log line."""
+        body = self._small_body(MAX_MIC_BODY)
+        if body is None:
+            return
+        if not self.app.mic_report_allowed(self.space):
+            return self._reject_and_close(429, "too many reports")
+        try:
+            line = mic_line(body)
+        except ValueError as e:
+            return self._reject_and_close(400, str(e))
         log(line)
         self._json(200, {"ok": True})
 

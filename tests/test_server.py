@@ -152,7 +152,7 @@ class AuthTests(ServerCase):
         self.assertIn("frame-ancestors 'none'", r.getheader("Content-Security-Policy"))
 
     def test_static_files_served_when_authed(self):
-        for p in ("/", "/app.js", "/vad.js", "/turn.js", "/gate.js", "/chat-store.js", "/saved.js", "/call-clock.js", "/mic-warning.mp3", "/style.css", "/icon-192.png", "/icon-512.png", "/manifest.webmanifest"):
+        for p in ("/", "/app.js", "/vad.js", "/turn.js", "/gate.js", "/chat-store.js", "/mic.js", "/saved.js", "/call-clock.js", "/mic-warning.mp3", "/style.css", "/icon-192.png", "/icon-512.png", "/manifest.webmanifest"):
             with self.subTest(p=p):
                 st, _, data = self.req("GET", p, headers=self.bearer())
                 self.assertEqual(st, 200)
@@ -1451,7 +1451,7 @@ class FrontendTests(unittest.TestCase):
         self.assertLess(js.index("hangUp();              // hang up first"), js.index("fetch('/api/admin/restart'"))
 
     def test_js_syntax(self):
-        for f in ("app.js", "vad.js", "turn.js", "gate.js", "call-clock.js"):
+        for f in ("app.js", "mic.js", "vad.js", "turn.js", "gate.js", "call-clock.js"):
             r = subprocess.run([self.node, "--check", str(ROOT / "web" / f)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
 
