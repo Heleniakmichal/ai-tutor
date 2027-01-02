@@ -46,7 +46,8 @@ SECURITY MODEL (this controls an agent that can read files on this machine):
   * the recognition comparison page /stt-test (stt_test.py): same sign-in and file allowlist; POST /api/stt-test-result
     logs listed words, clamped numbers and, for the owner only, the text recognised in the page's own fixed sentences; a
     report names the account it was measured under and is refused for any other; the two workers of its library, and only
-    they, may use 'unsafe-eval';
+    they, may use 'unsafe-eval'. POST /api/stt-test-reference (owner only) transcribes one of that page's recordings
+    with the server's recognition, one at a time, size and rate limited, and keeps no audio;
   * speech synthesis on the device (device_voice.py): the files are a subset of the speed test's; header
     X-Device-Voice: 1 only leaves the synthesis of a turn to the page; POST /api/speak synthesises at most 800 characters
     of given text (same auth, same-origin, rate limited) for a device that cannot after all;
@@ -861,6 +862,9 @@ class App:
     def stt_test_report_allowed(self, space: users.Space) -> bool:
         return space.stt_test_reports.allow(stt_test.REPORTS_PER_MINUTE)
 
+    def stt_test_reference_allowed(self, space: users.Space) -> bool:
+        return space.stt_test_references.allow(stt_test.REFERENCES_PER_MINUTE)
+
     def tts_test_assets(self) -> tts_test.Assets:
         """Raises tts_test.Unavailable; a failure is not remembered, so that a later download is enough."""
         with self._tts_test_lock:
@@ -1374,6 +1378,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._tts_test_result()
             if path == "/api/stt-test-result":
                 return self._stt_test_result()
+            if path == "/api/stt-test-reference":
+                return self._stt_test_reference()
             if path == "/api/call-visibility":
                 return self._call_visibility()
             if path == "/api/context-news":
@@ -1505,7 +1511,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(503 if path == "/api/stt-test" else 404, {"error": "the files are not on the server"})
         if path == "/api/stt-test":
             # whose recordings the page may show: it removes those another account left on this browser
-            return self._json(200, {**assets.info(), "account": self.space.user.key})
+            return self._json(200, {**assets.info(), "account": self.space.user.key,
+                                    "reference": self.space.user.is_owner})
         found = assets.lookup(path)
         self._asset(found, stt_test.WORKER_CSP if found and found[0] in stt_test.EVAL_SCRIPTS else "")
 
@@ -1975,6 +1982,61 @@ class Handler(BaseHTTPRequestHandler):
             return self._reject_and_close(400, str(e))
         log(line)
         self._json(200, {"ok": True})
+
+    def _stt_test_reference(self) -> None:
+        """POST /api/stt-test-reference: ONE recording of the recognition comparison page -> {"text", "audio_s", "stt_ms"}
+        from the recognition a call uses on the server (same model and settings). Owner only. Headers: X-Take (number of
+        the sentence), X-Mic (what it was recorded with), X-Account (whose recordings the page holds). Nothing of the audio
+        is kept. The log gets numbers here; the recognised text comes with the page's report, which also has the score.
+
+        One at a time: recognition has one thread that serves in order, so a call waits behind one recording at most."""
+        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            return self._reject_and_close(411, "Content-Length required")
+        try:
+            n = int(self.headers.get("Content-Length") or "")
+        except ValueError:
+            return self._reject_and_close(411, "Content-Length required")
+        if n <= 0:
+            return self._reject_and_close(400, "empty body")
+        if n > stt_test.MAX_TAKE_BYTES:
+            return self._reject_and_close(413, f"recording too large (limit {stt_test.MAX_TAKE_BYTES} bytes)")
+        space = self.space
+        if not space.user.is_owner:
+            return self._reject_and_close(403, "only the owner can send recordings")
+        if self.headers.get("X-Account") != space.user.key:
+            return self._reject_and_close(409, "this page belongs to another sign-in")
+        take, mic = self.headers.get("X-Take") or "", self.headers.get("X-Mic")
+        if take not in {str(i) for i in range(1, len(stt_test.SENTENCES) + 1)} or mic not in stt_test.MICS:
+            return self._reject_and_close(400, "not a recording of the comparison page")
+        if not self.app.stt_test_reference_allowed(space):
+            return self._reject_and_close(429, "too many recordings, slow down")
+        if not space.stt_test_reference_lock.acquire(blocking=False):
+            return self._reject_and_close(429, "speech recognition is busy")
+        try:
+            body = self._read_exact(n)
+            if body is None or self._client_gone():
+                self.close_connection = True
+                return
+            t0 = time.time()
+            failed = None
+            # the audio is gone when this block ends: before any reply
+            with tempfile.TemporaryDirectory(prefix="ai-tutor-stttest-") as td:
+                src = Path(td) / "take.bin"
+                src.write_bytes(body)
+                try:
+                    st = self.app.stt(src)
+                except Exception as e:  # noqa: BLE001 - the message may quote the converter: its type only
+                    failed = e
+            if failed:
+                log(f"stt test reference failed n={take} mic={mic} bytes={n}: {type(failed).__name__}")
+                return self._json(422 if isinstance(failed, stt.VoiceError) else 500,
+                                  {"error": "speech recognition failed"})
+            text = (st.get("text") or "").strip()
+            stt_ms, audio_s = round((time.time() - t0) * 1000), round(st.get("seconds") or 0.0, 2)
+            log(f"stt test reference n={take} mic={mic} bytes={n} audio_s={audio_s} stt_ms={stt_ms} chars={len(text)}")
+            self._json(200, {"text": text, "audio_s": audio_s, "stt_ms": stt_ms})
+        finally:
+            space.stt_test_reference_lock.release()
 
     def _call_visibility(self) -> None:
         """POST /api/call-visibility: what happened to a running call while the page was hidden -> one log line."""

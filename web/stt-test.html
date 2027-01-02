@@ -15,10 +15,19 @@ and through the Moonshine Voice streaming models.</p>
 <p class="warn">This downloads up to <b id="size">550</b>&nbsp;MB of streaming models (plus the call's own files if this
 browser does not have them yet) and keeps them on this device until you delete them. Use Wi-Fi and a charger. While a run
 goes on, keep this page in front; the phone may get warm. A run takes as long as your recordings, or longer.</p>
-<p class="note" id="logNote">The recordings stay on this device. The server's log gets numbers and the text recognised in these
-sentences, so read only the sentence that is shown.</p>
+<p class="note" id="logNote">The recordings stay on this device unless you send them to your server in part 2. The server's
+log gets numbers and the text recognised in these sentences, so read only the sentence that is shown.</p>
 
 <h2>1. Record</h2>
+<p><label for="mic">Recorded with:</label>
+<select id="mic" disabled>
+<option value="" disabled selected>choose…</option>
+<option value="bluetooth">Bluetooth headset</option>
+<option value="wired">wired headset</option>
+<option value="phone">phone microphone</option>
+</select></p>
+<p class="note">Choose before you record. Each choice keeps its own set of recordings, so you can compare them. For the
+phone microphone, disconnect the headphones first.</p>
 <p id="counter"></p>
 <p id="sentence" class="sentence"></p>
 <p class="note">Read it as you would say it. Where you see "..." stop for a moment, as if you were thinking.</p>
@@ -43,13 +52,20 @@ sentences, so read only the sentence that is shown.</p>
 <button type="button" data-model="medium" disabled>Medium</button>
 <button id="stop" type="button" disabled>Stop</button>
 </div>
+<div id="reference" hidden>
+<p class="note">Pressing this sends the recordings of the chosen set to your own server (through Cloudflare, like a call),
+where the recognition a call uses on the server transcribes them and does not keep the audio.</p>
+<div class="buttons">
+<button id="send" type="button" disabled>Send the recordings to my server for a reference transcription</button>
+</div>
+</div>
 <progress id="bar" hidden></progress>
 <p id="status" role="status">Starting…</p>
 
 <h2>3. Results</h2>
 <div class="scroll">
 <table>
-<thead><tr><th>Model</th><th>Word errors</th><th>Wait after speech: median / longest</th><th>Work ÷ audio</th>
+<thead><tr><th>Model</th><th>Words right (higher is better)</th><th>Wait after speech: median / longest</th><th>Work ÷ audio</th>
 <th>Load</th><th>Download</th><th>Memory</th></tr></thead>
 <tbody id="rows"></tbody>
 </table>
@@ -57,9 +73,12 @@ sentences, so read only the sentence that is shown.</p>
 <div id="details"></div>
 <details>
 <summary>What the numbers mean</summary>
-<p><b>Word errors</b>: wrong, missing and added words, out of the words of the sentences read. Ignored: capitals,
+<p><b>Words right</b>: 100&nbsp;% means no errors. It is 100 minus the errors per 100 words read, never below 0. An error is
+a wrong, missing or added word. Ignored: capitals,
 punctuation, "um" and "uh", numbers in words or digits, contractions (don't = do not), British or American spelling of a
 few words, and one word written as several (OpenTelemetry = open telemetry, PWA = P W A).</p>
+<p><b>Server (reference)</b>: the same recordings through the server's larger recognition. If it gets them right and the
+models on the phone do not, the recordings are fine; if it does badly too, look at the recordings.</p>
 <p><b>Wait after speech</b>: from your last sound to the final text. Every model waits the 900&nbsp;ms of quiet after which
 a call takes a pause as the end of a part, so no value is much below 0.9&nbsp;s. <i>Settled</i> (in the details) is when a
 streaming model already had its final text.</p>

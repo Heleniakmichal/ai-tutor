@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import http.client
 import io
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -24,7 +26,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hermetic  # noqa: E402,F401
 
-from ai_tutor import config, stt_test  # noqa: E402
+from ai_tutor import config, stt, stt_test  # noqa: E402
 from ai_tutor import server as vcs  # noqa: E402
 from test_server import ServerCase  # noqa: E402
 
@@ -152,6 +154,21 @@ class ReportTests(unittest.TestCase):
             with self.subTest(account=account), self.assertRaises(stt_test.OtherAccount):
                 stt_test.report_line(body, "owner", True)
 
+    def test_the_set_the_microphone_and_the_server_row(self):
+        self.assertEqual(self.line(ev="record", mic="phone", n=3, rate=48000, echo=1, noise=0, gain=1,
+                                   mime="audio/webm;codecs=opus", label="Pixel Buds", deviceId="abc"),
+                         "stt test ev=record mic=phone n=3 rate=48000 echo=1 noise=0 gain=1 mime=audio/webm;codecs=opus")
+        self.assertEqual(self.line(ev="take", model="server", mic="bluetooth", n=1, errors=1, words=4, text="Yes."),
+                         'stt test ev=take model=server mic=bluetooth n=1 errors=1 words=4 text="Yes."')
+        self.assertEqual(self.line(ev="record", mic="Mic of Anna", mime='audio/mp4; codecs="mp4a.40.2"'),
+                         "stt test ev=record mic=? mime=audio/mp4;codecs=mp4a.40.2")
+        for mime in ("audio/webm text=x", 'x"\nstt test', ["audio/webm"], "audio/" + "a" * 50):
+            self.assertEqual(self.line(ev="record", mime=mime), "stt test ev=record mime=?", mime)
+
+    def test_the_page_offers_the_same_microphones(self):
+        page = (ROOT / "web" / "stt-test.html").read_text(encoding="utf-8")
+        self.assertEqual(tuple(re.findall(r'<option value="([a-z]+)"', page)), stt_test.MICS)
+
     def test_not_a_report(self):
         mine = b'{"account":"owner","ev":"take",'      # the right account: refused for what else they hold
         for body in (b"", b"[]", b"{}", b'{"ev":"other"}', b'{"ev":["take"]}', mine + b'"n":"x"}',
@@ -182,7 +199,7 @@ class ServedTests(ServerCase):
         base = self.info()["base"]
         paths = [("GET", p) for p in stt_test.STATIC_ROUTES] + [
             ("GET", "/api/stt-test"), ("GET", base + "small/encoder.ort"), ("GET", base + "lib/moonshine.mjs"),
-            ("POST", "/api/stt-test-result")]
+            ("POST", "/api/stt-test-result"), ("POST", "/api/stt-test-reference")]
         for method, path in paths:
             with self.subTest(path=path):
                 st, _, _ = self.req(method, path, body=b'{"ev":"take"}' if method == "POST" else None)
@@ -255,13 +272,104 @@ class ServedTests(ServerCase):
             self.assertEqual([self.post(body)[0] for _ in range(3)], [200, 200, 429])
 
 
+class ReferenceTests(ServerCase):
+    """POST /api/stt-test-reference: one recording through the server's recognition."""
+
+    def setUp(self):
+        super().setUp()
+        self.app.owner_space.stt_test_references.times.clear()
+        self.seen = []
+
+        def stt(path):
+            self.seen.append((path, path.read_bytes()))
+            return {"text": " What I read. ", "seconds": 1.234}
+
+        self.app.stt = stt
+
+    def send(self, body=b"opus bytes", status=200, **headers):
+        all_headers = {"X-Take": "3", "X-Mic": "bluetooth", "X-Account": "owner",
+                       **{k.replace("_", "-"): v for k, v in headers.items()}}
+        out = io.StringIO()
+        with contextlib.redirect_stderr(out), contextlib.redirect_stdout(out):
+            st, _, data = self.req("POST", "/api/stt-test-reference", body,
+                                   self.bearer({k: v for k, v in all_headers.items() if v is not None}))
+        self.assertEqual(st, status, data)
+        self.log = out.getvalue()
+        return json.loads(data)
+
+    def test_one_recording_is_transcribed_and_not_kept(self):
+        reply = self.send()
+        self.assertEqual((reply["text"], reply["audio_s"]), ("What I read.", 1.23))
+        self.assertIsInstance(reply["stt_ms"], int)
+        path, data = self.seen[0]
+        self.assertEqual(data, b"opus bytes")
+        self.assertFalse(path.exists())
+        self.assertFalse(path.parent.exists())
+        # numbers only here: the text comes with the page's report, next to the score
+        self.assertIn("stt test reference n=3 mic=bluetooth bytes=10 audio_s=1.23", self.log)
+        self.assertNotIn("What I read", self.log)
+
+    def test_a_failure_keeps_nothing_and_quotes_nothing(self):
+        for error, status in ((stt.VoiceError("ffmpeg said /secret/path"), 422), (RuntimeError("boom /secret"), 500)):
+            def fail(path, error=error):
+                self.seen.append((path, b""))
+                raise error
+
+            self.app.stt = fail
+            with self.subTest(status=status):
+                self.assertEqual(self.send(status=status), {"error": "speech recognition failed"})
+                self.assertNotIn("secret", self.log)
+                self.assertFalse(self.seen[-1][0].parent.exists())
+        # ... and the next one is not refused as busy
+        self.app.stt = lambda path: {"text": "ok", "seconds": 1}
+        self.send()
+
+    def test_what_is_refused(self):
+        # refused on the announced length alone: nothing of the body is read
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        c.putrequest("POST", "/api/stt-test-reference")
+        for name, value in (*self.bearer().items(), ("Content-Length", str(stt_test.MAX_TAKE_BYTES + 1))):
+            c.putheader(name, value)
+        c.endheaders()
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(c.getresponse().status, 413)
+        c.close()
+        self.send(status=400, body=b"")
+        for headers in ({"X_Take": "0"}, {"X_Take": "21"}, {"X_Take": "1.5"}, {"X_Take": None}, {"X_Mic": "car"},
+                        {"X_Mic": None}):
+            with self.subTest(headers=headers):
+                self.send(status=400, **headers)
+        self.send(status=409, X_Account="guest")
+        self.send(status=409, X_Account=None)
+        self.send(status=403, Origin="https://evil.example")
+        self.assertEqual(self.seen, [])
+
+    def test_one_at_a_time(self):
+        lock = self.app.owner_space.stt_test_reference_lock
+        with lock:
+            self.assertEqual(self.send(status=429), {"error": "speech recognition is busy"})
+        self.send()
+        # a call's segments have their own slots: a reference takes none of them
+        inside = []
+        self.app.stt = lambda path: inside.append(self.app.owner_space.segment_slots._value) or {"text": ""}
+        self.send()
+        self.assertEqual(inside, [vcs.MAX_SEGMENTS_INFLIGHT])
+
+    def test_rate_limit(self):
+        with mock.patch.object(stt_test, "REFERENCES_PER_MINUTE", 2):
+            self.send()
+            self.send()
+            self.assertEqual(self.send(status=429), {"error": "too many recordings, slow down"})
+        self.assertEqual(len(self.seen), 2)
+
+
 class OtherAccountTests(unittest.TestCase):
     @unittest.skipUnless(NODE, "node is not installed")
     def test_the_call_page_removes_the_recordings_of_another_account(self):
         js = """
 const assert = require('assert'); const Chat = require(process.argv[1]);
 const deleted = []; global.indexedDB = { deleteDatabase: (name) => deleted.push(name) };
-const data = { 'stttest.results': 'r', 'stttest.busy': 'b' };
+const data = { 'stttest.results': 'r', 'stttest.busy': 'b', 'stttest.mic': 'm' };
 const storage = { getItem: (k) => k in data ? data[k] : null, removeItem: (k) => { delete data[k]; },
                   setItem: (k, v) => { data[k] = String(v); } };
 const s = Chat.createStore(() => storage);

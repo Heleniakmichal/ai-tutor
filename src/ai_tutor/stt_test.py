@@ -2,10 +2,12 @@
 runs the same recordings through the call's Moonshine base (device_stt.py) and the Moonshine Voice streaming models.
 Not part of the call.
 
-The server recognises nothing here: it hands the signed-in browser the pinned files of the set "stt-test" (the Moonshine
-Voice WebAssembly library and the streaming models) that `scripts/download_models.py` put under <models>/stt-test/, and
-writes the measured numbers to the log, and for the owner what was recognised in these fixed sentences. The recordings
-never leave the phone. As in device_stt, the manifest is the allowlist: a request never names a file path.
+The server hands the signed-in browser the pinned files of the set "stt-test" (the Moonshine Voice WebAssembly library
+and the streaming models) that `scripts/download_models.py` put under <models>/stt-test/, and writes the measured numbers
+to the log, and for the owner what was recognised in these fixed sentences. The recordings stay on the phone unless the
+owner presses the button for a reference: then POST /api/stt-test-reference takes one recording at a time, the call's
+server recognition transcribes it, and the audio is not kept (server.py). As in device_stt, the manifest is the allowlist:
+a request never names a file path.
 
 URL layout: /stt-test/<tag>/lib/<file> and /stt-test/<tag>/<model>/<file>.
 """
@@ -75,25 +77,37 @@ SENTENCES = (
     "when the numbers show that we really need them.",
 )
 
+# what the recordings of a set were made with, as the person says on the page (the browser is not asked for device names)
+MICS = ("bluetooth", "wired", "phone")
+
+# -- POST /api/stt-test-reference: one recording -> the server's own recognition of it
+MAX_TAKE_BYTES = 2 * 1024 * 1024        # a take is at most 59 s of opus/aac, about half of this
+REFERENCES_PER_MINUTE = 60              # three sets of the 20 sentences
+
 # -- the report: listed words, clamped numbers, and the text recognised in one of the fixed sentences
 MAX_REPORT_BODY = 2048
 MAX_TEXT = 300
 REPORTS_PER_MINUTE = 240
 _WORDS = {
-    "ev": ("download", "deleted", "start", "load", "take", "memory", "done", "error"),
-    "model": ("base", "tiny", "small", "medium"),
-    "stage": ("download", "voice", "load", "run"),
+    "ev": ("download", "deleted", "record", "start", "load", "take", "memory", "done", "error"),
+    "model": ("base", "tiny", "small", "medium", "server"),
+    "mic": MICS,
+    "stage": ("download", "voice", "load", "run", "send"),
     "code": ("download", "signin", "storage", "runtime", "model_load", "recognise", "decode", "synth", "memory",
-             "timeout", "worker_crash", "page_died", "stopped"),
+             "timeout", "worker_crash", "page_died", "stopped", "server", "busy"),
     "os": ("android", "ios", "windows", "linux", "mac", "other"),
     "browser": ("brave", "chrome", "edge", "firefox", "safari", "other"),
 }
 _INTS = {"voice": 1, "n": len(SENTENCES), "errors": 1000, "words": 1000, "segments": 100, "wait_ms": 10 ** 7,
          "settled_ms": 10 ** 7, "proc_ms": 10 ** 7, "behind_ms": 10 ** 7, "load_ms": 10 ** 7, "download_ms": 10 ** 7,
-         "heap_mb": 10 ** 5, "voice_heap_mb": 10 ** 5, "threads": 64, "hidden": 1, "major": 1000, "cores": 256, "mem_gb": 1024}
-_ORDER = ("ev", "model", "voice", "n", "stage", "code", "errors", "words", "wait_ms", "settled_ms", "proc_ms",
-          "audio_s", "behind_ms", "segments", "load_ms", "download_ms", "heap_mb", "voice_heap_mb", "threads", "hidden", "os",
-          "browser", "major", "cores", "mem_gb")
+         "heap_mb": 10 ** 5, "voice_heap_mb": 10 ** 5, "threads": 64, "hidden": 1, "major": 1000, "cores": 256, "mem_gb": 1024,
+         # the microphone track as the browser reports it (MediaStreamTrack.getSettings)
+         "rate": 10 ** 6, "echo": 1, "noise": 1, "gain": 1}
+_ORDER = ("ev", "model", "voice", "mic", "n", "stage", "code", "errors", "words", "wait_ms", "settled_ms", "proc_ms",
+          "audio_s", "behind_ms", "segments", "load_ms", "download_ms", "heap_mb", "voice_heap_mb", "threads", "hidden",
+          "rate", "echo", "noise", "gain", "mime", "os", "browser", "major", "cores", "mem_gb")
+# the recorder's type, e.g. audio/webm;codecs=opus
+_MIME = re.compile(r"(audio|video)/[a-z0-9.+-]{1,20}(; ?codecs=\"?[A-Za-z0-9.,-]{1,30}\"?)?")
 
 
 class Unavailable(Exception):
@@ -195,6 +209,10 @@ def report_line(body: bytes, account: str, owner: bool) -> str:
             if not math.isfinite(seconds):
                 raise ValueError
             out["audio_s"] = f"{max(0.0, min(600.0, seconds)):.2f}"
+        if d.get("mime") is not None:
+            mime = d["mime"]
+            ok = isinstance(mime, str) and _MIME.fullmatch(mime)
+            out["mime"] = re.sub(r'[ "]', "", mime) if ok else "?"
         # text only as the result of one numbered sentence
         text = (_clean_text(d["text"])
                 if owner and d["ev"] == "take" and d.get("text") is not None and out.get("n") else None)

@@ -1,24 +1,33 @@
 /* The recognition comparison page (/stt-test): the owner reads fixed sentences, and the same recordings go through the
  * call's recognition (stt-worker.js, cut and trimmed as in a call) and the Moonshine Voice streaming models
- * (stt-test-worker.js). One model at a time. Recordings stay on this device (IndexedDB); the server log gets numbers and,
- * for the owner, the text recognised in these sentences. Recordings and results belong to the account that made them: when
- * another one is signed in on this browser they are removed, as the call page does with its transcript. Not part of the
- * call. */
+ * (stt-test-worker.js). One model at a time. Recordings stay on this device (IndexedDB) unless the owner sends them to
+ * their own server for a reference transcription (/api/stt-test-reference, not kept there). The server log gets numbers
+ * and, for the owner, the text recognised in these sentences. Each microphone choice ("recorded with") has its own set of
+ * recordings and results. Recordings and results belong to the account that made them: when another one is signed in on
+ * this browser they are removed, as the call page does with its transcript. Not part of the call. */
 (function () {
   'use strict';
 
   var LOAD_TIMEOUT_MS = 300000, RUN_TIMEOUT_MS = 180000, DOWNLOAD_STALL_MS = 60000;
-  var MAX_TAKE_MS = 60000;
+  var MAX_TAKE_MS = 59000;           // the server refuses more than 60 s
+  var SEND_TIMEOUT_MS = 110000, SEND_RETRY_MS = 5000, SEND_RETRIES = 12;
   var MODELS = ['base', 'tiny', 'small', 'medium'];
-  var NAMES = { base: 'Moonshine base (now)', tiny: 'Tiny Streaming', small: 'Small Streaming', medium: 'Medium Streaming' };
+  var NAMES = { server: 'Server (reference)', base: 'Moonshine base (now)', tiny: 'Tiny Streaming',
+                small: 'Small Streaming', medium: 'Medium Streaming' };
+  var MICS = { bluetooth: 'Bluetooth headset', wired: 'wired headset', phone: 'phone microphone' };
+  // the stored key of a recording: sentence number + the offset of its set ('' = made before there was a choice)
+  var OFFSET = { '': 0, bluetooth: 100, wired: 200, phone: 300 };
   var VOICE_LINE = 'That sounds good. Tell me more about it.';
   var $ = function (id) { return document.getElementById(id); };
   var Score = window.TutorSttScore, Stt = window.TutorStt, Vad = window.TutorVad;
 
   var info = null, sttInfo = null, voiceInfo = null;
   var account = '';                  // whose sign-in this page was opened with
-  var takes = {};                    // sentence number -> {n, text, blob}
-  var results = {};                  // run key -> {model, voice, rows: {n: ...}, load_ms, heap_mb, voice_heap_mb, failed}
+  var mic = '';                      // the chosen set: what its recordings are made with
+  var takes = {};                    // of the chosen set: sentence number -> {n, text, blob, mic, track}
+  var results = {};                  // run key -> {model, voice, mic, rows: {n: ...}, load_ms, heap_mb, ..., failed}
+  var sending = null, recordedTrack = {};
+  var keyOf = function (model, voice, set) { return model + (voice ? '+voice' : '') + (set ? '|' + set : ''); };
   var current = 0, busy = false, stopped = false, workers = [], player = null;
   var stream = null, recorder = null, chunks = [], takeTimer = 0;
 
@@ -47,7 +56,7 @@
   }
   var sent = Promise.resolve();                    // one after the other, so that the log keeps their order
   function report(fields) {
-    var body = JSON.stringify(Object.assign(device(), fields, { account: account }));
+    var body = JSON.stringify(Object.assign(device(), mic ? { mic: mic } : {}, fields, { account: account }));
     sent = sent.then(function () {
       return fetch('/api/stt-test-result', {
         method: 'POST', credentials: 'same-origin', keepalive: true, headers: { 'Content-Type': 'application/json' },
@@ -75,10 +84,19 @@
       };
     });
   }
+  function stored() { return database('readonly', function (store) { return store.getAll(); }); }
   async function loadTakes() {
-    var all = await database('readonly', function (store) { return store.getAll(); });
+    var all = await stored();
     takes = {};
-    (all || []).forEach(function (t) { if (info.sentences[t.n - 1] === t.text) takes[t.n] = t; });
+    (all || []).forEach(function (t) {
+      var n = t.n % 100;
+      if ((t.mic || '') === mic && info.sentences[n - 1] === t.text) takes[n] = Object.assign({}, t, { n: n });
+    });
+  }
+  function storeTake(take) {
+    return database('readwrite', function (store) {
+      return store.put(Object.assign({}, take, { n: OFFSET[take.mic] + take.n }));
+    });
   }
   var count = function () { return Object.keys(takes).length; };
 
@@ -95,12 +113,62 @@
   async function claimStorage() {
     if ((read('account') || 'owner') !== account) {
       await database('readwrite', function (store) { return store.clear(); });
-      write('results', null); write('busy', null);
+      write('results', null); write('busy', null); write('mic', null);
     }
     write('account', account);
   }
 
+  // ---------------------------------------------------------------- which set (what it was recorded with)
+  // Recordings made before there was a choice get the first one chosen, after asking: they stay what they were.
+  async function labelEarlier(set) {
+    var all = await stored() || [];
+    var early = all.filter(function (t) { return !t.mic; });
+    if (!early.length) return true;
+    if (!window.confirm('Were your ' + early.length + ' earlier recordings made with the ' + MICS[set] + '? OK labels them ' +
+                        'so. To record a new set, first say what the earlier ones were made with.')) return false;
+    await database('readwrite', function (store) {
+      early.forEach(function (t) {
+        store.delete(t.n);
+        store.put(Object.assign({}, t, { n: OFFSET[set] + t.n, mic: set }));
+      });
+    });
+    Object.keys(results).forEach(function (key) {
+      var r = results[key];
+      if (r.mic) return;
+      delete results[key];
+      r.mic = set;
+      results[keyOf(r.model, r.voice, set)] = r;
+    });
+    write('results', results);
+    return true;
+  }
+  function toFirstMissing() {
+    current = 0;
+    while (current < info.sentences.length - 1 && takes[current + 1]) current++;
+  }
+  async function chooseMic() {
+    var set = $('mic').value;
+    if (busy || recorder || !MICS[set] || !await labelEarlier(set)) { $('mic').value = mic; return; }
+    mic = set; write('mic', mic);
+    releaseMic();                             // the next recording opens the microphone that is there now
+    await loadTakes();
+    toFirstMissing();
+    $('recStatus').textContent = '';
+    say('Ready.');
+    renderResults();
+    await refresh();
+  }
+
   // ---------------------------------------------------------------- recording (the call's microphone settings)
+  function trackSettings() {                  // what the browser says about the track; no device names
+    var track = stream.getAudioTracks()[0], s = track && track.getSettings ? track.getSettings() : {};
+    var out = {};
+    if (s.sampleRate) out.rate = Math.round(s.sampleRate);
+    [['echo', 'echoCancellation'], ['noise', 'noiseSuppression'], ['gain', 'autoGainControl']].forEach(function (pair) {
+      if (s[pair[1]] !== undefined) out[pair[0]] = s[pair[1]] ? 1 : 0;
+    });
+    return out;
+  }
   function releaseMic() {
     if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
     stream = null;
@@ -115,7 +183,8 @@
     else $('take').removeAttribute('src');
     $('record').textContent = recorder ? 'Stop' : take ? 'Record again' : 'Record';
     $('record').classList.toggle('recording', !!recorder);
-    $('record').disabled = busy;
+    $('record').disabled = busy || !mic;
+    $('mic').disabled = busy || !!recorder;
     $('prev').disabled = busy || !!recorder || current === 0;
     $('next').disabled = busy || !!recorder || current === info.sentences.length - 1;
   }
@@ -137,6 +206,7 @@
       return;
     }
     chunks = [];
+    recordedTrack = trackSettings();
     recorder.ondataavailable = function (e) { if (e.data && e.data.size) chunks.push(e.data); };
     recorder.start(250);
     takeTimer = setTimeout(stopRecording, MAX_TAKE_MS);
@@ -156,12 +226,15 @@
         if (!Stt.trimLeadingSilence(pcm)) {
           $('recStatus').textContent = 'There is no sound in that recording. Please record it again.';
         } else {
-          var take = { n: n, text: info.sentences[n - 1], blob: blob };
-          await database('readwrite', function (store) { return store.put(take); });
-          var cleared = Object.keys(results).length > 0;
-          takes[n] = take; results = {}; write('results', null); renderResults();
+          var take = { n: n, text: info.sentences[n - 1], blob: blob, mic: mic, track: recordedTrack };
+          await storeTake(take);
+          var old = Object.keys(results).filter(function (key) { return results[key].mic === mic; });
+          var cleared = old.length > 0;
+          old.forEach(function (key) { delete results[key]; });
+          takes[n] = take; write('results', results); renderResults();
+          report(Object.assign({ ev: 'record', n: n, mime: r.mimeType || undefined }, recordedTrack));
           $('recStatus').textContent = 'Saved. Listen, record again, or go to the next one.' +
-            (cleared ? ' Earlier results were cleared: a recording changed.' : '');
+            (cleared ? ' Earlier results of this set were cleared: a recording changed.' : '');
         }
       } catch (e) {
         $('recStatus').textContent = 'The recording could not be saved: ' + e.message;
@@ -345,11 +418,11 @@
   }
 
   async function runModel(model, withVoice) {
-    var key = model + (withVoice ? '+voice' : ''), voice = withVoice ? 1 : 0, stage = withVoice ? 'voice' : 'load';
-    var result = results[key] = { model: model, voice: voice, rows: {} };
+    var voice = withVoice ? 1 : 0, stage = withVoice ? 'voice' : 'load';
+    var result = results[keyOf(model, voice, mic)] = { model: model, voice: voice, mic: mic, rows: {} };
     var label = NAMES[model] + (withVoice ? ' + voice' : ''), n = null, voiceWorker = null;
     var keep = function () { write('results', results); renderResults(); };
-    var mark = function () { write('busy', { model: model, voice: voice, stage: stage, n: n }); };
+    var mark = function () { write('busy', { model: model, voice: voice, mic: mic, stage: stage, n: n }); };
     keep();
     try {
       mark();
@@ -400,14 +473,71 @@
     dropWorkers(); write('busy', null); keep();
   }
 
+  // ---------------------------------------------------------------- the reference from the server
+  var pause = function (ms) { return new Promise(function (res) { setTimeout(res, ms); }); };
+  var failure = function (code, message) { return Object.assign(new Error(message || code), { code: code }); };
+  async function transcribeOnServer(take) {             // -> {text, audio_s, stt_ms}
+    for (var attempt = 0; ; attempt++) {
+      var ctl = sending = new AbortController(), timer = setTimeout(function () { ctl.abort(); }, SEND_TIMEOUT_MS), r;
+      try {
+        r = await fetch('/api/stt-test-reference', {
+          method: 'POST', credentials: 'same-origin', signal: ctl.signal, body: take.blob,
+          headers: { 'Content-Type': take.blob.type || 'application/octet-stream', 'X-Take': String(take.n),
+                     'X-Mic': mic, 'X-Account': account }
+        });
+        if (r.ok) return await r.json();
+      } catch (e) {
+        throw failure(ctl.signal.aborted ? 'timeout' : 'server', e.message);
+      } finally {
+        clearTimeout(timer);
+      }
+      if (r.status === 429 && attempt < SEND_RETRIES && !stopped) { await pause(SEND_RETRY_MS); continue; }
+      if (r.status === 409) location.reload();                              // somebody else has signed in
+      throw failure([401, 403, 409].indexOf(r.status) >= 0 ? 'signin' : r.status === 429 ? 'busy' : 'server',
+                    'HTTP ' + r.status);
+    }
+  }
+  function sendForReference() {
+    return exclusive(async function () {
+      if (!mic || !count() || !await samePerson()) return;
+      var result = results[keyOf('server', 0, mic)] = { model: 'server', voice: 0, mic: mic, rows: {} };
+      var numbers = Object.keys(takes).map(Number).sort(function (a, b) { return a - b; });
+      report({ ev: 'start', model: 'server' });
+      $('bar').max = numbers.length; $('bar').value = 0; $('bar').hidden = false;
+      try {
+        for (var i = 0; i < numbers.length && !stopped; i++) {
+          var take = takes[numbers[i]];
+          say('Server: recording ' + (i + 1) + ' of ' + numbers.length + '…');
+          var r = await transcribeOnServer(take), s = Score.score(take.text, r.text);
+          result.rows[take.n] = { n: take.n, text: r.text, errors: s.errors, words: s.words };
+          report({ ev: 'take', model: 'server', n: take.n, errors: s.errors, words: s.words, proc_ms: r.stt_ms,
+                   audio_s: r.audio_s, mime: take.blob.type || undefined, text: r.text });
+          write('results', results); renderResults();
+          $('bar').value = i + 1;
+        }
+        if (stopped) throw failure('stopped');
+        report({ ev: 'done', model: 'server' });
+        say('Finished. The server\'s result is in the table below and in its log; it kept no audio.');
+      } catch (e) {
+        var code = stopped ? 'stopped' : e.code || 'server';
+        result.failed = { stage: 'send', code: code };
+        report({ ev: 'error', model: 'server', stage: 'send', code: code });
+        say(stopped ? 'Stopped.' : 'Sending stopped (' + code + '): ' + e.message);
+      }
+      $('bar').hidden = true;
+      write('results', results); renderResults();
+    });
+  }
+
   // ---------------------------------------------------------------- the table
-  var COLUMNS = ['', 'Word errors', 'Wait after speech (median / longest)', 'Work ÷ audio', 'Load', 'Download', 'Memory'];
+  var COLUMNS = ['', 'Words right (higher is better)', 'Wait after speech (median / longest)', 'Work ÷ audio', 'Load', 'Download', 'Memory'];
   function cell(tr, text, cls) {
     var td = document.createElement('td'); td.textContent = text; if (cls) td.className = cls;
     td.dataset.label = COLUMNS[tr.children.length];             // shown on a narrow screen, where a row is a block
     tr.appendChild(td);
   }
   function downloadOf(model) {
+    if (model === 'server') return '';
     if (model === 'base') return sttInfo ? mb(sttInfo.total_bytes) + ' MB' : '';
     var m = info.models.filter(function (x) { return x.id === model; })[0];
     return mb(m.bytes + info.lib_bytes) + ' MB';
@@ -416,19 +546,27 @@
     var body = $('rows'), details = $('details'), open = {};
     Array.prototype.forEach.call(details.querySelectorAll('details'), function (d) { open[d.dataset.key] = d.open; });
     body.textContent = ''; details.textContent = '';
-    MODELS.forEach(function (model) {
-      [model, model + '+voice'].forEach(function (key) {
-        var r = results[key];
+    var keys = [];
+    ['server'].concat(MODELS).forEach(function (model) {
+      [0, 1].forEach(function (voice) {
+        Object.keys(OFFSET).forEach(function (set) { keys.push([model, keyOf(model, voice, set)]); });
+      });
+    });
+    keys.forEach(function (pair) {
+        var model = pair[0], key = pair[1], r = results[key];
         if (!r) return;
         var rows = Object.keys(r.rows).map(function (n) { return r.rows[n]; });
-        var s = Score.summarise(rows), name = NAMES[model] + (r.voice ? ' + voice' : '');
+        var s = Score.summarise(rows);
+        var name = NAMES[model] + (r.voice ? ' + voice' : '') + (r.mic ? ' · ' + MICS[r.mic] : '');
         var tr = document.createElement('tr');
         cell(tr, name);
-        cell(tr, (s.words ? s.errors + ' of ' + s.words + ' (' + (100 * s.wer).toFixed(1) + ' %), ' + s.takes + (s.takes === 1 ? ' sentence' : ' sentences') : '') +
+        cell(tr, (s.words ? Score.percentRight(s.errors, s.words) + ' % right: ' + s.errors + (s.errors === 1 ? ' error' : ' errors') +
+                  ' in ' + s.words + ' words, ' + s.takes + (s.takes === 1 ? ' sentence' : ' sentences') : '') +
                  (r.failed ? (s.words ? '; ' : '') + 'FAILED at ' + r.failed.stage + ': ' + r.failed.code : ''),
              r.failed ? 'wrong' : '');
-        cell(tr, s.takes ? sec(s.wait_median_ms) + ' / ' + sec(s.wait_max_ms) : '');
-        cell(tr, s.load_ratio === null ? '' : s.load_ratio.toFixed(2));
+        var timed = s.takes && model !== 'server';          // the server's times say nothing about the phone
+        cell(tr, timed ? sec(s.wait_median_ms) + ' / ' + sec(s.wait_max_ms) : '');
+        cell(tr, timed && s.load_ratio !== null ? s.load_ratio.toFixed(2) : '');
         cell(tr, sec(r.load_ms));
         cell(tr, downloadOf(model));
         cell(tr, [r.heap_mb ? r.heap_mb + ' MB' : '', r.voice_heap_mb ? 'voice ' + r.voice_heap_mb + ' MB' : '']
@@ -442,13 +580,14 @@
         rows.sort(function (a, b) { return a.n - b.n; }).forEach(function (row) {
           var p = document.createElement('p'), facts = document.createElement('span');
           facts.className = row.errors ? 'wrong' : 'note';
-          facts.textContent = ' [' + row.errors + ' errors, wait ' + sec(row.wait_ms) +
-            (model === 'base' ? '' : ', settled ' + sec(row.settled_ms)) + (row.hidden ? ', page was hidden' : '') + ']';
+          facts.textContent = ' [' + row.errors + (row.errors === 1 ? ' error' : ' errors') +
+            (model === 'server' ? '' : ', wait ' + sec(row.wait_ms)) +
+            (model === 'server' || model === 'base' ? '' : ', settled ' + sec(row.settled_ms)) +
+            (row.hidden ? ', page was hidden' : '') + ']';
           p.append(row.n + '. ' + (row.text || '(nothing)'), facts);
           box.appendChild(p);
         });
         details.appendChild(box);
-      });
     });
   }
 
@@ -459,10 +598,11 @@
     $('download').disabled = busy || !missing;
     $('download').textContent = missing ? 'Download about ' + mb(missing) + ' MB' : 'Downloaded';
     var have = !await cached(myCache(), info.files).then(function (m) { return m.length; });
-    $('runAll').disabled = busy || !count() || !have || !sttInfo;
+    $('runAll').disabled = busy || !mic || !count() || !have || !sttInfo;
+    $('send').disabled = busy || !!recorder || !mic || !count();
     Array.prototype.forEach.call(document.querySelectorAll('button[data-model]'), function (b) {
       var base = b.dataset.model === 'base';
-      b.disabled = busy || !count() || (base ? !sttInfo : !have);
+      b.disabled = busy || !mic || !count() || (base ? !sttInfo : !have);
     });
     $('voice').disabled = busy || !voiceInfo;
     $('stop').disabled = !busy;
@@ -495,7 +635,7 @@
   }
 
   async function deleteTakes() {
-    if (!window.confirm('Delete all recordings and results from this device?')) return;
+    if (!window.confirm('Delete all recordings (every set) and results from this device?')) return;
     await database('readwrite', function (store) { return store.clear(); });
     takes = {}; results = {}; write('results', null); current = 0;
     renderResults();
@@ -534,19 +674,24 @@
     sttInfo = Stt ? await getJson('/api/stt') : null;
     voiceInfo = await getJson('/api/device-voice');
     $('size').textContent = mb(total(info.files));
+    mic = MICS[read('mic')] ? read('mic') : '';
+    $('mic').value = mic;
+    $('reference').hidden = !info.reference;
     await loadTakes();
     results = read('results') || {};
     var left = read('busy');
     if (left) {                                    // the browser closed the page while a model was at work
       write('busy', null);
-      var key = left.model + (left.voice ? '+voice' : '');
-      results[key] = results[key] || { model: left.model, voice: left.voice, rows: {} };
+      var key = keyOf(left.model, left.voice, left.mic);
+      results[key] = results[key] || { model: left.model, voice: left.voice, mic: left.mic, rows: {} };
       results[key].failed = { stage: left.stage, code: 'page_died' };
       write('results', results);
-      report({ ev: 'error', model: left.model, voice: left.voice, stage: left.stage,
+      report({ ev: 'error', model: left.model, voice: left.voice, mic: left.mic, stage: left.stage,
                code: 'page_died', n: left.n || undefined });
     }
-    while (current < info.sentences.length - 1 && takes[current + 1]) current++;
+    toFirstMissing();
+    $('mic').onchange = chooseMic;
+    $('send').onclick = sendForReference;
     $('record').onclick = toggleRecord;
     $('prev').onclick = function () { move(-1); };
     $('next').onclick = function () { move(1); };
@@ -555,13 +700,15 @@
     Array.prototype.forEach.call(document.querySelectorAll('button[data-model]'), function (b) {
       b.onclick = function () { run([b.dataset.model]); };
     });
-    $('stop').onclick = function () { stopped = true; dropWorkers(); };
+    $('stop').onclick = function () { stopped = true; if (sending) sending.abort(); dropWorkers(); };
     $('deleteTakes').onclick = deleteTakes;
     $('deleteModels').onclick = deleteModels;
     renderResults();
     await refresh();
     say(left ? 'Last time the page closed while ' + NAMES[left.model] + ' was at "' + left.stage + '" (noted in the table).'
-      : !sttInfo ? 'This server does not offer recognition on the device, so base cannot be compared.' : 'Ready.');
+      : !sttInfo ? 'This server does not offer recognition on the device, so base cannot be compared.'
+      : !mic && count() ? 'First choose above what your ' + count() + ' earlier recordings were made with.'
+      : !mic ? 'Choose above what you record with.' : 'Ready.');
   }
 
   window.addEventListener('pagehide', function () { write('busy', null); releaseMic(); });   // closed normally: not a crash

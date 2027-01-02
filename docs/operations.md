@@ -181,8 +181,8 @@ them); calls need only the first two.
 
 ### Speech recognition comparison (`/stt-test`)
 
-Which recognition suits this phone and this voice? Sign in, open `/stt-test`, record the 20 sentences (they stay on the
-phone), press *Download* (about 535 MB of streaming models, plus the call's own files if the browser lacks them; use
+Which recognition suits this phone and this voice? Sign in, open `/stt-test`, choose what you record with, record
+the 20 sentences (they stay on the phone unless sent for a reference, below), press *Download* (about 535 MB of streaming models, plus the call's own files if the browser lacks them; use
 Wi-Fi), then *Run all four* and keep the page in front. Run it a second time with *with the tutor's voice model loaded
 too* ticked: a call needs both to fit. A run feeds the streaming models at the speed of speech, so each takes as long as
 the recordings. The table is on the page; the server log has the same numbers in lines starting `stt test`
@@ -194,6 +194,15 @@ and `stt-test` (`scripts/deploy-vps.sh` fetches both), and for the voice option 
 What it does not show: the sentences are read, not spontaneous; one speaker in one room; all models run once on the same
 recordings, so a few words of difference are noise; the streaming models are cut by this page's pause rule, not driven
 from a live microphone; their thread count is the library's own (base is capped at two threads on a phone, as in a call).
+
+**Recorded with** (Bluetooth headset, wired headset, phone microphone) is chosen before recording; each choice keeps its
+own set of recordings and results, and is on every log line (`mic=`). A `ev=record` line says what the browser reports
+for the microphone track (`rate`, `echo`, `noise`, `gain`) and the recorder's type (`mime`); no device names. **Words
+right** on the page is 100 minus the errors per 100 words; the log keeps `errors` and `words`.
+
+**Reference from the server** (owner): the button sends the chosen set to this server, where the recognition a call uses
+there (`AI_TUTOR_STT_MODEL`) transcribes each recording; `model=server` lines and a table row. Server right and the
+phone's models wrong: the recordings are fine. Both wrong: look at the recordings.
 
 ### Speech synthesis on the device
 

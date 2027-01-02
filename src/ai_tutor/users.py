@@ -112,7 +112,8 @@ class Space:
         self.segment_slots = threading.BoundedSemaphore(segments_at_once)
         self.turns, self.segments, self.visibility = Window(), Window(), Window()
         self.speaks, self.voice_reports, self.tts_test_reports = Window(), Window(), Window()
-        self.stt_test_reports = Window()
+        self.stt_test_reports, self.stt_test_references = Window(), Window()
+        self.stt_test_reference_lock = threading.Lock()     # one recording of /stt-test transcribed at a time
 
     @property
     def conversations(self):

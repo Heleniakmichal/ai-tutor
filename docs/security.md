@@ -332,10 +332,16 @@ same URLs: see below.)
 
 A page for one measurement: which speech recognition suits the owner's phone? ([operations](operations.md))
 
-* The page, its scripts, the files, `GET /api/stt-test` and `POST /api/stt-test-result` need the sign-in; the POST also
-  the same origin. The URL can only name a file of the model manifest; the code among them is hashed by the server before
+* The page, its scripts, the files, `GET /api/stt-test` and the two POSTs need the sign-in; the POSTs also the same
+  origin. The URL can only name a file of the model manifest; the code among them is hashed by the server before
   it is served. Nothing is loaded from another site.
-* The recordings are kept in the browser (IndexedDB) until deleted on the page, and are never uploaded.
+* The recordings are kept in the browser (IndexedDB) until deleted on the page. They are uploaded only when the owner
+  presses the button for a reference transcription.
+* **`POST /api/stt-test-reference`**: one recording (at most 2 MB, 60 s) -> the text the call's server recognition makes
+  of it. Owner only (403), and only recordings of the signed-in account (`X-Account`, else 409). One at a time, 60 a
+  minute. Recognition serves one job after the other, so a call waits behind one recording at most. The audio is written
+  to a private temporary directory for the converter and removed before the reply; nothing of it is kept, and it uses no
+  call history, daily count or usage record of a turn. This route logs numbers only.
 * **Per user** ([Users](#users)): recordings and results in the browser belong to the account that made them and are
   removed when another account opens this page or the call page. Reports are limited per user (240 a minute, 2 KB each).
   A report names the account it was measured under; for any other sign-in it is refused (409) and nothing is logged.

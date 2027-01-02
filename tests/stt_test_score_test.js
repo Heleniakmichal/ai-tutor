@@ -105,4 +105,11 @@ assert.deepStrictEqual(
   { takes: 2, errors: 1, words: 10, wer: 0.1, wait_median_ms: 1500, wait_max_ms: 2000, load_ratio: 0.2 });
 assert.strictEqual(S.summarise([]).wer, null);
 
+// ---- what the page shows: words right, higher is better
+assert.strictEqual(S.percentRight(0, 264), 100);
+assert.strictEqual(S.percentRight(1, 264), 99);                 // one error is never shown as 100
+assert.strictEqual(S.percentRight(248, 264), 6);                // "94 % errors"
+assert.strictEqual(S.percentRight(9, 4), 0);                    // more added words than words read
+assert.strictEqual(S.percentRight(0, 0), null);
+
 console.log('stt test scoring: ok');

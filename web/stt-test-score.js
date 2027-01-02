@@ -109,6 +109,12 @@
     return { errors: wordErrors(ref, normalise(recognised)), words: ref.length };
   }
 
+  /* What the page shows: 100 = no errors, never below 0 (added words can outnumber the words read). Rounded down, so
+   * that one error is never shown as 100. */
+  function percentRight(errors, words) {
+    return words ? Math.max(0, Math.floor(100 * (words - errors) / words)) : null;
+  }
+
   // ---------------------------------------------------------------- the recording, cut as the call cuts it
   var RATE = 16000, FRAME = 320;                            // 20 ms
   var PAUSE_MS = 900, MAX_SEGMENT_MS = 30000;               // app.js: SEGMENT_SILENCE_MS, MAX_SEGMENT_MS
@@ -169,6 +175,7 @@
              load_ratio: audio ? proc / 1000 / audio : null };
   }
 
-  return { normalise: normalise, wordErrors: wordErrors, score: score, cutLikeTheCall: cutLikeTheCall,
+  return { normalise: normalise, wordErrors: wordErrors, score: score, percentRight: percentRight,
+           cutLikeTheCall: cutLikeTheCall,
            queuedWaitMs: queuedWaitMs, median: median, summarise: summarise, RATE: RATE, PAUSE_MS: PAUSE_MS };
 });

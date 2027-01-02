@@ -48,6 +48,7 @@ ROUTES = {
     "/api/speak": "rate_limits", "/api/device-voice-report": "rate_limits", "/api/call-visibility": "rate_limits",
     "/api/tts-test": None, "/api/tts-test-result": "rate_limits",
     "/api/stt-test": "recognition_comparison", "/api/stt-test-result": "rate_limits",
+    "/api/stt-test-reference": "recognition_comparison",
     "/api/store": "saved_conversations", "/api/conversations": "saved_conversations",
     "/api/conversations/": "saved_conversations", "/api/saving": "consent",
     "/api/conversations/delete": "saved_conversations", "/api/conversations/delete-all": "saved_conversations",
@@ -290,6 +291,17 @@ class FileTests(TwoUsers):
         lines = [c.args[0] for c in log.call_args_list if c.args[0].startswith("stt test")]
         self.assertEqual(lines, [f'stt test ev=take model=base n=1 errors=0 text="{A_SECRET}"',
                                  "stt test user=other ev=take model=base n=1 errors=0"])
+
+        # recordings are sent for a reference by the owner only, and only the owner's own
+        self.assertEqual((self.a.get("/api/stt-test")["reference"], self.b.get("/api/stt-test")["reference"]),
+                         (True, False))
+        self.app.stt = mock.Mock(return_value={"text": A_SECRET, "seconds": 1.0})
+        send = lambda person, account: person.req(  # noqa: E731
+            "POST", "/api/stt-test-reference", b"audio", {"X-Take": "1", "X-Mic": "phone", "X-Account": account})[0]
+        self.assertEqual([send(self.b, "guest"), send(self.b, "owner"), send(self.a, "guest")], [403, 403, 409])
+        self.app.stt.assert_not_called()
+        self.assertEqual(send(self.a, "owner"), 200)
+        self.app.stt.assert_called_once()
 
     def test_restart(self):
         with mock.patch.object(vcs, "running_under_systemd", lambda: True):
