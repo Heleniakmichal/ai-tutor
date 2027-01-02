@@ -144,7 +144,7 @@ class ServedTests(ServerCase):
             patch.start()
             self.addCleanup(patch.stop)
         self.app._tts_test = None
-        self.app._tts_test_reports.clear()
+        self.app.owner_space.tts_test_reports.times.clear()
 
     def info(self):
         st, _, data = self.req("GET", "/api/tts-test", headers=self.bearer())

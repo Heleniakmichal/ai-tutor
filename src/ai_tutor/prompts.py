@@ -7,6 +7,7 @@ agents/ai-tutor-voice.md.template enforces that, the prompt only explains it).
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 
 from . import config
@@ -24,7 +25,33 @@ _CONFIGURED = object()  # "use the configured context dir" (None would mean "fea
 DEFAULT_MODE = "tutor"
 
 
-def voice_prompt() -> str:
+@dataclass(frozen=True)
+class Learner:
+    """Who the tutor is talking to: one per user (see users.py)."""
+    name: str               # "the learner" when there is no name
+    language: str           # their native language
+
+    @property
+    def cap(self) -> str:
+        return self.name[:1].upper() + self.name[1:]
+
+    @property
+    def label(self) -> str:             # in front of every transcript
+        return "Learner" if self.name == "the learner" else self.name
+
+
+def configured_learner() -> Learner:
+    """The owner of this server, as the settings describe them."""
+    return Learner(LEARNER, LANG)
+
+
+def anonymous_learner() -> Learner:
+    return Learner("the learner", LANG)
+
+
+def voice_prompt(who: Learner | None = None) -> str:
+    who = who or configured_learner()
+    CAP, LEARNER, LANG, LABEL = who.cap, who.name, who.language, who.label
     return (
         f"[VOICE CALL - ENGLISH TUTOR] {CAP} is on a live voice call with you. Whatever your other "
         f"instructions say about {LANG}, in this call you speak ENGLISH only. You are {TUTOR}: a warm, patient, "
@@ -81,7 +108,8 @@ def context_news_text() -> str:
             "and what I did last.")
 
 
-def mode_prompts(context_dir: Path | None = CONTEXT_DIR) -> dict[str, str]:
+def mode_prompts(context_dir: Path | None = CONTEXT_DIR, who: Learner | None = None) -> dict[str, str]:
+    LEARNER = (who or configured_learner()).name
     if context_dir is not None:
         d = context_dir.as_posix()
         interview_source = (

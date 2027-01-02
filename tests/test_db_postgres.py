@@ -266,3 +266,36 @@ class CommandTests(PostgresCase):
         self.assertEqual(self.run_main("delete-note", "plan.md")[0], 0)
         self.assertEqual(self.run_main("delete-note", "plan.md")[0], 1)
         self.assertEqual(self.run_main("nonsense")[0], 2)
+
+
+class TwoUsersTests(PostgresCase):
+    def test_two_stores_on_one_database_see_their_own_rows_only(self):
+        """The server's two users against the real SQL (the routes are in test_users.py)."""
+        state = Path(tempfile.mkdtemp(prefix="ai-tutor-test-"))
+        self.addCleanup(shutil.rmtree, state, True)
+        with contextlib.redirect_stderr(io.StringIO()):
+            stores = {}
+            for handle in ("owner", "guest"):
+                stores[handle] = store = saved.SavedStore(
+                    api_agent.HistoryStore(state / handle / "conversations"), self.db, state / handle, start=False,
+                    handle=handle, owns_db=False)
+                self.addCleanup(store.close)
+                store.set_saving(True, "c", "l")
+            a, b = stores["owner"], stores["guest"]
+            ids = {h: self.db.find_user(h) for h in stores}
+            self.assertNotEqual(ids["owner"], ids["guest"])
+            self.db.put_note(ids["owner"], "cv.md", "heliotrope")
+            a._load_notes()
+            b._load_notes()
+            conv = a.claim("c", "l")
+            a.append(conv, a.generation, [{"role": "user", "text": "a secret"}])
+            while a.status()["pending"] and a.flush_one():
+                pass
+            self.assertNotIn("heliotrope", b.notes_prompt())
+            self.assertEqual((b.list(), b.open(conv)), ([], None))
+            self.assertNotEqual(b.claim("c", "l", "", conv), conv)
+            b.delete(conv)
+            b.delete_all()
+            self.assertEqual([m["text"] for m in a.open(conv)["messages"]], ["a secret"])
+            b.set_saving(False, "c", "l")
+            self.assertEqual((self.db.saving(ids["owner"]), self.db.saving(ids["guest"])), (True, False))

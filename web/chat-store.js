@@ -2,7 +2,8 @@
  * One record: {v, id, user, server, entries: [{k: 'me'|'al'|'gap', t: text, w: label}]}
  *   v      format of the record       id      this conversation (stays until "New conversation" / sign-out)
  *   user   whose it is                server  the server's conversation that the tutor's memory belongs to
- * Bounded in size; unusable data is removed; without storage everything simply does nothing. */
+ * Bounded in size; unusable data is removed; without storage everything simply does nothing.
+ * `claim(account)` keeps all of that, and what else here belongs to a person, from the next person on this browser. */
 (function (root, factory) {
   var api = factory();
   if (typeof module === 'object' && module.exports) module.exports = api;
@@ -11,6 +12,12 @@
   'use strict';
 
   var KEY = 'alcall.chat', VERSION = 1;
+  // whose the data below is. The server names the account (GET /api/conversation); without a name it is the owner's,
+  // who was the only account when browsers stored nothing about this
+  var ACCOUNT_KEY = 'alcall.account', OWNER = 'owner';
+  // what one person wrote or opened: the transcript, the open conversation, the end phrase they typed. The other
+  // settings (voice, mode, downloads) describe the device
+  var PRIVATE_KEYS = [KEY, 'alcall.conv', 'alcall.phrase'];
   var MAX_ENTRIES = 200, MAX_CHARS = 100000, MAX_TEXT = 8000, MAX_LABEL = 120, MAX_ID = 64;
   var KINDS = { me: 1, al: 1, gap: 1 };       // the learner, the tutor, "the tutor does not remember what is above"
 
@@ -64,10 +71,24 @@
         clear();                          // rather no transcript than an outdated one
         return false;
       },
-      clear: clear
+      clear: clear,
+      /* -> true when something of another account was here and has been removed */
+      claim: function (account) {
+        if (typeof account !== 'string' || !account) return false;        // a server without accounts
+        try {
+          var s = storage(), was = s.getItem(ACCOUNT_KEY) || OWNER, removed = false;
+          if (was !== account) {
+            PRIVATE_KEYS.forEach(function (k) {
+              if (s.getItem(k) !== null) { s.removeItem(k); removed = true; }
+            });
+          }
+          s.setItem(ACCOUNT_KEY, account);
+          return removed;
+        } catch (e) { return false; }
+      }
     };
   }
 
-  return { KEY: KEY, VERSION: VERSION, MAX_ENTRIES: MAX_ENTRIES, MAX_CHARS: MAX_CHARS, MAX_TEXT: MAX_TEXT,
+  return { KEY: KEY, ACCOUNT_KEY: ACCOUNT_KEY, VERSION: VERSION, MAX_ENTRIES: MAX_ENTRIES, MAX_CHARS: MAX_CHARS, MAX_TEXT: MAX_TEXT,
            createStore: createStore };
 });

@@ -92,8 +92,10 @@ class ServerCase(unittest.TestCase):
     def setUp(self):
         self.app._auth_fails.clear()
         self.app._auth_fails_by_hint.clear()
-        self.app._turns.clear()
-        self.app._segments.clear()
+        self.app.owner_space.turns.times.clear()
+        self.app.owner_space.segments.times.clear()
+        self.app._all_turns.times.clear()
+        self.app._all_segments.times.clear()
 
     def req(self, method, path, body=None, headers=None, raw_headers_only=False):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
@@ -405,16 +407,16 @@ class LimitTests(ServerCase):
         c.close()
 
     def test_turn_rate_limit_and_single_flight(self):
-        self.app._turns.extend([__import__("time").time()] * vcs.TURNS_PER_MINUTE)
+        self.app.owner_space.turns.times.extend([__import__("time").monotonic()] * vcs.TURNS_PER_MINUTE)
         st, _, _ = self.req("POST", "/api/turn", body=b"x" * 2000, headers=self.bearer())
         self.assertEqual(st, 429)
-        self.app._turns.clear()
-        self.assertTrue(self.app.turn_lock.acquire(blocking=False))
+        self.app.owner_space.turns.times.clear()
+        self.assertTrue(self.app.owner_space.turn_lock.acquire(blocking=False))
         try:
             st, _, _ = self.req("POST", "/api/turn", body=b"x" * 2000, headers=self.bearer())
             self.assertEqual(st, 429)
         finally:
-            self.app.turn_lock.release()
+            self.app.owner_space.turn_lock.release()
 
 
 class TurnStreamTests(ServerCase):
@@ -847,19 +849,19 @@ class TurnStreamTests(ServerCase):
             self.assertTrue(state["closed"], "agent run was not aborted after the client left")
             self.assertLess(time.time() - t0, 3)
             for _ in range(40):  # turn lock must be free again
-                if not self.app.turn_lock.locked():
+                if not self.app.owner_space.turn_lock.locked():
                     break
                 time.sleep(0.05)
-            self.assertFalse(self.app.turn_lock.locked())
+            self.assertFalse(self.app.owner_space.turn_lock.locked())
         finally:
             self.app.agent = old
 
     def test_reset_clears_session(self):
-        self.app.sessions.set("ses_abc123")
-        self.assertEqual(self.app.sessions.get(), "ses_abc123")
+        self.app.owner_space.sessions.set("ses_abc123")
+        self.assertEqual(self.app.owner_space.sessions.get(), "ses_abc123")
         st, _, _ = self.req("POST", "/api/reset", body="{}", headers=self.bearer())
         self.assertEqual(st, 200)
-        self.assertIsNone(self.app.sessions.get())
+        self.assertIsNone(self.app.owner_space.sessions.get())
 
 
 class ConversationTests(ServerCase):
@@ -869,14 +871,14 @@ class ConversationTests(ServerCase):
 
     def setUp(self):
         super().setUp()
-        self.app.sessions.clear()
+        self.app.owner_space.sessions.clear()
         self.app.session_alive = lambda sid, cwd: True
         self.n = 0
 
         def agent(text, mode, ping=None):                       # like the real one: creates a session, then reuses it
-            if not self.app.sessions.get(self.CWD):
+            if not self.app.owner_space.sessions.get(self.CWD):
                 self.n += 1
-                self.app.sessions.set(f"ses_{self.n}", self.CWD, self.app.sessions.generation)
+                self.app.owner_space.sessions.set(f"ses_{self.n}", self.CWD, self.app.owner_space.sessions.generation)
             yield "That sounds really nice, tell me more about it."
         self.app.agent = agent
 
@@ -914,7 +916,7 @@ class ConversationTests(ServerCase):
 
     def test_session_file_holds_no_conversation_text(self):
         self.turn("owner@example.com")
-        data = self.app.sessions.path.read_text(encoding="utf-8")
+        data = self.app.owner_space.sessions.path.read_text(encoding="utf-8")
         self.assertEqual(set(json.loads(data)), {"session_id", "cwd", "updated", "conv", "cred", "user"})
         for private in ("hello", "sounds", "owner@example.com", TOKEN, self.app.cookie):
             self.assertNotIn(private, data)
@@ -925,7 +927,7 @@ class ConversationTests(ServerCase):
         self.app.session_alive = lambda sid, cwd: asked.append(sid) or False
         self.assertEqual(self.info()["conversation"], "")
         self.assertEqual(asked, ["ses_1"])
-        self.assertIsNone(self.app.sessions.get())
+        self.assertIsNone(self.app.owner_space.sessions.get())
         self.app.session_alive = lambda sid, cwd: True
         self.assertNotEqual(self.turn(), first)
 
@@ -933,7 +935,7 @@ class ConversationTests(ServerCase):
         first = self.turn()
         self.app.session_alive = lambda sid, cwd: False
         self.assertNotEqual(self.turn(), first)
-        self.assertEqual(self.app.sessions.get(), "ses_2")
+        self.assertEqual(self.app.owner_space.sessions.get(), "ses_2")
 
     def test_another_tailnet_user_gets_nothing_of_it(self):
         first = self.turn("alice@example.com")
@@ -943,7 +945,7 @@ class ConversationTests(ServerCase):
         self.assertNotEqual(mine["user"], other["user"])
         self.assertEqual(self.info()["conversation"], first)          # on the computer itself there is no header
         self.assertNotEqual(self.turn("bob@example.com"), first)
-        self.assertEqual(self.app.sessions.get(), "ses_2")             # a session of their own
+        self.assertEqual(self.app.owner_space.sessions.get(), "ses_2")             # a session of their own
 
     def test_changed_credentials_end_the_conversation(self):
         first, owner, cookie = self.turn(), self.info()["user"], self.app.cookie
@@ -953,7 +955,7 @@ class ConversationTests(ServerCase):
             self.assertEqual(now["conversation"], "")
             self.assertNotEqual(now["user"], owner)
             self.assertNotEqual(self.turn(), first)
-            self.assertEqual(self.app.sessions.get(), "ses_2")
+            self.assertEqual(self.app.owner_space.sessions.get(), "ses_2")
         finally:
             self.app.cookie = cookie
 
@@ -961,11 +963,11 @@ class ConversationTests(ServerCase):
         self.turn()
         st, _, _ = self.req("POST", "/api/logout", body="{}", headers=self.bearer({"Origin": "https://evil.example"}))
         self.assertEqual(st, 403)
-        self.assertEqual(self.app.sessions.get(), "ses_1")
+        self.assertEqual(self.app.owner_space.sessions.get(), "ses_1")
         st, r, _ = self.req("POST", "/api/logout", body="{}", headers=self.bearer())
         self.assertEqual(st, 200)
         self.assertRegex(r.getheader("Set-Cookie"), r"^vc_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
-        self.assertIsNone(self.app.sessions.get())
+        self.assertIsNone(self.app.owner_space.sessions.get())
 
     def test_the_sign_in_page_removes_the_stored_transcript(self):
         _, _, page = self.req("GET", "/", headers={"Accept": "text/html"})
@@ -974,17 +976,17 @@ class ConversationTests(ServerCase):
         self.assertIn(f"localStorage.removeItem('{key}')".encode(), page)
 
     def test_a_session_stored_by_the_previous_version_goes_on(self):
-        self.app.sessions.set("ses_before", self.CWD)                  # no conversation id, no owner
+        self.app.owner_space.sessions.set("ses_before", self.CWD)                  # no conversation id, no owner
         self.turn()
-        self.assertEqual(self.app.sessions.get(self.CWD), "ses_before")
+        self.assertEqual(self.app.owner_space.sessions.get(self.CWD), "ses_before")
         self.assertEqual(self.n, 0)                                    # nothing new was created
         self.assertTrue(self.info()["conversation"])
 
     def test_a_turn_that_was_started_over_cannot_bring_the_old_session_back(self):
-        generation = self.app.sessions.generation
-        self.app.sessions.clear()
-        self.app.sessions.set("ses_old", self.CWD, generation)
-        self.assertIsNone(self.app.sessions.get())
+        generation = self.app.owner_space.sessions.generation
+        self.app.owner_space.sessions.clear()
+        self.app.owner_space.sessions.set("ses_old", self.CWD, generation)
+        self.assertIsNone(self.app.owner_space.sessions.get())
 
 
 class SessionAliveTests(unittest.TestCase):
@@ -1150,7 +1152,7 @@ class RestartEndpointTests(ServerCase):
             self.assertEqual((r.getheader("Connection") or "").lower(), "close")
             self.assertTrue(self.fired.wait(3), "the exit callback was never called")
         self.assertTrue(self.app.restarting)
-        self.assertEqual(self.aborted, [self.app.sessions])                   # in-flight agent runs are aborted first
+        self.assertEqual(self.aborted, [self.app.owner_space.sessions])                   # in-flight agent runs are aborted first
         self.assertNotIn(TOKEN, buf.getvalue())
 
     def test_exit_waits_until_the_reply_could_be_flushed(self):
@@ -1613,27 +1615,27 @@ class SegmentEndpointTests(ServerCase):
 
     def test_rate_limit_and_inflight_cap(self):
         import time
-        self.app._segments.extend([time.time()] * vcs.SEGMENTS_PER_MINUTE)
+        self.app.owner_space.segments.times.extend([time.monotonic()] * vcs.SEGMENTS_PER_MINUTE)
         self.assertEqual(self.seg()[0], 429)
-        self.app._segments.clear()
+        self.app.owner_space.segments.times.clear()
         taken = 0
         try:
-            while self.app.segment_slots.acquire(blocking=False):
+            while self.app.owner_space.segment_slots.acquire(blocking=False):
                 taken += 1
             self.assertEqual(taken, vcs.MAX_SEGMENTS_INFLIGHT)
             self.assertEqual(self.seg()[0], 429)
         finally:
             for _ in range(taken):
-                self.app.segment_slots.release()
+                self.app.owner_space.segment_slots.release()
         self.assertEqual(self.seg()[0], 200)
-        self.app._segments.clear()
+        self.app.owner_space.segments.times.clear()
 
     def test_segments_do_not_use_the_turn_lock(self):
-        self.assertTrue(self.app.turn_lock.acquire(blocking=False))     # a turn is "running"
+        self.assertTrue(self.app.owner_space.turn_lock.acquire(blocking=False))     # a turn is "running"
         try:
             self.assertEqual(self.seg()[0], 200)
         finally:
-            self.app.turn_lock.release()
+            self.app.owner_space.turn_lock.release()
 
     def test_hallucination_dropped_when_short_or_quiet_kept_when_real(self):
         d = json.loads(self.seg(b"SAY:Thank you.", {"X-Seg-Voiced-Ms": "350"})[2])
@@ -1646,7 +1648,7 @@ class SegmentEndpointTests(ServerCase):
         self.assertEqual((d["text"], d["dropped"]), ("Thank you.", ""))
         d = json.loads(self.seg(b"SAY:...")[2])
         self.assertEqual(d["dropped"], "empty")
-        self.app._segments.clear()
+        self.app.owner_space.segments.times.clear()
 
     def test_junk_header_values_do_not_break_it(self):
         self.assertEqual(self.seg(b"SAY:Thank you.", {"X-Seg-Voiced-Ms": "abc", "X-Seg": "x" * 500})[0], 200)
@@ -1752,14 +1754,14 @@ class TextTurnTests(ServerCase):
 
     def test_rate_limit_and_single_flight_apply(self):
         import time
-        self.app._turns.extend([time.time()] * vcs.TURNS_PER_MINUTE)
+        self.app.owner_space.turns.times.extend([time.monotonic()] * vcs.TURNS_PER_MINUTE)
         self.assertEqual(self.text_turn({"text": "hello there"})[0], 429)
-        self.app._turns.clear()
-        self.assertTrue(self.app.turn_lock.acquire(blocking=False))
+        self.app.owner_space.turns.times.clear()
+        self.assertTrue(self.app.owner_space.turn_lock.acquire(blocking=False))
         try:
             self.assertEqual(self.text_turn({"text": "hello there"})[0], 429)
         finally:
-            self.app.turn_lock.release()
+            self.app.owner_space.turn_lock.release()
 
     def test_phrase_mode_instrumentation_without_content(self):
         buf = io.StringIO()
@@ -1837,7 +1839,7 @@ class CallVisibilityTests(ServerCase):
 
     def setUp(self):
         super().setUp()
-        self.app._visibility.clear()
+        self.app.owner_space.visibility.times.clear()
 
     def post(self, body, headers=None):
         err = io.StringIO()
@@ -1889,7 +1891,7 @@ class CallVisibilityTests(ServerCase):
             with self.subTest(body=body):
                 self.assertEqual(self.post(body), (400, []))
         self.assertEqual(self.post("x" * (vcs.MAX_VISIBILITY_BODY + 1))[0], 413)
-        with mock.patch.object(vcs, "VISIBILITY_PER_MINUTE", len(self.app._visibility)):
+        with mock.patch.object(vcs, "VISIBILITY_PER_MINUTE", len(self.app.owner_space.visibility.times)):
             self.assertEqual(self.post(json.dumps(self.REPORT)), (429, []))
 
 

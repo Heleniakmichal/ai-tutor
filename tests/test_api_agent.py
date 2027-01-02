@@ -430,7 +430,7 @@ class ApiServerCase(ServerCase):
     def setUp(self):
         super().setUp()
         self.client.scripts, self.client.requests, self.client.streams = [], [], []
-        self.app.forget_conversation()
+        self.app.forget_conversation(self.app.owner_space)
         (self.state / "api-usage.json").unlink(missing_ok=True)
 
     def post(self, path, body, headers=None):
@@ -469,7 +469,7 @@ class ApiServerTests(ApiServerCase):
     def test_the_next_turn_is_accepted_as_soon_as_the_answer_has_arrived(self):
         """A client may send its next turn the moment it has read the whole answer, so the turn lock has to be
         free by then. The release is made slow here: released after the last bytes, the next turn would get 429."""
-        lock = self.app.turn_lock
+        lock = self.app.owner_space.turn_lock
 
         class SlowRelease:
             acquire = lock.acquire
@@ -478,7 +478,7 @@ class ApiServerTests(ApiServerCase):
                 time.sleep(0.2)
                 lock.release()
 
-        with mock.patch.object(self.app, "turn_lock", SlowRelease()):
+        with mock.patch.object(self.app.owner_space, "turn_lock", SlowRelease()):
             self.turn()
             self.turn()
             with contextlib.redirect_stderr(io.StringIO()):
@@ -555,9 +555,9 @@ class ApiServerTests(ApiServerCase):
             sock.shutdown(socket.SHUT_RDWR)          # what the page's abort does
             c.close()
             self.assertTrue(self.client.streams[0].closed.wait(5), "the API request was not cancelled")
-            self.assertTrue(self.app.turn_lock.acquire(timeout=5))
-            self.app.turn_lock.release()
-        self.assertEqual(len(self.app.history.current()[2]), 2)
+            self.assertTrue(self.app.owner_space.turn_lock.acquire(timeout=5))
+            self.app.owner_space.turn_lock.release()
+        self.assertEqual(len(self.app.owner_space.history.current()[2]), 2)
 
 
 class OpenCodeDefaultTests(unittest.TestCase):
@@ -601,7 +601,7 @@ class OpenCodeDefaultTests(unittest.TestCase):
             app = vcs.App(TOKEN, Path(td))
             self.assertIsNone(app.api)
             self.assertEqual((app.default_model, config.BACKEND), ("sonnet", "opencode"))
-            app.forget_conversation()
+            app.forget_conversation(app.owner_space)
             self.assertEqual(list((Path(td) / "conversations").iterdir()), [])
 
 

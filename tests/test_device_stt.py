@@ -272,7 +272,7 @@ class FeatureOnTests(ServerCase):
     def test_the_reason_of_a_fallback_is_logged(self):
         for why in sorted(vcs.STT_FALLBACK_REASONS):
             for hidden in ("0", "1"):
-                self.app._segments.clear()
+                self.app.owner_space.segments.times.clear()
                 line = self.segment_line({"X-Stt-Fallback": "1", "X-Stt-Why": why, "X-Stt-Hidden": hidden})
                 self.assertTrue(line.endswith(f" stt=fallback why={why} hidden={hidden} voiced_ms=-"), line)
 
@@ -292,7 +292,7 @@ class FeatureOnTests(ServerCase):
     def test_a_fallback_line_has_the_voiced_time_as_a_clamped_number(self):
         for header, logged in (("1840", "1840"), ("731.6", "732"), ("-5", "0"), ("1e12", "600000"), ("nan", "-"),
                                ("inf", "-"), ("SECRET", "-"), ("", "-")):
-            self.app._segments.clear()
+            self.app.owner_space.segments.times.clear()
             line = self.segment_line({"X-Stt-Fallback": "1", "X-Stt-Why": "no_text", "X-Seg-Voiced-Ms": header})
             self.assertTrue(line.endswith(f" why=no_text hidden=- voiced_ms={logged}"), line)
 
@@ -311,7 +311,7 @@ class FeatureOnTests(ServerCase):
 
     def segment_of(self, heard, headers):
         """What /api/segment answers when server recognition hears `heard` -> (reply, log line)."""
-        self.app._segments.clear()
+        self.app.owner_space.segments.times.clear()
         result = {"text": heard, "seconds": 1.0, "rms": 0.05, "no_speech_prob": 0.1}
         err = io.StringIO()
         with mock.patch.object(self.app, "stt", lambda path: result), contextlib.redirect_stderr(err):
@@ -354,7 +354,7 @@ class FeatureOnTests(ServerCase):
         self.assertEqual(self.req("POST", "/api/segment-text", body)[0], 401)
         self.assertEqual(self.send(None, {"Origin": "https://evil.example"}, raw=body)[0], 403)
         for _ in range(vcs.SEGMENTS_PER_MINUTE):
-            self.assertTrue(self.app.segment_allowed())
+            self.assertTrue(self.app.segment_allowed(self.app.owner_space))
         self.assertEqual(self.send(None, raw=body)[0], 429)
         self.assertEqual(self.req("POST", "/api/segment", b"audio", self.bearer())[0], 429)
 

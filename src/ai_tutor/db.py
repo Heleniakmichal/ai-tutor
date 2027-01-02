@@ -364,7 +364,9 @@ def _kind(e: Exception) -> str:
     return f"{type(e).__name__}({state})" if state else type(e).__name__
 
 
-USER_HANDLE = "owner"       # one account today (one password); everything is stored under this user's id
+# The handle of the owner's row. The server names the handle of whoever signed in (users.py); the commands below (notes,
+# status) are the operator's and work on the owner's data only.
+USER_HANDLE = "owner"
 
 
 MAX_NOTE_CHARS = 200_000

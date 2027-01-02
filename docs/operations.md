@@ -155,6 +155,10 @@ release does not answer, the previous one is started again. The settings and sec
 state in `/var/lib/ai-tutor` are written only when missing, and a rollback does not change them. The server needs the
 database already running on its own `127.0.0.1:5432`.
 
+Separating users (AT-016) needs no data step in either direction: the owner's files and rows stay where they were and
+there is no schema change. The new `users/` folder in the state directory is ignored by an older release, and the count in
+`api-usage.json`, which both read, stays complete.
+
 On the server:
 
 ```bash

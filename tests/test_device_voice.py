@@ -191,8 +191,8 @@ class DeviceVoiceServerTests(ServerCase):
         super().setUp()
         self.spoken: list[str] = []
         self.app.tts = lambda text: self.spoken.append(text) or fake_wav(text)
-        self.app._speaks.clear()
-        self.app._voice_reports.clear()
+        self.app.owner_space.speaks.times.clear()
+        self.app.owner_space.voice_reports.times.clear()
         self.old_agent = self.app.agent
 
     def tearDown(self):
@@ -266,7 +266,7 @@ class DeviceVoiceServerTests(ServerCase):
         self.assertEqual(self.post("/api/speak", {"text": "a" * device_voice.MAX_SPEAK_BODY})[0], 413)
         self.assertEqual(self.spoken, [])
         for _ in range(device_voice.SPEAK_PER_MINUTE):
-            self.assertTrue(self.app.speak_allowed())
+            self.assertTrue(self.app.speak_allowed(self.app.owner_space))
         self.assertEqual(self.post("/api/speak", body)[0], 429)
 
     def test_speak_says_when_synthesis_fails(self):
@@ -287,7 +287,7 @@ class DeviceVoiceServerTests(ServerCase):
         self.assertEqual(self.post("/api/device-voice-report", {"ev": "other"})[0], 400)
         self.assertEqual(self.post("/api/device-voice-report", {"ev": "reply", "x": "a" * 3000})[0], 413)
         for _ in range(device_voice.REPORTS_PER_MINUTE):
-            self.app.voice_report_allowed()
+            self.app.voice_report_allowed(self.app.owner_space)
         self.assertEqual(self.post("/api/device-voice-report", body)[0], 429)
 
     def sign_in_page(self, default_voice):

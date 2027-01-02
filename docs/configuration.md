@@ -22,7 +22,9 @@ real environment variables win). The old prototype names still work as fallbacks
 | `AI_TUTOR_PUBLIC_HOST` | *(unset)* | **recommended behind `tailscale serve`**: the host name of the https link (`<machine>.<tailnet>.ts.net`). Other `Host` headers get **421** (also blunts DNS rebinding); the cookie is `Secure` whenever the host is not localhost. Unset = any host is served |
 | `AI_TUTOR_AGENT` (`AL_VOICE_CALL_AGENT`) | `opencode` | the backend: `opencode`, or `api` for the [Claude API](#the-claude-api-backend-ai_tutor_agentapi). Any other value is an OpenCode agent name to use instead of `ai-tutor-voice` (**then you own the permissions**) |
 | `AI_TUTOR_ANTHROPIC_API_KEY` | *(none)* | key of the `api` backend. Never logged, never sent to the browser, not passed to child processes |
-| `AI_TUTOR_API_DAILY_TURNS` / `AI_TUTOR_API_DAILY_USD` | `200` / `0.50` | hard daily limits of the `api` backend (`0` = send nothing) |
+| `AI_TUTOR_API_DAILY_TURNS` / `AI_TUTOR_API_DAILY_USD` | `200` / `0.50` | hard daily limits of the `api` backend (`0` = send nothing): the ceiling over all users, and the owner's limit |
+| `AI_TUTOR_API_USER_DAILY_TURNS` / `AI_TUTOR_API_USER_DAILY_USD` | `30` / `0.10` | daily limit of each user other than the owner (there are none yet, see [security](security.md#users)) |
+| `AI_TUTOR_TURNS_AT_ONCE` | `3` | turns of all users that may run together; one user has one |
 | `AI_TUTOR_API_HISTORY_CHARS` | `24000` | how much of the conversation the `api` backend keeps and sends (2000..200000) |
 | `AI_TUTOR_DATABASE_URL` | *(unset)* | `api` backend: `postgresql://user:password@host:port/database` for [saved conversations and notes](#saved-conversations-and-notes-api-backend-with-postgres). Treated like the API key (never logged, not passed to child processes) |
 | `AI_TUTOR_NOTES_CHARS` | `8000` | how many characters of the saved notes go into the tutor's instructions (0..100000; `0` = none) |

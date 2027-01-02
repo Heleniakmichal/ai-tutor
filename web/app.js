@@ -748,7 +748,8 @@
   // (no /api/conversation) nothing is stored or restored.
   var CHAT_RETRY_MS = [3000, 10000, 30000];
   var chats = window.TutorChat ? window.TutorChat.createStore(function () { return window.localStorage; }) : null;
-  var chat = { ready: false, off: !chats, id: '', user: '', server: '', asking: false, tries: 0, saved: false };
+  var chat = { ready: false, off: !chats, id: '', user: '', server: '', asking: false, tries: 0, saved: false,
+               account: '' };               // the person this page has shown something of
   var shelf = null, shelfLoading = false, shelfStore = null;     // saved conversations: saved.js (a server with a database)
   var SAVED_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;     // any other id: a temporary conversation
   function kindOf(d) {                      // what of the chat box is conversation ('' = notes, the unsent bubble)
@@ -870,6 +871,7 @@
   function signedOut() {
     if (st.state !== 'idle') hangUp();
     wipeChat(); chat.ready = false;
+    if (shelf) shelf.signedOut();           // the list of conversations goes too
     notice('Signed out. Reload this page and sign in again (password or private link).');
   }
   function syncChat() {                     // at start, and whenever the page comes back
@@ -882,6 +884,10 @@
       return r.json();
     }).then(function (info) {
       if (!info) return;
+      // another person signed in on this browser: nothing of the previous one stays, on disk or in this page
+      var removed = chats.claim(info.account);
+      if (removed || (chat.account && info.account !== chat.account)) { location.reload(); return; }
+      chat.account = info.account || '';
       chat.tries = 0; el.logout.hidden = false;
       if (chat.ready && info.user !== chat.user) { wipeScreen(); chat.ready = false; }  // signed in anew elsewhere
       if (!chat.ready) restoreChat(info);
@@ -897,8 +903,10 @@
   if (chats) {
     window.addEventListener('storage', function (e) {       // started over or signed out in another tab
       if ((e.key === window.TutorChat.KEY || e.key === null) && e.newValue === null) {
-        if (chat.saved) syncChat(); else wipeScreen();     // saved: the server knows what happened
+        if (!chat.saved) wipeScreen();                     // saved: the server knows what happened
+        syncChat();                                        // and whose sign-in this is now
       }
+      if (e.key === window.TutorChat.ACCOUNT_KEY) syncChat();      // somebody else signed in, in another tab
     });
     window.addEventListener('online', syncChat);
     window.addEventListener('pageshow', function (e) { if (e.persisted) syncChat(); });

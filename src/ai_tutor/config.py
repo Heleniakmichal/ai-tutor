@@ -296,6 +296,11 @@ def _limit(name: str, default: float) -> float:
 # hard daily limits of the api backend (0 = send nothing), and how much conversation is sent along with a turn
 API_DAILY_TURNS = int(_limit("AI_TUTOR_API_DAILY_TURNS", 200))
 API_DAILY_USD = _limit("AI_TUTOR_API_DAILY_USD", 0.50)
+# The two above are the ceiling over everybody and the owner's limit. These are the limit of each OTHER user, so that one
+# of them cannot use up the day.
+API_USER_DAILY_TURNS = int(_limit("AI_TUTOR_API_USER_DAILY_TURNS", 30))
+API_USER_DAILY_USD = _limit("AI_TUTOR_API_USER_DAILY_USD", 0.10)
+TURNS_AT_ONCE = max(1, min(16, env_int("AI_TUTOR_TURNS_AT_ONCE", default=3)))       # turns of all users that run together
 API_HISTORY_CHARS = max(2000, min(200_000, env_int("AI_TUTOR_API_HISTORY_CHARS", default=24_000)))
 # how many characters of the saved notes go into the system prompt (0 = none)
 NOTES_CHARS = max(0, min(100_000, env_int("AI_TUTOR_NOTES_CHARS", default=8000)))

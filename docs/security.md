@@ -106,6 +106,27 @@ What remains, stated plainly:
   add a Cloudflare rate limiting rule for `/auth/exchange`.
 * Anyone who can run a program on the server can reach the loopback port and send any `CF-Connecting-IP`.
 
+## Users
+
+Every signed-in request belongs to one user ([users.py](../src/ai_tutor/users.py)). Today that is always the **owner**:
+the token and the password sign in as the owner and there is no way to make a second account. The code below the sign-in
+is already separate per user, as step 1 of the open demo, and `tests/test_users.py` holds two users against each other on
+every route.
+
+| Per user | Shared by all |
+|---|---|
+| history, saved conversations, notes, consent, unwritten messages | the Claude API key and the database connections |
+| today's count, turn lock (one turn), audio segments in flight, per-minute limits | the daily ceiling, turns running at once (`AI_TUTOR_TURNS_AT_ONCE`), 8 segments in flight, 3 times each per-minute limit |
+| what the tutor calls them; what the browser keeps of them | the tutor's name, the learner's native language, speech recognition and synthesis, usage records (no user id) |
+
+* The owner's files stay in the state folder itself and their rows keep the handle `owner`. Another user's files are in
+  `<state>/users/<name>/` (700), their rows have their own user id.
+* The owner's daily limit is the ceiling over all. Every other user has a smaller one
+  (`AI_TUTOR_API_USER_DAILY_TURNS` / `_USD`), so one of them cannot use up the day; several together still can.
+* Only the owner can restart the server. A second user needs the `api` backend: the OpenCode agent reads files.
+* The browser: the server says whose account it is; what another one left there (transcript, open conversation, end
+  phrase) is removed and an open page reloads. Settings of the device (voice, mode, downloads) stay.
+
 ## Where the conversation is stored
 
 | Place | What | How it goes away |
@@ -113,7 +134,9 @@ What remains, stated plainly:
 | The browser's `localStorage` (`alcall.chat`) | the visible messages (newest 200, about 100,000 characters), a version, a conversation id, a tag of the sign-in, the server's conversation id. Not encrypted | **New conversation**, **Sign out**, the sign-in page, a different sign-in |
 | `state/voice-call-session.json` (chmod 600) | OpenCode session id and folder, a random conversation id, a tag of the credential and, behind `tailscale serve`, of the tailnet login. No text, no login name | **New conversation**, **Sign out** |
 | `state/conversations/<id>.json` (dir 700, files 600; `api` backend only) | **the text** of the last turns (up to `AI_TUTOR_API_HISTORY_CHARS`), the conversation id, a tag of the credential and of the tailnet login. Not encrypted | **New conversation**, **Sign out**, a different sign-in |
-| `state/api-usage.json` (chmod 600; `api` backend only) | today's date, number of turns, estimated cost | overwritten the next day |
+| `state/api-usage.json` (chmod 600; `api` backend only) | today's date, number of turns, estimated cost of all users together | overwritten the next day |
+| `state/users/<name>/api-usage.json` (chmod 600; `api` backend only) | the same for one user, the owner included | overwritten the next day |
+| `state/users/<name>/` (dir 700; users other than the owner) | their `conversations/`, `db-*.json` and `voice-call-session.json`, as the files above | as above |
 | Postgres table `api_usage`, or `state/telemetry.jsonl` (chmod 600) without a database or when it is down (`api` backend only) | one record per API request: times, model, mode, token counts, cost, outcome, a random conversation id. **No text**, no user id, no address. Also without consent to save conversations ([ADR 0008](adr/0008-api-usage-records.md)) | not deleted automatically yet |
 | Postgres (`AI_TUTOR_DATABASE_URL`; only after consent) | **the text** of every saved conversation, titles, times, model names; a user id on every row; no sign-in name. Not encrypted by the app | **Delete** / **Delete all** under **Chats**; backups expire after 60 days |
 | Postgres, table `notes` | **the text** of the imported notes | `python -m ai_tutor.db delete-note NAME`, or a re-import; backups as above |
@@ -127,7 +150,7 @@ What remains, stated plainly:
   or the database rows above. No conversation or note text is written to the log or to telemetry.
 * A browser never gets a transcript that belongs to another sign-in: the page shows nothing before `GET /api/conversation`
   has told whose it is (a tag that changes with the token, the password and the tailnet login), and the server does not
-  continue a session for another tag. This is a privacy guard, not authentication: there is one account, whoever has the
+  continue a session for another tag. This is a privacy guard, not authentication: today there is one account, whoever has the
   password or the token is that account, and somebody with access to the unlocked device can read its storage directly.
 * Stored messages are put on the page as text, never as HTML.
 * `opencode run -s <id>` does not fail for a session that no longer exists, so before a restore and before every turn the
@@ -147,8 +170,8 @@ What remains, stated plainly:
   names the user id. The database role should own only this database and must not be a superuser.
 * **Routes** (`/api/conversations`, `/api/conversations/<id>`, `/api/store`, `/api/saving`, `/api/conversations/delete`,
   `.../delete-all`) follow the rules of all others: sign-in, and same-origin for POST.
-* **One account.** Everything belongs to the one user. Whoever has the password or the token sees all saved conversations,
-  also from another tailnet login (unlike the temporary file history).
+* **Per user** (see [Users](#users)). Today there is one account: whoever has the password or the token sees all saved
+  conversations, also from another tailnet login (unlike the temporary file history).
 * **Deleting** removes rows at once (messages go with their conversation). Backups made before are kept up to 60 days, and
   Postgres itself may keep deleted data on disk until it reuses the space.
 * **Another device** keeps its copy of a deleted conversation in the browser until the page is opened there again.
@@ -164,7 +187,7 @@ What remains, stated plainly:
 
 ## Resource limits
 
-Request body <= 4 MB, utterance <= 60 s, audio segment <= 2 MB (90 per minute, 4 in flight), text turn <= 4000 characters / 32 KB, 20 turns/minute, one turn at a time, 16 connections, agent timeout 150 s, header read
+Request body <= 4 MB, utterance <= 60 s, audio segment <= 2 MB (90 per minute, 4 in flight), text turn <= 4000 characters / 32 KB, 20 turns/minute, one turn at a time (these per user; see [Users](#users)), 16 connections, agent timeout 150 s, header read
 timeout 30 s. The model comes from an allowlist (`sonnet`, `haiku`) and so does the reasoning effort (`X-Effort`: `default`, `low`, `medium`, `high`; the final `--model` value is the allowlisted id plus `#<effort>`); anything else is HTTP 400 before an agent starts.
 `POST /api/admin/restart` follows the rules of every other POST (token or cookie, same-origin only, rate limit 3/min, no body); it only works when systemd started the process (`INVOCATION_ID`), otherwise 409. It can only make the server exit cleanly (systemd then restarts it): it cannot run a command, and **there is no stop endpoint** on purpose. See [operations](operations.md). The
 `opencode` command is built as an argument list (no shell); the spoken text is a single argument.

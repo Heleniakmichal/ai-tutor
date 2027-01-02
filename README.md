@@ -98,7 +98,7 @@ reply of about 250 characters every 60 s, 8-minute steps, one arrival pattern (t
 | Laptop server alone | 5 | 9.4 |
 | Both | 6 | 13.2 |
 
-The web app also still handles one turn at a time.
+The web app also still handles one turn at a time per user, and three over all.
 
 **Model API**, from the usage report of the public server: 17 requests on one day (2026-12-31), one account. Cost is computed
 from list prices, not from an invoice.

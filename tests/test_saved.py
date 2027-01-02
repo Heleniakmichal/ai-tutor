@@ -610,10 +610,10 @@ class WiringTests(unittest.TestCase):
     def test_the_database_is_used_by_the_api_backend_only(self):
         with mock.patch.object(db, "Database", lambda url: FakeDb()):
             api = self.app(BACKEND="api", DATABASE_URL="postgresql://example.invalid/x")
-            self.assertIsNotNone(api.store)
-            api.store.close()
-            self.assertIsNone(self.app(BACKEND="opencode", DATABASE_URL="postgresql://example.invalid/x").store)
-        self.assertIsNone(self.app(BACKEND="api", DATABASE_URL="").store)
+            self.assertIsNotNone(api.owner_space.store)
+            api.owner_space.store.close()
+            self.assertIsNone(self.app(BACKEND="opencode", DATABASE_URL="postgresql://example.invalid/x").owner_space.store)
+        self.assertIsNone(self.app(BACKEND="api", DATABASE_URL="").owner_space.store)
 
 
 if __name__ == "__main__":

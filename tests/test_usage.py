@@ -249,14 +249,14 @@ class ServerWiringTests(unittest.TestCase):
                                     ANTHROPIC_API_KEY=KEY):
             app = vcs.App(TOKEN, state, stt=fake_stt, tts=fake_wav)
             app.api._model = claude_api.ClaudeModel(KEY, client=FakeClient())
-            self.addCleanup(app.store.close)
-            app.claim_conversation("")
-            list(app.run_agent("hi", "chat", lambda: None, "haiku", {}))
+            self.addCleanup(app.owner_space.store.close)
+            app.claim_conversation(app.identify(f"Bearer {TOKEN}", None)[1])
+            list(app.run_agent(app.owner_space, "hi", "chat", lambda: None, "haiku", {}))
             app.api.close()
         self.assertEqual(len(made), 2)          # the recorder has its own connection
-        self.assertIsNot(app.api.usage.db, app.store.db)
+        self.assertIsNot(app.api.usage.db, app.owner_space.store.db)
         self.assertEqual([c[0] for c in app.api.usage.db.calls if isinstance(c, tuple)], ["usage"])
-        self.assertFalse(app.store.saving())
+        self.assertFalse(app.owner_space.store.saving())
 
 
 def record(day="2026-03-05", model="claude-haiku-5-5", wait=1.0, **kw):

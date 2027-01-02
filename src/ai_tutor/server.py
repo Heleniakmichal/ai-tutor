@@ -36,7 +36,9 @@ SECURITY MODEL (this controls an agent that can read files on this machine):
     "is it local?" is never used as a trust signal; with AI_TUTOR_PUBLIC_HOST set, any other Host gets 421;
   * a transcript from the browser (/api/segment-text) is untrusted input like any typed text: same auth, same-origin,
     rate and size limits, same cleaning and hallucination guard as server recognition;
-  * body size cap, utterance length cap, one turn at a time, turn + auth-failure rate limits;
+  * every signed-in request belongs to one user (users.py), and history, consent, notes, daily count, turn lock and rate
+    limits are that user's; today the owner is the only one (docs/adr/0010, step 1);
+  * body size cap, utterance length cap, one turn at a time per user and a few over all, turn + auth-failure rate limits;
   * POST /api/call-visibility takes a few numbers and two state words from a list, for one log line about a call while
     the page was hidden (same auth, same-origin, small body, rate limited; nothing else from it reaches the log);
   * the speed test page /tts-test (tts_test.py): same sign-in, its files are named by the model manifest only, and
@@ -84,13 +86,14 @@ import tempfile
 import threading
 import time
 from collections import deque
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import agent as agentmod
 from . import (agent_policy, api_agent, auth, claude_api, config, db, device_stt, device_voice, prompts, saved, speech_text,
-               stt, telemetry, tts, tts_test)
+               stt, telemetry, tts, tts_test, users)
 from .agent import (AgentError, DEFAULT_EFFORT, DEFAULT_MODEL, EFFORTS, MODEL_LABELS, MODELS, SessionStore,  # noqa: F401
                     log, parse_effort, parse_model, resolve_effort, run_agent_stream, voice_agent_problem)
 from .prompts import MODES, DEFAULT_MODE, build_prompt, normalize_mode  # noqa: F401
@@ -142,7 +145,11 @@ SEGMENTS_PER_MINUTE = 90                # a person cannot produce more than ~40 
 VISIBILITY_PER_MINUTE = 60              # per switch of a running call away / back, and every 15 s while hidden
 MAX_VISIBILITY_BODY = 1024
 TTS_TEST_REPORTS_PER_MINUTE = 120      # POST /api/tts-test-result: one line per measurement of the speed test page
-MAX_SEGMENTS_INFLIGHT = 4               # queued + running segment STT jobs (one shared Whisper thread)
+MAX_SEGMENTS_INFLIGHT = 4               # queued + running segment STT jobs of one user (one shared Whisper thread)
+MAX_SEGMENTS_INFLIGHT_ALL = 8           # ... and of all users together
+# The per-minute limits are per user. Over everybody each is this many times higher: a bound for the machine that one
+# user cannot reach alone.
+ALL_USERS_FACTOR = 3
 # why the page sent a segment's audio although it can recognise speech itself (web/stt-client.js, app.js); log only.
 # "no_text" is also on the line of a short segment that the page dropped itself instead of sending its audio
 STT_FALLBACK_REASONS = frozenset(("not_ready", "broken", "hidden_slow", "decode", "no_speech", "no_text", "timeout",
@@ -471,10 +478,6 @@ class App:
         self.tts_assets = tts_assets          # not None = the page may speak the replies on the device (docs/adr/0009)
         self._tts_test: tts_test.Assets | None = None      # checked when the speed test page first asks
         self._tts_test_lock = threading.Lock()
-        self._tts_test_reports: deque = deque()
-        self._speaks: deque = deque()                 # POST /api/speak and /api/device-voice-report
-        self._voice_reports: deque = deque()
-        self._voice_lock = threading.Lock()
         self.token_path = token_path          # when given, a rotated token file is picked up without a restart
         # Password files live next to the token file; without a token_path (unit tests) there is no password support,
         # so a stray file in a shared temp dir can never switch it on.
@@ -485,7 +488,8 @@ class App:
         self._anon_bodies: dict[str, int] = {}   # public mode: sign-in bodies being read now, per client
         self.pw_problem: str | None = None    # the password file exists but is unusable -> password sign-in is OFF
         self.epoch = ""
-        self.cookie = cookie_value_for(token, scope=PUBLIC_MODE)
+        self.cookie = cookie_value_for(token, scope=PUBLIC_MODE)          # the owner's
+        self._others: dict[str, users.User] = {}          # token -> user, besides the owner (see add_user)
         self._auth_stamp: tuple | None = None
         self.pw_throttle = (auth.AttemptThrottle(global_free=PUBLIC_PW_GLOBAL_FREE) if PUBLIC_MODE
                             else auth.AttemptThrottle())
@@ -494,20 +498,17 @@ class App:
         self.kdf_slots = threading.BoundedSemaphore(auth.MAX_CONCURRENT_KDF)
         self._reload_auth_files(initial=True)
         self.state_dir = state_dir
-        self.sessions = SessionStore(state_dir / "voice-call-session.json")
         # the second backend (docs/adr/0005): the server keeps the conversation itself. Its history is also there with the
         # OpenCode backend, so that "New conversation" / sign-out remove what an earlier run has stored.
-        self.history = api.history if api else api_agent.HistoryStore(state_dir / "conversations")
+        history = api.history if api else api_agent.HistoryStore(state_dir / "conversations")
         if api is None and agent is None and config.BACKEND == "api":
             if config.DATABASE_URL:             # saved conversations and notes (docs/adr/0006)
-                self.history = saved.SavedStore(self.history, db.Database(config.DATABASE_URL), state_dir)
+                history = saved.SavedStore(history, db.Database(config.DATABASE_URL), state_dir)
             # usage records (docs/adr/0008): a connection of their own, so they never make a deletion or a save wait
             usage = telemetry.UsageLog(telemetry.usage_file(state_dir),
                                        db.Database(config.DATABASE_URL) if config.DATABASE_URL else None)
-            api = api_agent.ApiAgent(state_dir, history=self.history, usage=usage)
+            api = api_agent.ApiAgent(state_dir, history=history, usage=usage)
         self.api = api
-        self.store = self.history if isinstance(self.history, saved.SavedStore) else None
-        self.conversations = self.history if api else self.sessions      # what the tutor remembers
         self.default_model = claude_api.DEFAULT_MODEL if api else DEFAULT_MODEL
         # (with the api backend or an injected agent there is no OpenCode to ask)
         self.session_alive = session_alive or (agentmod.session_alive if agent is None and api is None
@@ -518,10 +519,15 @@ class App:
             self._tts_params = frozenset(inspect.signature(tts).parameters)
         except (TypeError, ValueError):
             self._tts_params = frozenset()
-        self.agent = agent or (api.run if api else
-                               lambda text, mode, ping=None, model=DEFAULT_MODEL, info=None, effort="default":
-                               run_agent_stream(text, mode, self.sessions, ping, model, info, effort))
-        self.turn_lock = threading.Lock()
+        self.agent = agent              # an injected agent for every user; None = the backend's own, per user
+        self._spaces_lock = threading.Lock()
+        self._spaces: dict[str, users.Space] = {}
+        self.owner_space = self._new_space(users.owner(), history)
+        self._spaces[users.OWNER_KEY] = self.owner_space
+        self._recover_spaces()
+        self.turn_slots = threading.BoundedSemaphore(config.TURNS_AT_ONCE)            # over all users
+        self.segment_slots = threading.BoundedSemaphore(MAX_SEGMENTS_INFLIGHT_ALL)
+        self._all_turns, self._all_segments, self._all_speaks = users.Window(), users.Window(), users.Window()
         self._restarts: deque[float] = deque()
         self.restarting = False
         self._restart_timer: threading.Timer | None = None
@@ -530,18 +536,75 @@ class App:
         self._rl_lock = threading.Lock()
         self._auth_fails: deque[float] = deque()                 # all failures (global ceiling)
         self._auth_fails_by_hint: dict[str, deque[float]] = {}   # failures per client hint
-        self._turns: deque[float] = deque()
-        self._segments: deque[float] = deque()
-        self._visibility: deque[float] = deque()
-        self.segment_slots = threading.BoundedSemaphore(MAX_SEGMENTS_INFLIGHT)
         self.end_phrase = END_PHRASE
         self.end_timeout_ms = END_TIMEOUT_MS
 
-    def run_agent(self, text: str, mode: str, ping, model: str, info: dict, effort: str = "default"):
-        """Call the (injectable) agent. Test doubles and old engines may take just (text, mode, ping):
+    # -- users (docs/adr/0010): everything about a person hangs on their Space
+    def add_user(self, key: str, token: str) -> users.User:
+        """A second person, signed in with a token of their own. Nothing in the running program calls this: accounts are
+        the next step, and until then the owner is the only user. The tests use it to hold two users against each other."""
+        if self.api is None:
+            raise ValueError("more than one user needs the api backend: the OpenCode agent reads files of this computer")
+        if len(token) < 32 or self.user_for_token(token) is not None:
+            raise ValueError("a user's token must be long and their own")
+        user = users.other(key)
+        if user in self._others.values():
+            raise ValueError("that user is already there")
+        self._others[token] = user
+        return user
+
+    def space(self, user: users.User) -> users.Space:
+        with self._spaces_lock:
+            space = self._spaces.get(user.key)
+            if space is None:
+                space = self._spaces[user.key] = self._new_space(user, None)
+            return space
+
+    def _new_space(self, user: users.User, history) -> users.Space:
+        """`history`: given for the owner (built with the app), else made in the user's own folder."""
+        space = users.Space(user, MAX_SEGMENTS_INFLIGHT)
+        folder = users.history_dir(self.state_dir, user)
+        if history is None:
+            users.make_private_dir(folder)
+            owners = self.owner_space.history
+            history = api_agent.HistoryStore(folder / "conversations")
+            if isinstance(owners, saved.SavedStore):
+                history.max_chars = owners.files.max_chars
+                history = saved.SavedStore(history, owners.db, folder, handle=user.key, learner=user.learner,
+                                           owns_db=False)
+        space.sessions = SessionStore(folder / "voice-call-session.json")
+        space.history = history
+        space.store = history if isinstance(history, saved.SavedStore) else None
+        if self.api:
+            # api.budget is the ceiling over everybody (<state>/api-usage.json); the owner's own limit equals it
+            ceiling = self.api.budget
+            counts = users.user_dir(self.state_dir, user.key)
+            users.make_private_dir(counts)
+            limits = ((ceiling.max_turns, ceiling.max_usd) if user.is_owner
+                      else (config.API_USER_DAILY_TURNS, config.API_USER_DAILY_USD))
+            own = api_agent.Budget(counts / "api-usage.json", *limits)
+            space.api = self.api.for_user(history, api_agent.UserBudget(ceiling, own, show_ceiling=user.is_owner),
+                                          user.learner)
+        return space
+
+    def _recover_spaces(self) -> None:
+        """Messages of other users that were still waiting for the database when the server stopped: their store is
+        opened now, so that the writer takes them without waiting for that user to come back."""
+        if self.owner_space.store is None:
+            return
+        for outbox in sorted((self.state_dir / users.USERS_DIR).glob("*/db-outbox.json")):
+            key = outbox.parent.name
+            if users.valid_key(key) and key != users.OWNER_KEY:
+                self.space(users.other(key))
+
+    def run_agent(self, space: users.Space, text: str, mode: str, ping, model: str, info: dict, effort: str = "default"):
+        """Call this user's agent (or the injected one). Test doubles and old engines may take just (text, mode, ping):
         `model` / `info` / `effort` are passed only to agents that declare them."""
+        agent = self.agent or (space.api.run if space.api else
+                               lambda text, mode, ping=None, model=DEFAULT_MODEL, info=None, effort="default":
+                               run_agent_stream(text, mode, space.sessions, ping, model, info, effort))
         try:
-            params = inspect.signature(self.agent).parameters
+            params = inspect.signature(agent).parameters
         except (TypeError, ValueError):
             params = {}
         kw = {}
@@ -551,39 +614,38 @@ class App:
             kw["info"] = info
         if "effort" in params:
             kw["effort"] = effort
-        return self.agent(text, mode, ping, **kw)
+        return agent(text, mode, ping, **kw)
 
-    # -- the conversation (the page keeps the transcript, OpenCode keeps what the tutor remembers)
-    def _tag(self, label: str) -> str:
-        return hmac.new(self.cookie.encode(), label.encode(), hashlib.sha256).hexdigest()[:24]
-
-    def transcript_owner(self, login: str) -> str:
+    # -- the conversation (the page keeps the transcript, the backend keeps what the tutor remembers)
+    def transcript_owner(self, caller: users.Caller) -> str:
         """Who the transcript stored in a browser belongs to: changes with the credential and with the tailnet login."""
-        return self._tag("transcript-owner|" + login)
+        return caller.tag("transcript-owner|" + caller.login)
 
-    def remembered_conversation(self, login: str) -> str:
+    def remembered_conversation(self, caller: users.Caller) -> str:
         """Id of the conversation the tutor really still remembers for this user, "" = none."""
+        space = self.space(caller.user)
         cwd = str(agent_policy.workdir_for(CONTEXT_DIR))
-        conv, sid = self.conversations.remembered(self._tag("session-owner"), login, cwd)
+        conv, sid = space.conversations.remembered(caller.tag("session-owner"), caller.login, cwd)
         if sid and not self.session_alive(sid, cwd):
             log("the stored voice session no longer exists in OpenCode: starting a new one")
-            self.conversations.forget(sid)
+            space.conversations.forget(sid)
             return ""
         return conv
 
-    def claim_conversation(self, login: str, wanted: str = "") -> str:
+    def claim_conversation(self, caller: users.Caller, wanted: str = "") -> str:
         """`wanted`: the conversation the page shows (saved conversations only; see saved.SavedStore.claim)."""
+        space = self.space(caller.user)
         cwd = str(agent_policy.workdir_for(CONTEXT_DIR))
-        if self.api:
-            return self.history.claim(self._tag("session-owner"), login, cwd, wanted)
-        self.remembered_conversation(login)                 # drops a session that OpenCode no longer has
-        return self.sessions.claim(self._tag("session-owner"), login, cwd)
+        if space.api:
+            return space.history.claim(caller.tag("session-owner"), caller.login, cwd, wanted)
+        self.remembered_conversation(caller)                # drops a session that OpenCode no longer has
+        return space.sessions.claim(caller.tag("session-owner"), caller.login, cwd)
 
-    def forget_conversation(self) -> None:
-        """"New conversation" and sign-out: whatever either backend keeps about the talk goes. Saved conversations
-        (in the database) stay; deleting those is a separate, explicit request."""
-        self.sessions.clear()
-        self.history.clear()
+    def forget_conversation(self, space: users.Space) -> None:
+        """"New conversation" and sign-out: whatever either backend keeps about this user's talk goes. Saved
+        conversations (in the database) stay; deleting those is a separate, explicit request."""
+        space.sessions.clear()
+        space.history.clear()
 
     def agent_problem(self) -> str | None:
         return self.api.problem() if self.api else voice_agent_problem()
@@ -610,7 +672,7 @@ class App:
     def _do_restart(self) -> None:
         log("restart requested from the page: stopping agent runs and exiting cleanly (systemd restarts the service)")
         try:
-            n = self.api.abort_all() if self.api else agentmod.abort_all_runs(self.sessions)
+            n = self.api.abort_all() if self.api else agentmod.abort_all_runs(self.owner_space.sessions)
             if n:
                 log(f"aborted {n} agent run(s)")
         except Exception as e:  # noqa: BLE001 - never block the exit
@@ -701,8 +763,23 @@ class App:
                     return device
         return ""
 
-    def token_ok(self, candidate: str) -> bool:
-        return bool(candidate) and hmac.compare_digest(candidate.encode(), self.token.encode())
+    def _tokens(self):
+        """(token, user) of everybody who can sign in with one."""
+        return [(self.token, self.owner_space.user), *self._others.items()]
+
+    def user_for_token(self, candidate: str) -> users.User | None:
+        found = None
+        for token, user in self._tokens():
+            if candidate and hmac.compare_digest(candidate.encode(), token.encode()):
+                found = user
+        return found
+
+    def cookie_for(self, user: users.User) -> str:
+        """The session cookie of a user. (One value for all their browsers: sessions of their own come with accounts.)"""
+        if user.is_owner:
+            return self.cookie
+        token = next(t for t, u in self._others.items() if u == user)
+        return cookie_value_for(token, self.epoch, PUBLIC_MODE)
 
     # -- rate limits
     def anon_body_start(self, hint: str) -> bool:
@@ -754,35 +831,27 @@ class App:
             else:   # bucket table full (hint spraying): count it under the shared "" bucket, never grow
                 self._auth_fails_by_hint.setdefault("", deque()).append(now)
 
-    def turn_allowed(self) -> bool:
-        now = time.time()
-        with self._rl_lock:
-            while self._turns and now - self._turns[0] > 60:
-                self._turns.popleft()
-            if len(self._turns) >= TURNS_PER_MINUTE:
-                return False
-            self._turns.append(now)
-            return True
+    def turn_allowed(self, space: users.Space) -> bool:
+        return (space.turns.allow(TURNS_PER_MINUTE)
+                and self._all_turns.allow(TURNS_PER_MINUTE * ALL_USERS_FACTOR))
 
-    def segment_allowed(self) -> bool:
-        now = time.time()
-        with self._rl_lock:
-            while self._segments and now - self._segments[0] > 60:
-                self._segments.popleft()
-            if len(self._segments) >= SEGMENTS_PER_MINUTE:
-                return False
-            self._segments.append(now)
-            return True
+    def segment_allowed(self, space: users.Space) -> bool:
+        return (space.segments.allow(SEGMENTS_PER_MINUTE)
+                and self._all_segments.allow(SEGMENTS_PER_MINUTE * ALL_USERS_FACTOR))
 
-    def visibility_allowed(self) -> bool:
-        now = time.time()
-        with self._rl_lock:
-            while self._visibility and now - self._visibility[0] > 60:
-                self._visibility.popleft()
-            if len(self._visibility) >= VISIBILITY_PER_MINUTE:
-                return False
-            self._visibility.append(now)
-            return True
+    def speak_allowed(self, space: users.Space) -> bool:
+        return (space.speaks.allow(device_voice.SPEAK_PER_MINUTE)
+                and self._all_speaks.allow(device_voice.SPEAK_PER_MINUTE * ALL_USERS_FACTOR))
+
+    # (the three below only write log lines)
+    def visibility_allowed(self, space: users.Space) -> bool:
+        return space.visibility.allow(VISIBILITY_PER_MINUTE)
+
+    def voice_report_allowed(self, space: users.Space) -> bool:
+        return space.voice_reports.allow(device_voice.REPORTS_PER_MINUTE)
+
+    def tts_test_report_allowed(self, space: users.Space) -> bool:
+        return space.tts_test_reports.allow(TTS_TEST_REPORTS_PER_MINUTE)
 
     def tts_test_assets(self) -> tts_test.Assets:
         """Raises tts_test.Unavailable; a failure is not remembered, so that a later download is enough."""
@@ -791,47 +860,30 @@ class App:
                 self._tts_test = tts_test.load()
             return self._tts_test
 
-    def tts_test_report_allowed(self) -> bool:
-        with self._tts_test_lock:
-            now = time.monotonic()
-            while self._tts_test_reports and now - self._tts_test_reports[0] > 60:
-                self._tts_test_reports.popleft()
-            if len(self._tts_test_reports) >= TTS_TEST_REPORTS_PER_MINUTE:
-                return False
-            self._tts_test_reports.append(now)
-            return True
-
-    def _under_limit(self, times: deque, per_minute: int) -> bool:
-        with self._voice_lock:
-            now = time.monotonic()
-            while times and now - times[0] > 60:
-                times.popleft()
-            if len(times) >= per_minute:
-                return False
-            times.append(now)
-            return True
-
-    def speak_allowed(self) -> bool:
-        return self._under_limit(self._speaks, device_voice.SPEAK_PER_MINUTE)
-
-    def voice_report_allowed(self) -> bool:
-        return self._under_limit(self._voice_reports, device_voice.REPORTS_PER_MINUTE)
-
     # -- auth
-    def check_credentials(self, authorization: str | None, cookie_header: str | None) -> str:
-        """'ok' | 'bad' (credentials presented but wrong) | 'none'."""
+    def identify(self, authorization: str | None, cookie_header: str | None) -> tuple[str, users.Caller | None]:
+        """('ok', who) | ('bad', None): credentials presented but wrong | ('none', None)."""
         self.refresh_token()
         if authorization:
             m = re.match(r"^Bearer\s+(\S+)\s*$", authorization)
-            if m:
-                return "ok" if hmac.compare_digest(m.group(1).encode(), self.token.encode()) else "bad"
-            return "bad"
+            user = self.user_for_token(m.group(1)) if m else None
+            return ("ok", users.Caller(user, self.cookie_for(user))) if user else ("bad", None)
         if cookie_header:
             for part in cookie_header.split(";"):
                 k, _, v = part.strip().partition("=")
-                if k == session_cookie_name():
-                    return "ok" if hmac.compare_digest(v.encode(), self.cookie.encode()) else "bad"
-        return "none"
+                if k != session_cookie_name():
+                    continue
+                found = None
+                for _token, user in self._tokens():
+                    cookie = self.cookie_for(user)
+                    if hmac.compare_digest(v.encode(), cookie.encode()):
+                        found = users.Caller(user, cookie)
+                return ("ok", found) if found else ("bad", None)
+        return "none", None
+
+    def check_credentials(self, authorization: str | None, cookie_header: str | None) -> str:
+        """'ok' | 'bad' | 'none', without saying who."""
+        return self.identify(authorization, cookie_header)[0]
 
 
 CONTENT_TYPES = {
@@ -1183,6 +1235,7 @@ class Handler(BaseHTTPRequestHandler):
     def _dispatch(self) -> None:
         app = self.app
         path = url_parts(self.path).path
+        self.caller = self.space = None      # a handler object lives as long as its connection: nothing carries over
 
         if not self._host_allowed():   # before anything else, auth included: a rebinding page must not even reach the login
             return self._reject_and_close(421, "misdirected request: unknown host")
@@ -1200,7 +1253,7 @@ class Handler(BaseHTTPRequestHandler):
             app.refresh_token()           # unauthenticated on purpose (the login page needs it): ONE boolean, nothing else
             return self._json(200, {"password_enabled": app.password_enabled})
 
-        state = app.check_credentials(self.headers.get("Authorization"), self.headers.get("Cookie"))
+        state, caller = app.identify(self.headers.get("Authorization"), self.headers.get("Cookie"))
         if state != "ok":
             # Lockout only throttles guessing; a valid token always works, so an attacker
             # cannot lock the owner out by spamming wrong tokens.
@@ -1222,6 +1275,10 @@ class Handler(BaseHTTPRequestHandler):
                        "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
                 return self._send(401, login_page(app, nonce).encode(), "text/html; charset=utf-8", csp=csp)
             return self._json(401, {"error": "unauthorized"})
+
+        # from here on the request belongs to one user, and everything it touches is theirs
+        self.caller = replace(caller, login=self._login_tag())
+        space = self.space = app.space(caller.user)
 
         if self.command in ("GET", "HEAD"):
             if path in STATIC_ROUTES:
@@ -1247,7 +1304,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/status":
                 return self._json(200, {
                     "ok": True,
-                    "session": bool(app.conversations.get()), "backend": "api" if app.api else "opencode",
+                    "session": bool(space.conversations.get()), "backend": "api" if app.api else "opencode",
                     "agent": "api" if app.api else AGENT_NAME, "agent_problem": app.agent_problem(),
                     "context": CONTEXT_DIR is not None, "tutor": TUTOR_NAME,
                     "models": list(MODELS), "default_model": app.default_model,
@@ -1256,15 +1313,17 @@ class Handler(BaseHTTPRequestHandler):
                     "end_phrase": app.end_phrase, "end_timeout_ms": app.end_timeout_ms,
                 })
             if path == "/api/conversation":
-                login = self._login_tag()
-                if app.store:
-                    app.store.wait_ready()
-                conversation = app.remembered_conversation(login)
-                extra = {"store": app.store.status()} if app.store else {}
-                return self._json(200, {"user": app.transcript_owner(login), "conversation": conversation, **extra})
-            if app.store and path == "/api/store":
-                return self._json(200, app.store.status())
-            if app.store and (path == "/api/conversations" or path.startswith("/api/conversations/")):
+                if space.store:
+                    space.store.wait_ready()
+                conversation = app.remembered_conversation(self.caller)
+                extra = {"store": space.store.status()} if space.store else {}
+                # "user" changes with the sign-in (a stored transcript of another one is not shown); "account" only with
+                # the person (everything the page keeps of another one is removed, see web/chat-store.js)
+                return self._json(200, {"user": app.transcript_owner(self.caller), "account": space.user.key,
+                                        "conversation": conversation, **extra})
+            if space.store and path == "/api/store":
+                return self._json(200, space.store.status())
+            if space.store and (path == "/api/conversations" or path.startswith("/api/conversations/")):
                 return self._conversations(path)
             if path == "/api/voices":
                 return self._json(200, {
@@ -1299,14 +1358,14 @@ class Handler(BaseHTTPRequestHandler):
                 if CONTEXT_DIR is None and not app.api:      # feature off: nothing to ask about
                     return self._reject_and_close(404, "no context project configured (AI_TUTOR_CONTEXT_DIR)")
                 return self._turn(news=True)
-            if app.store and path in ("/api/saving", "/api/conversations/delete", "/api/conversations/delete-all"):
+            if space.store and path in ("/api/saving", "/api/conversations/delete", "/api/conversations/delete-all"):
                 return self._store_post(path)
             if path == "/api/reset":
-                app.forget_conversation()
+                app.forget_conversation(space)
                 self._drain_small_body()
                 return self._json(200, {"ok": True})
             if path == "/api/logout":           # this browser forgets its cookie; the tutor forgets the conversation
-                app.forget_conversation()
+                app.forget_conversation(space)
                 self._drain_small_body()
                 return self._json(200, {"ok": True}, {"Set-Cookie": self._session_cookie("", 0)})
             if path == "/api/admin/restart":
@@ -1330,7 +1389,7 @@ class Handler(BaseHTTPRequestHandler):
     # -- saved conversations (only with a database; signed in like everything else, POSTs same-origin)
     def _conversations(self, path: str) -> None:
         """GET /api/conversations (the list) and /api/conversations/<id> (one, with its messages)."""
-        store = self.app.store
+        store = self.space.store
         try:
             if path == "/api/conversations":
                 rows = store.list()
@@ -1346,7 +1405,7 @@ class Handler(BaseHTTPRequestHandler):
     def _store_post(self, path: str) -> None:
         """POST /api/saving {"on": bool} (the answer to "save my conversations?"), /api/conversations/delete {"id"}
         and /api/conversations/delete-all {"all": true}."""
-        app = self.app
+        store = self.space.store
         try:
             n = int(self.headers.get("Content-Length") or "")
         except ValueError:
@@ -1363,19 +1422,19 @@ class Handler(BaseHTTPRequestHandler):
         out: dict = {"ok": True}
         try:
             if path == "/api/saving" and isinstance(obj.get("on"), bool):
-                out["conversation"] = app.store.set_saving(obj["on"], app._tag("session-owner"), self._login_tag())
+                out["conversation"] = store.set_saving(obj["on"], self.caller.tag("session-owner"), self.caller.login)
                 log("saving conversations turned " + ("on" if obj["on"] else "off"))
             elif path == "/api/conversations/delete" and saved.parse_id(obj.get("id")):
-                app.store.delete(saved.parse_id(obj["id"]))
+                store.delete(saved.parse_id(obj["id"]))
                 log("one saved conversation deleted")
             elif path == "/api/conversations/delete-all" and obj.get("all") is True:
-                app.store.delete_all()
+                store.delete_all()
                 log("all saved conversations deleted")
             else:
                 return self._json(400, {"error": "bad request"})
         except saved.Unavailable as e:
             return self._json(503, {"error": str(e)})
-        return self._json(200, {**out, "store": app.store.status()})
+        return self._json(200, {**out, "store": store.status()})
 
     # -- routes
     def _restart(self) -> None:
@@ -1384,6 +1443,8 @@ class Handler(BaseHTTPRequestHandler):
         Auth + same-origin were checked by _dispatch. There is deliberately no stop endpoint."""
         app = self.app
         self._drain_small_body()
+        if not self.caller.user.is_owner:   # the server is the operator's, not every user's
+            return self._reject_and_close(403, "only the owner of the server can restart it")
         if PUBLIC_MODE:     # a leaked password must not be enough to keep the server down
             return self._reject_and_close(409, "Restart is switched off on the public server.")
         if not running_under_systemd():
@@ -1461,7 +1522,7 @@ class Handler(BaseHTTPRequestHandler):
             data = data.replace(b"__CONTEXT__", b"1" if CONTEXT_DIR is not None or self.app.api else b"0")
             data = data.replace(b"__STT__", b"1" if self.app.stt_assets else b"0")
             data = data.replace(b"__TTS__", b"1" if self.app.tts_assets else b"0")
-            if PUBLIC_MODE:
+            if PUBLIC_MODE or not self.caller.user.is_owner:
                 data = data.replace(*PUBLIC_PAGE)
         self._send(200, data, CONTENT_TYPES.get(f.suffix, "application/octet-stream"), csp=csp)
 
@@ -1512,8 +1573,9 @@ class Handler(BaseHTTPRequestHandler):
         # 1. the token (either one is enough). It is 256-bit random, so it is checked first and never throttled away:
         #    a valid token signs in even during a PASSWORD lockout, and this cannot unlock password guessing because the
         #    password is only looked at below, after its own throttle.
-        if app.token_ok(token):
-            return self._login_ok("token")
+        user = app.user_for_token(token)
+        if user:
+            return self._login_ok("token", user)
         # 2. the password: its own, stricter throttle; the KDF runs only for admitted attempts.
         if password and app.password_enabled:
             return self._login_password(password, hint)
@@ -1528,9 +1590,9 @@ class Handler(BaseHTTPRequestHandler):
         cookie = f"{session_cookie_name()}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax"
         return cookie + "; Secure" if PUBLIC_MODE or not self._is_local_host() else cookie
 
-    def _login_ok(self, how: str) -> None:
+    def _login_ok(self, how: str, user: users.User) -> None:
         log(f"sign-in ok via {how}")
-        cookie = self._session_cookie(self.app.cookie, COOKIE_MAX_AGE)
+        cookie = self._session_cookie(self.app.cookie_for(user), COOKIE_MAX_AGE)
         if PUBLIC_MODE:
             device = self.app.known_device(self.headers.get("Cookie"))
             cookie = [cookie, f"{DEVICE_COOKIE_NAME}={self.app.device_cookie(device)}; Path=/; "
@@ -1562,7 +1624,7 @@ class Handler(BaseHTTPRequestHandler):
             app.kdf_slots.release()
         if ok:
             throttle.success(key)
-            return self._login_ok("password")
+            return self._login_ok("password", app.owner_space.user)      # the password is the owner's
         n = throttle.failures(key)
         log(f"password sign-in failed (client {auth.hint_tag(hint)}, {n} in a row"
             + (", locked out now)" if n >= auth.BUCKET_FREE_FAILS else ")"))
@@ -1603,17 +1665,22 @@ class Handler(BaseHTTPRequestHandler):
             return self._reject_and_close(400, "unknown effort (allowed: " + ", ".join(EFFORTS) + ")")
         if app.restarting:
             return self._reject_and_close(503, "the server is restarting, try again in a moment")
-        if not app.turn_allowed():
+        space = self.space
+        if not app.turn_allowed(space):
             return self._reject_and_close(429, "too many turns, slow down")
-        if not app.turn_lock.acquire(blocking=False):
+        if not space.turn_lock.acquire(blocking=False):
             return self._reject_and_close(429, "another turn is still running")
+        if not app.turn_slots.acquire(blocking=False):
+            space.turn_lock.release()
+            return self._reject_and_close(429, "the server is busy, try again in a moment")
         held = True
 
         def release() -> None:     # BEFORE the last bytes of an answer: the client may send its next turn at once
             nonlocal held
             if held:
                 held = False
-                app.turn_lock.release()
+                app.turn_slots.release()
+                space.turn_lock.release()
 
         try:
             body = self._read_exact(n)
@@ -1673,9 +1740,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._reject_and_close(400, "empty body")
         if n > MAX_SEGMENT_BYTES:
             return self._reject_and_close(413, f"segment too large (limit {MAX_SEGMENT_BYTES} bytes)")
-        if not app.segment_allowed():
+        space = self.space
+        if not app.segment_allowed(space):
             return self._reject_and_close(429, "too many segments, slow down")
+        if not space.segment_slots.acquire(blocking=False):
+            return self._reject_and_close(429, "speech recognition is busy")
         if not app.segment_slots.acquire(blocking=False):
+            space.segment_slots.release()
             return self._reject_and_close(429, "speech recognition is busy")
         try:
             body = self._read_exact(n)
@@ -1708,6 +1779,7 @@ class Handler(BaseHTTPRequestHandler):
                                 self._fallback_why() if location == "fallback" else "")
         finally:
             app.segment_slots.release()
+            space.segment_slots.release()
 
     def _voiced_ms(self) -> float | None:
         try:
@@ -1749,7 +1821,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._reject_and_close(400, "empty body")
         if n > MAX_TEXT_BODY:
             return self._reject_and_close(413, f"body too large (limit {MAX_TEXT_BODY} bytes)")
-        if not app.segment_allowed():
+        if not app.segment_allowed(self.space):
             return self._reject_and_close(429, "too many segments, slow down")
         body = self._read_exact(n)
         if body is None:
@@ -1796,7 +1868,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._reject_and_close(400, "missing text")
         if len(text) > device_voice.MAX_SPEAK_CHARS:
             return self._reject_and_close(413, f"text too long (limit {device_voice.MAX_SPEAK_CHARS} characters)")
-        if not self.app.speak_allowed():
+        if not self.app.speak_allowed(self.space):
             return self._reject_and_close(429, "too many sentences")
         try:
             wav, _ = self.app.speak(text, self.headers.get("X-Voice") or None, {"first": True})
@@ -1811,7 +1883,7 @@ class Handler(BaseHTTPRequestHandler):
         body = self._small_body(device_voice.MAX_REPORT_BODY)
         if body is None:
             return
-        if not self.app.voice_report_allowed():
+        if not self.app.voice_report_allowed(self.space):
             return self._reject_and_close(429, "too many reports")
         try:
             line = device_voice.report_line(body)
@@ -1830,7 +1902,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._reject_and_close(400, "empty body")
         if n > tts_test.MAX_REPORT_BODY:
             return self._reject_and_close(413, f"body too large (limit {tts_test.MAX_REPORT_BODY} bytes)")
-        if not self.app.tts_test_report_allowed():
+        if not self.app.tts_test_report_allowed(self.space):
             return self._reject_and_close(429, "too many reports")
         body = self._read_exact(n)
         if body is None:
@@ -1853,7 +1925,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._reject_and_close(400, "empty body")
         if n > MAX_VISIBILITY_BODY:
             return self._reject_and_close(413, f"body too large (limit {MAX_VISIBILITY_BODY} bytes)")
-        if not self.app.visibility_allowed():
+        if not self.app.visibility_allowed(self.space):
             return self._reject_and_close(429, "too many reports")
         body = self._read_exact(n)
         if body is None:
@@ -1918,11 +1990,12 @@ class Handler(BaseHTTPRequestHandler):
             text = (st.get("text") or "").strip()
             if len(re.sub(r"[^A-Za-z0-9]", "", text)) < 2:
                 return self._emit({"type": "empty"})
-        conv = app.claim_conversation(self._login_tag(), wanted)
+        space = self.space
+        conv = app.claim_conversation(self.caller, wanted)
         kept: dict = {}
-        if app.store:
-            timings["store_wait_ms"] = round(1000 * app.store.store_wait_s)      # added before the request to the model
-            kept = {"store": app.store.status(), "memory": app.store.memory_ok(conv)}
+        if space.store:
+            timings["store_wait_ms"] = round(1000 * space.store.store_wait_s)    # added before the request to the model
+            kept = {"store": space.store.status(), "memory": space.store.memory_ok(conv)}
         self._emit({"type": "transcript", "text": text, "model": model, "effort": resolve_effort(effort),
                     "conversation": conv, **kept, **({"voice": "device"} if on_device else {})})
         self._emit({"type": "state", "state": "thinking"})
@@ -1949,7 +2022,7 @@ class Handler(BaseHTTPRequestHandler):
 
         agent_span = telemetry.start("ai_tutor.agent", model=model, effort=resolve_effort(effort), mode=mode)
         try:
-            chunks = iter(app.run_agent(text, mode, ping, model, info, effort))
+            chunks = iter(app.run_agent(space, text, mode, ping, model, info, effort))
             while True:
                 t_wait = time.time()
                 try:
@@ -2059,9 +2132,9 @@ class Handler(BaseHTTPRequestHandler):
         if info.get("usage"):
             timings.update(info["usage"], cost_usd=info.get("cost_usd"))
             api_log = " backend=api " + api_agent.usage_log(info)
-        if app.store:
+        if space.store:
             api_log += f" store_wait_ms={timings['store_wait_ms']}"
-        self._emit({"type": "done", "timings": timings, **({"store": app.store.status()} if app.store else {})})
+        self._emit({"type": "done", "timings": timings, **({"store": space.store.status()} if space.store else {})})
         # one line per turn, numbers and names only: never the transcript, the reply, the token or audio
         log("turn model={} effort={} mode={} stt_ms={} agent_first_text_ms={} agent_total_ms={} tts_first_ms={} "
             "first_audio_ms={} total_ms={} sentences={} reply_chars={}{}{}{}".format(

@@ -257,7 +257,12 @@
       // what the next turn says it continues ('' = the server decides: the latest one)
       header: function () { return app.current() || (remembered() === 'new' || app.temporary() ? 'new' : ''); },
       opened: function (id) { remember(id); memoryOk = true; },
-      started: function () { gen++; remember('new'); memoryOk = true; if (store) apply(store); }
+      started: function () { gen++; remember('new'); memoryOk = true; if (store) apply(store); },
+      // nothing of the signed-out person stays in view, and a conversation still on its way is not shown
+      signedOut: function () {
+        gen++; close(); clearTimeout(poll); poll = null; store = null; waiting = false; memoryOk = true;
+        line.textContent = ''; line.hidden = true;
+      }
     };
   } };
 })();

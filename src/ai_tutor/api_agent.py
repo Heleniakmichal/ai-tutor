@@ -12,6 +12,7 @@ Differences from the OpenCode backend (agent.py):
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import queue
@@ -41,8 +42,8 @@ class ApiTurnError(AgentError):
 
 class HistoryStore:
     """<dir>/<conv>.json = {"conv", "cred", "user", "messages": [{"role", "text"}]}. The method names match SessionStore,
-    so the server treats "what does the tutor still remember" the same way for both backends. One user at a time: a
-    new conversation replaces whatever was stored before (the layout allows several later)."""
+    so the server treats "what does the tutor still remember" the same way for both backends. One folder belongs to one
+    user (users.py): a new conversation replaces whatever was stored in it before."""
 
     _NAME = re.compile(r"[0-9a-f]{16}\.json(\.tmp\d+)?")
 
@@ -186,16 +187,24 @@ class Budget:
         except OSError:
             raise ApiTurnError("The daily usage file cannot be written, so nothing is sent to Claude.") from None
 
+    def _full(self, d: dict) -> bool:
+        full = d["turns"] >= self.max_turns or d["usd"] >= self.max_usd
+        if full:
+            log(f"api daily cap reached turns={d['turns']}/{self.max_turns} "
+                f"cost_usd={d['usd']:.4f}/{self.max_usd:.2f}")
+        return full
+
+    def _reached(self, d: dict) -> ApiTurnError:
+        return ApiTurnError(
+            f"Today's limit for Claude is reached ({d['turns']} of {self.max_turns} replies, "
+            f"${d['usd']:.2f} of ${self.max_usd:.2f}). It starts again tomorrow; the limits are "
+            "AI_TUTOR_API_DAILY_TURNS and AI_TUTOR_API_DAILY_USD on the computer.")
+
     def reserve(self) -> None:
         with self._lock:
             d = self._read()
-            if d["turns"] >= self.max_turns or d["usd"] >= self.max_usd:
-                log(f"api daily cap reached turns={d['turns']}/{self.max_turns} "
-                    f"cost_usd={d['usd']:.4f}/{self.max_usd:.2f}")
-                raise ApiTurnError(
-                    f"Today's limit for Claude is reached ({d['turns']} of {self.max_turns} replies, "
-                    f"${d['usd']:.2f} of ${self.max_usd:.2f}). It starts again tomorrow; the limits are "
-                    "AI_TUTOR_API_DAILY_TURNS and AI_TUTOR_API_DAILY_USD on the computer.")
+            if self._full(d):
+                raise self._reached(d)
             d["turns"] += 1
             self._write(d)
 
@@ -204,6 +213,34 @@ class Budget:
             d = self._read()
             d["usd"] = round(d["usd"] + usd, 8)
             self._write(d)
+
+
+class UserBudget:
+    """One user's daily count inside the ceiling over everybody: a turn needs room in both and is counted in both."""
+
+    def __init__(self, ceiling: Budget, own: Budget, show_ceiling: bool):
+        """`show_ceiling`: only the operator is told what everybody together has used."""
+        self.ceiling, self.own, self.show_ceiling = ceiling, own, show_ceiling
+
+    def reserve(self) -> None:
+        with self.ceiling._lock, self.own._lock:
+            total, mine = self.ceiling._read(), self.own._read()
+            if self.ceiling._full(total):
+                if self.show_ceiling:
+                    raise self.ceiling._reached(total)
+                raise ApiTurnError("Today's limit of this server is reached. It starts again tomorrow.")
+            if self.own._full(mine):
+                raise ApiTurnError(
+                    f"Your limit for today is reached ({mine['turns']} of {self.own.max_turns} replies). "
+                    "It starts again tomorrow.")
+            total["turns"] += 1
+            mine["turns"] += 1
+            self.own._write(mine)
+            self.ceiling._write(total)
+
+    def add(self, usd: float) -> None:
+        self.ceiling.add(usd)
+        self.own.add(usd)
 
 
 # --------------------------------------------------------------------------- reply text -> chunks
@@ -229,12 +266,12 @@ def split_ready(buffer: str, first: bool) -> tuple[str, str]:
 
 # --------------------------------------------------------------------------- the backend
 
-def system_prompt(mode: str, notes: str = ""):
+def system_prompt(mode: str, notes: str = "", who: prompts.Learner | None = None):
     """The `system` of a request: a string, or with saved notes two blocks. The first (persona and notes) has its own
     cache breakpoint, so changing the mode does not make the notes be processed again."""
-    modes = prompts.mode_prompts(None)          # no context project: this backend cannot read files
+    modes = prompts.mode_prompts(None, who)     # no context project: this backend cannot read files
     base = "\n\n".join((
-        prompts.voice_prompt(),
+        prompts.voice_prompt(who),
         "You remember this whole conversation, also after they hang up and call again. You do not see their other "
         "conversations. In it you have no tools: you cannot open their files or look anything up, so never pretend "
         "to. News stories you told earlier in this conversation did come from a real web search made at that moment: "
@@ -278,6 +315,15 @@ class ApiAgent:
         self._replies: set = set()
         self._aborted: set = set()          # replies that abort_all() cut off
         self._lock = threading.Lock()
+        self.learner = prompts.configured_learner()
+        self._shared: ApiAgent | None = None
+
+    def for_user(self, history, budget, learner: prompts.Learner) -> "ApiAgent":
+        """The same backend for one user's history, daily count and name. The model client, the usage records and the
+        set of running replies stay shared, so abort_all() and close() on this one cover every user."""
+        child = copy.copy(self)
+        child.history, child.budget, child.learner, child._shared = history, budget, learner, self
+        return child
 
     def problem(self) -> str | None:
         if self._model is not None:
@@ -287,6 +333,8 @@ class ApiAgent:
         return claude_api.sdk_problem()
 
     def model(self):
+        if self._shared is not None:
+            return self._shared.model()
         problem = self.problem()
         if problem:
             raise ApiTurnError(problem)
@@ -331,11 +379,11 @@ class ApiAgent:
         info.update(model=model, effort=effort, sources=[])
         client = self.model()
         conv, generation, history = self.history.current()
-        said = NEWS_QUESTION if news else f"{prompts.LABEL}: {text.strip()}"
+        said = NEWS_QUESTION if news else f"{self.learner.label}: {text.strip()}"
         messages = [] if news else [{"role": m["role"], "content": m["text"]} for m in history]
         messages.append({"role": "user", "content": said})
         notes = "" if news else getattr(self.history, "notes_prompt", str)()
-        system = NEWS_SYSTEM if news else system_prompt(mode, notes)
+        system = NEWS_SYSTEM if news else system_prompt(mode, notes, self.learner)
 
         self.budget.reserve()
         reply = client.stream(model=model, system=system, messages=messages, effort=effort,
