@@ -144,7 +144,7 @@ fi
 ln -sfn "$venv" "$rel/venv"
 "$venv/bin/python" -m compileall -q "$rel/src"
 AI_TUTOR_ENV_FILE=/dev/null "$venv/bin/python" "$rel/scripts/download_models.py" --models-dir "$APP/models" \
-  --only whisper-small.en --only supertonic-3 --only stt-browser --only tts-test --only piper:en_GB-alba-medium
+  --only whisper-small.en --only supertonic-3 --only stt-browser --only tts-test --only stt-test --only piper:en_GB-alba-medium
 EOF
 
 has() {  # has <file on the server>: "yes"/"no"; a failing connection stops the script instead of reading as "no"

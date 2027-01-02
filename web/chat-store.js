@@ -17,7 +17,8 @@
   var ACCOUNT_KEY = 'alcall.account', OWNER = 'owner';
   // what one person wrote or opened: the transcript, the open conversation, the end phrase they typed. The other
   // settings (voice, mode, downloads) describe the device
-  var PRIVATE_KEYS = [KEY, 'alcall.conv', 'alcall.phrase'];
+  var PRIVATE_KEYS = [KEY, 'alcall.conv', 'alcall.phrase', 'stttest.results', 'stttest.busy'];
+  var PRIVATE_DATABASE = 'ai-tutor-stttest';        // the recordings of /stt-test (stt-test.js)
   var MAX_ENTRIES = 200, MAX_CHARS = 100000, MAX_TEXT = 8000, MAX_LABEL = 120, MAX_ID = 64;
   var KINDS = { me: 1, al: 1, gap: 1 };       // the learner, the tutor, "the tutor does not remember what is above"
 
@@ -81,6 +82,7 @@
             PRIVATE_KEYS.forEach(function (k) {
               if (s.getItem(k) !== null) { s.removeItem(k); removed = true; }
             });
+            if (typeof indexedDB !== 'undefined') indexedDB.deleteDatabase(PRIVATE_DATABASE);
           }
           s.setItem(ACCOUNT_KEY, account);
           return removed;

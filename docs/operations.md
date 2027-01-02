@@ -179,6 +179,22 @@ page, often for lack of memory). *Delete the downloaded files* frees the phone a
 same files. The page needs the file sets `supertonic-3`, `stt-browser` and `tts-test` (`scripts/deploy-vps.sh` fetches
 them); calls need only the first two.
 
+### Speech recognition comparison (`/stt-test`)
+
+Which recognition suits this phone and this voice? Sign in, open `/stt-test`, record the 20 sentences (they stay on the
+phone), press *Download* (about 535 MB of streaming models, plus the call's own files if the browser lacks them; use
+Wi-Fi), then *Run all four* and keep the page in front. Run it a second time with *with the tutor's voice model loaded
+too* ticked: a call needs both to fit. A run feeds the streaming models at the speed of speech, so each takes as long as
+the recordings. The table is on the page; the server log has the same numbers in lines starting `stt test`
+(`journalctl -u ai-tutor | grep 'stt test'` on the public server): `ev=take` has `model`, `voice`, `n` (sentence),
+`errors`, `words`, `wait_ms`, `settled_ms`, `proc_ms`, `audio_s` and the recognised `text`; `ev=error` has `stage` and
+`code` (`page_died` = the browser closed the page, often for lack of memory). The page needs the file sets `stt-browser`
+and `stt-test` (`scripts/deploy-vps.sh` fetches both), and for the voice option what the calls' voice needs.
+
+What it does not show: the sentences are read, not spontaneous; one speaker in one room; all models run once on the same
+recordings, so a few words of difference are noise; the streaming models are cut by this page's pause rule, not driven
+from a live microphone; their thread count is the library's own (base is capped at two threads on a phone, as in a call).
+
 ### Speech synthesis on the device
 
 On by default ([configuration](configuration.md#speech-synthesis-on-the-phone),

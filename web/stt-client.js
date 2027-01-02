@@ -68,6 +68,22 @@
     return out;
   }
 
+  // a recording in any recorder format -> 16 kHz mono (browser only; /stt-test feeds its recordings through this too)
+  async function decodeRecording(blob) {
+    var ctx = new OfflineAudioContext(1, 1, RATE), bytes = await blob.arrayBuffer();
+    var buf = await new Promise(function (res, rej) {
+      var p = ctx.decodeAudioData(bytes, res, rej);
+      if (p && p.catch) p.catch(rej);
+    });
+    var out = new Float32Array(buf.getChannelData(0)), c, i, other;
+    for (c = 1; c < buf.numberOfChannels; c++) {
+      other = buf.getChannelData(c);
+      for (i = 0; i < out.length; i++) out[i] += other[i];
+    }
+    if (buf.numberOfChannels > 1) for (i = 0; i < out.length; i++) out[i] /= buf.numberOfChannels;
+    return out;
+  }
+
   // ---------------------------------------------------------------- browser part
   /* options.inCall: a call is already running; app.js reports later changes with setInCall().
    * options.onPhase(phase) is told every change and options.changed() every step of the progress (see part()).
@@ -312,20 +328,6 @@
     window.addEventListener('pagehide', function () { unmark(); free(); });   // closed normally: not a crash
 
     // ---------------------------------------------------------------- segments
-    async function decode(blob) {                      // any recorder format -> 16 kHz mono
-      var ctx = new OfflineAudioContext(1, 1, RATE), bytes = await blob.arrayBuffer();
-      var buf = await new Promise(function (res, rej) {
-        var p = ctx.decodeAudioData(bytes, res, rej);
-        if (p && p.catch) p.catch(rej);
-      });
-      var out = new Float32Array(buf.getChannelData(0)), c, i, other;
-      for (c = 1; c < buf.numberOfChannels; c++) {
-        other = buf.getChannelData(c);
-        for (i = 0; i < out.length; i++) out[i] += other[i];
-      }
-      if (buf.numberOfChannels > 1) for (i = 0; i < out.length; i++) out[i] /= buf.numberOfChannels;
-      return out;
-    }
     // why the server takes a segment: a short fixed code for its log (server.STT_FALLBACK_REASONS), never any text
     function fallback(why) { return { location: 'fallback', why: why, hidden: !!document.hidden }; }
     function notReady() { return fallback(phase === 'broken' ? 'broken' : 'not_ready'); }
@@ -338,7 +340,7 @@
       if (phase !== 'ready') return notReady();
       if (hiddenSlow && document.hidden) return fallback('hidden_slow');
       var mine = session, pcm, speech;
-      try { pcm = await decode(blob); speech = trimLeadingSilence(pcm); }
+      try { pcm = await decodeRecording(blob); speech = trimLeadingSilence(pcm); }
       catch (e) { console.warn('on-device recognition: cannot decode the recording', e); return fallback('decode'); }
       if (!speech) return fallback('no_speech');
       var audioS = pcm.length / RATE, rms = rmsOf(pcm), copy = speech.slice(), seconds = copy.length / RATE;
@@ -409,5 +411,5 @@
   return { create: create, trimLeadingSilence: trimLeadingSilence, usableText: usableText, maxTokens: maxTokens,
            jobTimeoutMs: jobTimeoutMs, testPassed: testPassed, DEVICE_TEST_MAX_MS: DEVICE_TEST_MAX_MS,
            DROP_MAX_VOICED_MS: DROP_MAX_VOICED_MS,
-           notTheDevice: notTheDevice, threadsFor: threadsFor };
+           notTheDevice: notTheDevice, threadsFor: threadsFor, decodeRecording: decodeRecording };
 });

@@ -46,6 +46,11 @@
    "label": "Synthesis speed test (/tts-test): ONNX Runtime Web 1.31.1, WebGPU build (also needs supertonic-3 and stt-browser)",
    "license": "MIT",
    "default": false
+  },
+  "stt-test": {
+   "label": "Recognition comparison page (/stt-test): Moonshine Voice 0.1.6 WebAssembly + English streaming Tiny, Small, Medium",
+   "license": "MIT",
+   "default": false
   }
  },
  "files": [
@@ -321,6 +326,223 @@
    "url": "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort-wasm-simd-threaded.asyncify.wasm",
    "sha256": "ca319e9539cd0f1e291cf56074760121eaf39650f5dbf84b6e52c07f4b2944ec",
    "size": 28747738
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/lib/transcriber.js",
+   "url": "https://cdn.jsdelivr.net/npm/@moonshine-ai/moonshine-wasm@0.1.6/dist/transcriber.js",
+   "sha256": "7d18f6123a3a69a10a687c86662b3aa93748a27c95b26dc2f562ea34fe3f30d0",
+   "size": 10646
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/lib/asset-downloader.js",
+   "url": "https://cdn.jsdelivr.net/npm/@moonshine-ai/moonshine-wasm@0.1.6/dist/asset-downloader.js",
+   "sha256": "1887c3895d4d05aefacd9c7d0ca638c3b209c30de537fe65cd56595ff732d42e",
+   "size": 7398
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/lib/enums.js",
+   "url": "https://cdn.jsdelivr.net/npm/@moonshine-ai/moonshine-wasm@0.1.6/dist/enums.js",
+   "sha256": "149edff4d610640fc268a18ae0d207b443a5e5d841045e555b39788f9db802ed",
+   "size": 2058
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/lib/errors.js",
+   "url": "https://cdn.jsdelivr.net/npm/@moonshine-ai/moonshine-wasm@0.1.6/dist/errors.js",
+   "sha256": "1f3abb56d6d28213adbb3f45e2c59eafecb48302d1e1a95164cdcb10c03576e0",
+   "size": 4712
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/lib/module.js",
+   "url": "https://cdn.jsdelivr.net/npm/@moonshine-ai/moonshine-wasm@0.1.6/dist/module.js",
+   "sha256": "76ac4333a21258c9d80cf27a0d7804865e8fe56314fd31baf20cf286d77d3534",
+   "size": 4053
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/lib/stream.js",
+   "url": "https://cdn.jsdelivr.net/npm/@moonshine-ai/moonshine-wasm@0.1.6/dist/stream.js",
+   "sha256": "443a90c0fa92f4a75d85015f9c109ab48f4201b7546bccae0749111a885fd21b",
+   "size": 6681
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/lib/events.js",
+   "url": "https://cdn.jsdelivr.net/npm/@moonshine-ai/moonshine-wasm@0.1.6/dist/events.js",
+   "sha256": "2dd5076fcc75d27d531df3de86e3fe4829e98cb39a9e9214b252ac7b10923faa",
+   "size": 2105
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/lib/types.js",
+   "url": "https://cdn.jsdelivr.net/npm/@moonshine-ai/moonshine-wasm@0.1.6/dist/types.js",
+   "sha256": "7fb0bd0c6e9168b3f8b637e9267d799a570c2fb333a7fbdd69c0b067da7e2b85",
+   "size": 2373
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/lib/moonshine.mjs",
+   "url": "https://cdn.jsdelivr.net/npm/@moonshine-ai/moonshine-wasm@0.1.6/dist/moonshine.mjs",
+   "sha256": "a4b40a7cf7a810e3cdbe8c12f3dd47598900566117b824da690585deb79c59e2",
+   "size": 156457
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/lib/moonshine.wasm",
+   "url": "https://cdn.jsdelivr.net/npm/@moonshine-ai/moonshine-wasm@0.1.6/dist/moonshine.wasm",
+   "sha256": "d0e783f661f8be68f7af48d859d3bbc7a6381a980b35b4128fc36344218a6682",
+   "size": 13155937
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/tiny/adapter.ort",
+   "url": "https://download.moonshine.ai/model/tiny-streaming-en/quantized_26_07_30/adapter.ort",
+   "sha256": "22ecc949e146c49667fda28d102d4e30749a107dc88a396292aa8f277ef1347c",
+   "size": 1319664
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/tiny/cross_kv.ort",
+   "url": "https://download.moonshine.ai/model/tiny-streaming-en/quantized_26_07_30/cross_kv.ort",
+   "sha256": "143a36667b8d05fd9d04e8c337b7ee121f37ef299aea6b3d82bdb3d3401950b4",
+   "size": 1287544
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/tiny/decoder_kv.ort",
+   "url": "https://download.moonshine.ai/model/tiny-streaming-en/quantized_26_07_30/decoder_kv.ort",
+   "sha256": "8852553f312adb6c9aa4d17418015049b30f412209ee569d336548c0044627de",
+   "size": 32583720
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/tiny/encoder.ort",
+   "url": "https://download.moonshine.ai/model/tiny-streaming-en/quantized_26_07_30/encoder.ort",
+   "sha256": "a8414e1a5dedf9f2093d7680601dd8a9b0433e7020260eafe0e370ead91134ca",
+   "size": 7675440
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/tiny/frontend.ort",
+   "url": "https://download.moonshine.ai/model/tiny-streaming-en/quantized_26_07_30/frontend.ort",
+   "sha256": "271a563251f11e6311949530f8025ed4d345c5d69d4ac1efa74093779927d636",
+   "size": 8324920
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/tiny/streaming_config.json",
+   "url": "https://download.moonshine.ai/model/tiny-streaming-en/quantized_26_07_30/streaming_config.json",
+   "sha256": "74fe5ddebd63b17caf59e8a3b18c17547ff7bce1642050edbb1c3962674f8950",
+   "size": 509
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/tiny/tokenizer.bin",
+   "url": "https://download.moonshine.ai/model/tiny-streaming-en/quantized_26_07_30/tokenizer.bin",
+   "sha256": "6884b35fd6377d4c4d32336a0bc152f36b64d1e45b6503683cdc238250a8472d",
+   "size": 249974
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/small/adapter.ort",
+   "url": "https://download.moonshine.ai/model/small-streaming-en/quantized_26_07_30/adapter.ort",
+   "sha256": "c665f742364febad597cc9ac1e0b341ffbee0e24a1466e2f3bde95e6e4771762",
+   "size": 2870368
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/small/cross_kv.ort",
+   "url": "https://download.moonshine.ai/model/small-streaming-en/quantized_26_07_30/cross_kv.ort",
+   "sha256": "e2d3417144e9514055ebfefe8dcc4c0a55a55adcb8530435844c75c53e352bf6",
+   "size": 5356536
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/small/decoder_kv.ort",
+   "url": "https://download.moonshine.ai/model/small-streaming-en/quantized_26_07_30/decoder_kv.ort",
+   "sha256": "1a05465b1dd955858dfcbee039c0020fb5dd982b0f5094c34e61735d518d771b",
+   "size": 81878600
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/small/encoder.ort",
+   "url": "https://download.moonshine.ai/model/small-streaming-en/quantized_26_07_30/encoder.ort",
+   "sha256": "2d4d973e91e8aca08c51e7e7efa28a46ab265b63d809d5294d18b86bcd85b993",
+   "size": 44148576
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/small/frontend.ort",
+   "url": "https://download.moonshine.ai/model/small-streaming-en/quantized_26_07_30/frontend.ort",
+   "sha256": "d1be8145bc9ef3e8625bb7bcb7a5b2930eeb828c91d6c1897bc215d7de6f2b93",
+   "size": 30984520
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/small/streaming_config.json",
+   "url": "https://download.moonshine.ai/model/small-streaming-en/quantized_26_07_30/streaming_config.json",
+   "sha256": "26f02b6afb22d60871a5efd85c3d38e569cc0ddb6c5eb6e93d3260152ae8a47a",
+   "size": 512
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/small/tokenizer.bin",
+   "url": "https://download.moonshine.ai/model/small-streaming-en/quantized_26_07_30/tokenizer.bin",
+   "sha256": "6884b35fd6377d4c4d32336a0bc152f36b64d1e45b6503683cdc238250a8472d",
+   "size": 249974
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/medium/adapter.ort",
+   "url": "https://download.moonshine.ai/model/medium-streaming-en/quantized_26_07_30/adapter.ort",
+   "sha256": "3f2a287def57cc094367a0eec3c4f5fc36a32ec420e86764b696920991b20281",
+   "size": 3651296
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/medium/cross_kv.ort",
+   "url": "https://download.moonshine.ai/model/medium-streaming-en/quantized_26_07_30/cross_kv.ort",
+   "sha256": "642f6e21cd305be79342207c6f9e6b681d469d55bc48c72b27b84846fb71fd1e",
+   "size": 11643776
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/medium/decoder_kv.ort",
+   "url": "https://download.moonshine.ai/model/medium-streaming-en/quantized_26_07_30/decoder_kv.ort",
+   "sha256": "193bb366492b74fc4ad338c6778e8d8eb916aaa11b5aa264f9057f4db7759486",
+   "size": 146972408
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/medium/encoder.ort",
+   "url": "https://download.moonshine.ai/model/medium-streaming-en/quantized_26_07_30/encoder.ort",
+   "sha256": "12915e76ebac7dd287c5ea63965d06103a53ba1ce242a4a34f318f3958c60c37",
+   "size": 94705376
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/medium/frontend.ort",
+   "url": "https://download.moonshine.ai/model/medium-streaming-en/quantized_26_07_30/frontend.ort",
+   "sha256": "100a4cbc1e96f4f5586330ff60d5f6240813dbb399a0b9c6a187a9491ab716cc",
+   "size": 47467576
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/medium/streaming_config.json",
+   "url": "https://download.moonshine.ai/model/medium-streaming-en/quantized_26_07_30/streaming_config.json",
+   "sha256": "28e83b7a28e91472692a035e0dae3116422ae43aeb2bef5ed822c44ce89b88af",
+   "size": 513
+  },
+  {
+   "set": "stt-test",
+   "dest": "stt-test/medium/tokenizer.bin",
+   "url": "https://download.moonshine.ai/model/medium-streaming-en/quantized_26_07_30/tokenizer.bin",
+   "sha256": "6884b35fd6377d4c4d32336a0bc152f36b64d1e45b6503683cdc238250a8472d",
+   "size": 249974
   }
  ]
 }

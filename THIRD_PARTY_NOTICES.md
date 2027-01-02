@@ -72,6 +72,13 @@ The owner of a server can turn this off with `AI_TUTOR_DEVICE_TTS=0`.
 `web/tts-test-pipeline.js` is ported from `web/helper.js` of https://github.com/supertone-oss-archive/supertonic
 (**MIT**, Copyright (c) 2025 Supertone Inc.; the full text is at the top of the file).
 
+## Recognition comparison page (`/stt-test`, downloaded, not in this repository)
+
+| Files (set `stt-test`) | Licence | Notes |
+|---|---|---|
+| `@moonshine-ai/moonshine-wasm` 0.1.6 (the scripts and `moonshine.wasm`, from jsDelivr at setup) | **MIT** | https://github.com/moonshine-ai/moonshine; contains ONNX Runtime (MIT) and the Silero voice activity model (MIT) |
+| English streaming models Tiny, Small, Medium (`download.moonshine.ai`, directory `quantized_26_07_30`) | **MIT** | Moonshine AI; the repository's `LICENSE` puts every streaming model under MIT |
+
 ## Font (shipped in this repository)
 
 | Files | Licence | Notes |

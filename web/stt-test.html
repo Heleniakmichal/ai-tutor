@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Speech recognition comparison</title>
+<link rel="stylesheet" href="/tts-test.css">
+<link rel="stylesheet" href="/stt-test.css">
+</head>
+<body>
+<main>
+<h1>Speech recognition comparison</h1>
+<p>You read fixed sentences once. The same recordings then go through the recognition the call uses now (Moonshine base)
+and through the Moonshine Voice streaming models.</p>
+<p class="warn">This downloads up to <b id="size">550</b>&nbsp;MB of streaming models (plus the call's own files if this
+browser does not have them yet) and keeps them on this device until you delete them. Use Wi-Fi and a charger. While a run
+goes on, keep this page in front; the phone may get warm. A run takes as long as your recordings, or longer.</p>
+<p class="note" id="logNote">The recordings stay on this device. The server's log gets numbers and the text recognised in these
+sentences, so read only the sentence that is shown.</p>
+
+<h2>1. Record</h2>
+<p id="counter"></p>
+<p id="sentence" class="sentence"></p>
+<p class="note">Read it as you would say it. Where you see "..." stop for a moment, as if you were thinking.</p>
+<div class="buttons">
+<button id="prev" type="button" disabled>Previous</button>
+<button id="record" type="button" disabled>Record</button>
+<button id="next" type="button" disabled>Next</button>
+</div>
+<audio id="take" controls hidden></audio>
+<p id="recStatus" role="status"></p>
+
+<h2>2. Compare</h2>
+<div class="buttons">
+<button id="download" type="button" disabled>Download</button>
+</div>
+<p><label><input id="voice" type="checkbox"> with the tutor's voice model loaded too (a call needs both to fit)</label></p>
+<div class="buttons" id="runs">
+<button id="runAll" type="button" disabled>Run all four</button>
+<button type="button" data-model="base" disabled>Base (now)</button>
+<button type="button" data-model="tiny" disabled>Tiny</button>
+<button type="button" data-model="small" disabled>Small</button>
+<button type="button" data-model="medium" disabled>Medium</button>
+<button id="stop" type="button" disabled>Stop</button>
+</div>
+<progress id="bar" hidden></progress>
+<p id="status" role="status">Starting…</p>
+
+<h2>3. Results</h2>
+<div class="scroll">
+<table>
+<thead><tr><th>Model</th><th>Word errors</th><th>Wait after speech: median / longest</th><th>Work ÷ audio</th>
+<th>Load</th><th>Download</th><th>Memory</th></tr></thead>
+<tbody id="rows"></tbody>
+</table>
+</div>
+<div id="details"></div>
+<details>
+<summary>What the numbers mean</summary>
+<p><b>Word errors</b>: wrong, missing and added words, out of the words of the sentences read. Ignored: capitals,
+punctuation, "um" and "uh", numbers in words or digits, contractions (don't = do not), British or American spelling of a
+few words, and one word written as several (OpenTelemetry = open telemetry, PWA = P W A).</p>
+<p><b>Wait after speech</b>: from your last sound to the final text. Every model waits the 900&nbsp;ms of quiet after which
+a call takes a pause as the end of a part, so no value is much below 0.9&nbsp;s. <i>Settled</i> (in the details) is when a
+streaming model already had its final text.</p>
+<p><b>Work ÷ audio</b>: time spent recognising, divided by the length of the recording. Above 1, the model cannot keep up.</p>
+<p><b>Memory</b>: the size of the WebAssembly memory of the recognition engine, and of the voice when it was loaded. The
+browser needs more than that for the whole page.</p>
+</details>
+
+<h2>Delete</h2>
+<div class="buttons">
+<button id="deleteTakes" type="button" disabled>Delete the recordings and results</button>
+<button id="deleteModels" type="button" disabled>Delete the downloaded streaming models</button>
+</div>
+<p class="note">Moonshine base and the voice are the call's own files; they are not deleted here.</p>
+<p><a href="/">Back to the call</a></p>
+</main>
+<script src="/vad.js"></script>
+<script src="/stt-client.js"></script>
+<script src="/stt-test-score.js"></script>
+<script src="/stt-test.js"></script>
+</body>
+</html>

@@ -328,6 +328,26 @@ same URLs: see below.)
   system, browser and its major version, cores, memory class). It is limited to 1 KB and 120 a minute.
 * Only its worker and library scripts allow `'wasm-unsafe-eval'`; every `/tts-test` response is cross-origin isolated.
 
+## Speech recognition comparison (`/stt-test`)
+
+A page for one measurement: which speech recognition suits the owner's phone? ([operations](operations.md))
+
+* The page, its scripts, the files, `GET /api/stt-test` and `POST /api/stt-test-result` need the sign-in; the POST also
+  the same origin. The URL can only name a file of the model manifest; the code among them is hashed by the server before
+  it is served. Nothing is loaded from another site.
+* The recordings are kept in the browser (IndexedDB) until deleted on the page, and are never uploaded.
+* **Per user** ([Users](#users)): recordings and results in the browser belong to the account that made them and are
+  removed when another account opens this page or the call page. Reports are limited per user (240 a minute, 2 KB each).
+  A report names the account it was measured under; for any other sign-in it is refused (409) and nothing is logged.
+* A report becomes one log line of listed words and clamped numbers. **For the owner only**, the line of one numbered
+  sentence also has the text recognised in it (at most 300 characters, quotes and control characters replaced): the one
+  place where recognised speech reaches the log; the page says so and asks to read the shown sentence only. Another
+  user can use the page; their lines hold numbers only, marked `user=other`, with no name.
+* **`'unsafe-eval'`:** the Moonshine Voice WebAssembly library builds its call wrappers with `new Function`, so the
+  Content-Security-Policy of its worker (`/stt-test-worker.js`) and of `lib/moonshine.mjs` (its threads) allows it. No
+  page and no other script of the app does. Using the library in the call would need the same decision for the call.
+* Every `/stt-test` response is cross-origin isolated.
+
 ## Speech synthesis on the device (on by default)
 
 The page speaks the replies itself ([ADR 0009](adr/0009-speech-synthesis-on-the-device.md)), with the worker and

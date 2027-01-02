@@ -27,7 +27,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hermetic  # noqa: E402,F401  (neutral environment first, see tests/hermetic.py)
 
-from ai_tutor import api_agent, claude_api, config, device_voice, prompts, saved, users  # noqa: E402
+from ai_tutor import api_agent, claude_api, config, device_voice, prompts, saved, stt_test, users  # noqa: E402
 from ai_tutor import server as vcs  # noqa: E402
 
 from test_api_agent import KEY, FakeClient, Gate, block, delta, end, reply_events, start  # noqa: E402
@@ -47,6 +47,7 @@ ROUTES = {
     "/api/segment": "segments", "/api/segment-text": "segments",
     "/api/speak": "rate_limits", "/api/device-voice-report": "rate_limits", "/api/call-visibility": "rate_limits",
     "/api/tts-test": None, "/api/tts-test-result": "rate_limits",
+    "/api/stt-test": "recognition_comparison", "/api/stt-test-result": "rate_limits",
     "/api/store": "saved_conversations", "/api/conversations": "saved_conversations",
     "/api/conversations/": "saved_conversations", "/api/saving": "consent",
     "/api/conversations/delete": "saved_conversations", "/api/conversations/delete-all": "saved_conversations",
@@ -272,6 +273,24 @@ class FileTests(TwoUsers):
             self.app.segment_slots.release()
         self.assertEqual(self.a.req("POST", "/api/segment", b"audio")[0], 200)
 
+    def test_recognition_comparison(self):
+        """/stt-test: the recordings stay in the browser; the server says whose they may be and logs only the sender's."""
+        self.app._stt_test = mock.Mock(**{"info.return_value": {"tag": "t"}})
+        self.assertEqual((self.a.get("/api/stt-test")["account"], self.b.get("/api/stt-test")["account"]),
+                         ("owner", "guest"))
+        take = lambda account, text: {"ev": "take", "model": "base", "n": 1, "errors": 0, "account": account,  # noqa: E731
+                                      "text": text}
+        with mock.patch.object(vcs, "log") as log:
+            self.a.post("/api/stt-test-result", take("owner", A_SECRET))
+            self.b.post("/api/stt-test-result", take("guest", B_SECRET))
+            # a page left open from the other sign-in, and one that does not say whose it is
+            self.b.post("/api/stt-test-result", take("owner", A_SECRET), status=409)
+            self.a.post("/api/stt-test-result", take("guest", B_SECRET), status=409)
+            self.a.post("/api/stt-test-result", {"ev": "take", "n": 1}, status=409)
+        lines = [c.args[0] for c in log.call_args_list if c.args[0].startswith("stt test")]
+        self.assertEqual(lines, [f'stt test ev=take model=base n=1 errors=0 text="{A_SECRET}"',
+                                 "stt test user=other ev=take model=base n=1 errors=0"])
+
     def test_restart(self):
         with mock.patch.object(vcs, "running_under_systemd", lambda: True):
             self.app.restart_delay = 60
@@ -457,6 +476,7 @@ class LimitTests(TwoUsers):
             ("/api/device-voice-report", json.dumps({}), (device_voice, "REPORTS_PER_MINUTE"), "voice_reports"),
             ("/api/call-visibility", json.dumps({}), (vcs, "VISIBILITY_PER_MINUTE"), "visibility"),
             ("/api/tts-test-result", json.dumps({}), (vcs, "TTS_TEST_REPORTS_PER_MINUTE"), "tts_test_reports"),
+            ("/api/stt-test-result", json.dumps({}), (stt_test, "REPORTS_PER_MINUTE"), "stt_test_reports"),
             ("/api/text-turn", json.dumps({"text": "hello there"}), (vcs, "TURNS_PER_MINUTE"), "turns"),
         ]
         for path, body, (module, name), window in routes:

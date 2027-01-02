@@ -43,6 +43,10 @@ SECURITY MODEL (this controls an agent that can read files on this machine):
     the page was hidden (same auth, same-origin, small body, rate limited; nothing else from it reaches the log);
   * the speed test page /tts-test (tts_test.py): same sign-in, its files are named by the model manifest only, and
     POST /api/tts-test-result logs listed words and clamped numbers only;
+  * the recognition comparison page /stt-test (stt_test.py): same sign-in and file allowlist; POST /api/stt-test-result
+    logs listed words, clamped numbers and, for the owner only, the text recognised in the page's own fixed sentences; a
+    report names the account it was measured under and is refused for any other; the two workers of its library, and only
+    they, may use 'unsafe-eval';
   * speech synthesis on the device (device_voice.py): the files are a subset of the speed test's; header
     X-Device-Voice: 1 only leaves the synthesis of a turn to the page; POST /api/speak synthesises at most 800 characters
     of given text (same auth, same-origin, rate limited) for a device that cannot after all;
@@ -93,7 +97,7 @@ from urllib.parse import urlsplit
 
 from . import agent as agentmod
 from . import (agent_policy, api_agent, auth, claude_api, config, db, device_stt, device_voice, prompts, saved, speech_text,
-               stt, telemetry, tts, tts_test, users)
+               stt, stt_test, telemetry, tts, tts_test, users)
 from .agent import (AgentError, DEFAULT_EFFORT, DEFAULT_MODEL, EFFORTS, MODEL_LABELS, MODELS, SessionStore,  # noqa: F401
                     log, parse_effort, parse_model, resolve_effort, run_agent_stream, voice_agent_problem)
 from .prompts import MODES, DEFAULT_MODE, build_prompt, normalize_mode  # noqa: F401
@@ -478,6 +482,7 @@ class App:
         self.tts_assets = tts_assets          # not None = the page may speak the replies on the device (docs/adr/0009)
         self._tts_test: tts_test.Assets | None = None      # checked when the speed test page first asks
         self._tts_test_lock = threading.Lock()
+        self._stt_test: stt_test.Assets | None = None      # likewise, for the recognition comparison page
         self.token_path = token_path          # when given, a rotated token file is picked up without a restart
         # Password files live next to the token file; without a token_path (unit tests) there is no password support,
         # so a stray file in a shared temp dir can never switch it on.
@@ -853,12 +858,22 @@ class App:
     def tts_test_report_allowed(self, space: users.Space) -> bool:
         return space.tts_test_reports.allow(TTS_TEST_REPORTS_PER_MINUTE)
 
+    def stt_test_report_allowed(self, space: users.Space) -> bool:
+        return space.stt_test_reports.allow(stt_test.REPORTS_PER_MINUTE)
+
     def tts_test_assets(self) -> tts_test.Assets:
         """Raises tts_test.Unavailable; a failure is not remembered, so that a later download is enough."""
         with self._tts_test_lock:
             if self._tts_test is None:
                 self._tts_test = tts_test.load()
             return self._tts_test
+
+    def stt_test_assets(self) -> stt_test.Assets:
+        """Raises stt_test.Unavailable; a failure is not remembered, so that a later download is enough."""
+        with self._tts_test_lock:
+            if self._stt_test is None:
+                self._stt_test = stt_test.load()
+            return self._stt_test
 
     # -- auth
     def identify(self, authorization: str | None, cookie_header: str | None) -> tuple[str, users.Caller | None]:
@@ -917,6 +932,7 @@ STATIC_ROUTES = {
     "/tts-test.css": "tts-test.css",
     "/tts-test-worker.js": "tts-test-worker.js",
     "/tts-test-pipeline.js": "tts-test-pipeline.js",
+    **stt_test.STATIC_ROUTES,                  # the recognition comparison page (stt_test.py)
     # self-hosted Courier Prime (SIL OFL 1.1, the licence text is web/fonts/OFL.txt)
     **{f"/fonts/courier-prime-{subset}-{weight}.woff2": f"fonts/courier-prime-{subset}-{weight}.woff2"
        for subset in ("latin", "latin-ext") for weight in (400, 700)},
@@ -1181,7 +1197,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", cache)
         # cross-origin isolation -> SharedArrayBuffer -> multi-threaded WASM
         if (self.app.stt_assets or self.app.tts_assets
-                or url_parts(getattr(self, "path", "")).path.startswith("/tts-test")):
+                or url_parts(getattr(self, "path", "")).path.startswith(("/tts-test", "/stt-test"))):
             self.send_header("Cross-Origin-Opener-Policy", "same-origin")
             self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -1283,7 +1299,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.command in ("GET", "HEAD"):
             if path in STATIC_ROUTES:
                 # workers compile WebAssembly (see STT_WORKER_CSP)
-                return self._static(STATIC_ROUTES[path], csp=STT_WORKER_CSP if path == "/tts-test-worker.js" else "")
+                csp = (stt_test.WORKER_CSP if path == stt_test.WORKER_ROUTE
+                       else STT_WORKER_CSP if path in ("/tts-test-worker.js", *stt_test.WRAPPER_ROUTES) else "")
+                return self._static(STATIC_ROUTES[path], csp=csp)
             if app.tts_assets:
                 if path == "/api/device-voice":
                     return self._json(200, app.tts_assets.info(config.TTS_SPEED))
@@ -1292,6 +1310,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._asset(found)
             if path == "/api/tts-test" or path.startswith("/tts-test/"):
                 return self._tts_test(path)
+            if path == "/api/stt-test" or path.startswith("/stt-test/"):
+                return self._stt_test(path)
             if app.stt_assets:
                 if path in DEVICE_STT_ROUTES:
                     return self._static(DEVICE_STT_ROUTES[path], csp=STT_WORKER_CSP if path == "/stt-worker.js" else "")
@@ -1352,6 +1372,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._device_voice_report()
             if path == "/api/tts-test-result":
                 return self._tts_test_result()
+            if path == "/api/stt-test-result":
+                return self._stt_test_result()
             if path == "/api/call-visibility":
                 return self._call_visibility()
             if path == "/api/context-news":
@@ -1474,10 +1496,23 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, assets.info(config.TTS_SPEED))
         return self._asset(assets.lookup(path))
 
+    def _stt_test(self, path: str) -> None:
+        """GET /api/stt-test and /stt-test/<tag>/...: what the recognition comparison page needs."""
+        try:
+            assets = self.app.stt_test_assets()
+        except stt_test.Unavailable as e:
+            log(f"stt test not available: {e}")
+            return self._json(503 if path == "/api/stt-test" else 404, {"error": "the files are not on the server"})
+        if path == "/api/stt-test":
+            # whose recordings the page may show: it removes those another account left on this browser
+            return self._json(200, {**assets.info(), "account": self.space.user.key})
+        found = assets.lookup(path)
+        self._asset(found, stt_test.WORKER_CSP if found and found[0] in stt_test.EVAL_SCRIPTS else "")
+
     def _stt_asset(self, path: str) -> None:
         self._asset(self.app.stt_assets.lookup(path))
 
-    def _asset(self, found: tuple[str, Path | bytes, int] | None) -> None:
+    def _asset(self, found: tuple[str, Path | bytes, int] | None, script_csp: str = "") -> None:
         if not found:
             return self._json(404, {"error": "not found"})
         rel, source, length = found
@@ -1493,7 +1528,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(length))
             # the big files are kept by the page in Cache Storage: no second copy in the HTTP cache
-            self._security_headers(STT_WORKER_CSP if script else "", STT_CACHE_CONTROL if script else "no-store")
+            self._security_headers((script_csp or STT_WORKER_CSP) if script else "",
+                                   STT_CACHE_CONTROL if script else "no-store")
             self.end_headers()
             if self.command == "HEAD":
                 return
@@ -1910,6 +1946,31 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             line = tts_test.report_line(body)
+        except ValueError as e:
+            return self._reject_and_close(400, str(e))
+        log(line)
+        self._json(200, {"ok": True})
+
+    def _stt_test_result(self) -> None:
+        """POST /api/stt-test-result: one result of the recognition comparison page -> one log line."""
+        try:
+            n = int(self.headers.get("Content-Length") or "")
+        except ValueError:
+            return self._reject_and_close(411, "Content-Length required")
+        if n <= 0 or "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            return self._reject_and_close(400, "empty body")
+        if n > stt_test.MAX_REPORT_BODY:
+            return self._reject_and_close(413, f"body too large (limit {stt_test.MAX_REPORT_BODY} bytes)")
+        if not self.app.stt_test_report_allowed(self.space):
+            return self._reject_and_close(429, "too many reports")
+        body = self._read_exact(n)
+        if body is None:
+            self.close_connection = True
+            return
+        try:
+            line = stt_test.report_line(body, self.space.user.key, self.space.user.is_owner)
+        except stt_test.OtherAccount as e:
+            return self._reject_and_close(409, str(e))
         except ValueError as e:
             return self._reject_and_close(400, str(e))
         log(line)

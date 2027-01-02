@@ -1,0 +1,17 @@
+h2 { font-size: 1.1rem; margin-top: 1.6rem; }
+.sentence { font-size: 1.35rem; line-height: 1.4; min-height: 5.6em; }
+#record { min-width: 9rem; }
+#record.recording { background: #8b1e1e; border-color: #ff6b6b; }
+.scroll { overflow-x: auto; }
+@media (max-width: 40rem) {                     /* a phone: each result is a block, no sideways scrolling */
+  table, tbody, tr, td { display: block; }
+  thead { display: none; }
+  table { font-size: .95em; }
+  tr { border: 1px solid #232a36; border-radius: .5rem; margin: .6rem 0; padding: .3rem .5rem; }
+  td { border: 0; padding: .1rem 0; }
+  td:first-child { font-weight: 600; }
+  td:not(:first-child)::before { content: attr(data-label) ": "; color: #9aa4b2; }
+  td:empty { display: none; }
+}
+details { margin: .8rem 0; }
+.wrong { color: #ffb4a8; }
